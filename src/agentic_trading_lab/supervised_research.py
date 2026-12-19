@@ -1,0 +1,155 @@
+"""Supervise one fictional research run. A research verdict is not a paper fill."""
+
+import asyncio
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
+from typing import Callable, Self
+
+from pydantic import model_validator
+
+from .market import finalize_market
+from .offline_research import Estimate, estimate
+from .pre_decision import PlanReview
+from .research_context import FrozenResearchContext
+from .research_contracts import RunCheckpoint, Text
+from .simulator import ValidationError
+from .specialists import Finding, ReaderPort, dispatch, investigate, join_research
+
+
+class ResearchStep(RunCheckpoint):
+    """Restart record, including the exact inputs rather than a pointer to a live search."""
+
+    context: FrozenResearchContext
+    attempts: tuple[Finding, ...] = ()
+    estimates: tuple[Estimate, ...] = ()
+    warnings: tuple[Text, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_trace(self) -> Self:
+        if self.run != self.context.run or self.packet_ids != tuple(row.digest() for row in self.attempts):
+            raise ValueError("Checkpoint inputs or attempt references have changed.")
+        if any(row.run != self.run or row.attempt > self.rechecks + 1 for row in self.attempts):
+            raise ValueError("Attempt belongs to another run or exceeds the recorded budget.")
+        if self.stage not in ("researching", "challenged", "blocked"):
+            raise ValueError("Not a research checkpoint.")
+        if self.estimates and (self.stage != "challenged" or not self.attempts):
+            raise ValueError("Only a completed challenge can publish a forecast.")
+        return self
+
+    @classmethod
+    def start(cls, context: FrozenResearchContext, at: datetime, budget: timedelta) -> Self:
+        if budget <= timedelta(0):
+            raise ValueError("Research needs a positive time budget.")
+        return cls(version=context.run.version, run=context.run, context=context, generation=0,
+                   stage="researching", recorded_at=at, deadline=at + budget, rechecks=0)
+
+    def verdict(self) -> PlanReview:
+        if self.stage != "blocked" and not self.estimates:
+            raise ValidationError("Research is still pending.")
+        decision = None
+        if self.estimates:
+            decision = finalize_market(self.context.screen())
+        stages = ["screen", "recall", "specialists"]
+        if self.attempts:
+            stages.extend(("join", "claim_check"))
+        if self.rechecks:
+            stages.append("recheck_reserved")
+            if any(row.attempt == 2 for row in self.attempts):
+                stages.extend(("focused_recheck", "join", "claim_check"))
+        if decision is not None:
+            stages.extend(("forecast", "critic", "coverage", "rank"))
+        return PlanReview(decision, {
+            "version": self.context.run.graph_version, "reader": "mock", "simulated": True,
+            "data_class": "fictional", "evaluation": "engineering only", "stages": stages,
+            "status": "BLOCKED" if decision is None else "COMPLETE", "reason": self.blocked_reason,
+            "request": self.context.run.request.model_dump(mode="json"),
+            "manifest": self.context.run.manifest.model_dump(mode="json"),
+            "purpose": "paper", "historical_ready": False,
+            "snapshot_hash": self.context.run.snapshot_hash, "checkpoint_id": self.digest(),
+            "packet_ids": list(self.packet_ids), "attempts": [r.model_dump(mode="json", exclude={"run"})
+                                                             for r in self.attempts],
+            "estimates": [asdict(e) for e in self.estimates], "warnings": list(self.warnings),
+            "rechecks": self.rechecks, "deadline": self.deadline.isoformat(),
+        })
+
+
+async def supervise(
+    step: ResearchStep, reader: ReaderPort, save: Callable[[ResearchStep], None],
+    *, clock: Callable[[], datetime] = lambda: datetime.now(UTC), check_active: Callable[[], None] | None = None,
+) -> ResearchStep:
+    """Reserve the sole recheck before dispatch. Storage failures must propagate."""
+    if step.stage == "blocked" or step.estimates:
+        return step
+    context = step.context
+    attempts = step.attempts
+    rechecks = step.rechecks
+
+    def record(reason: str | None = None, forecasts: tuple[Estimate, ...] = ()) -> ResearchStep:
+        warnings = tuple(f"{e.code}: forecast disagreement" for e in forecasts
+                         if (e.frequency_20 > 0.5) != (e.logistic > 0.5))
+        result = ResearchStep(
+            version=step.version, run=context.run, context=context, generation=step.generation,
+            stage="blocked" if reason else "challenged", blocked_reason=reason, recorded_at=clock(),
+            deadline=step.deadline, rechecks=rechecks, attempts=attempts, estimates=forecasts, warnings=warnings,
+            packet_ids=tuple(row.digest() for row in attempts),
+        )
+        save(result)
+        return result
+
+    def remaining() -> float:
+        return (step.deadline - clock()).total_seconds()
+
+    if remaining() <= 0:
+        return record("research deadline expired")
+    if not attempts:
+        if rechecks:
+            return record("research recheck already reserved")
+        if check_active:
+            check_active()
+        try:
+            async with asyncio.timeout(remaining()):
+                attempts = await dispatch(context, reader)
+        except TimeoutError:
+            return record("specialist deadline expired")
+
+    if check_active:
+        check_active()
+    joined = join_research(context, attempts)
+    attempts = joined.attempts
+    if len(joined.objections) == 1 and joined.objections[0].retryable and not rechecks:
+        issue = joined.objections[0]
+        if remaining() <= 0:
+            return record("research deadline expired")
+        rechecks = 1
+        record()
+        question = next(q for q in context.questions(issue.role) if q.subject == issue.subject)
+        if check_active:
+            check_active()
+        if remaining() <= 0:
+            return record("recheck deadline expired")
+        try:
+            async with asyncio.timeout(remaining()):
+                corrected = await investigate(context.run, question, reader, objection=issue.reason)
+        except TimeoutError:
+            return record("recheck deadline expired")
+        if check_active:
+            check_active()
+        joined = join_research(context, (*attempts, corrected))
+        attempts = joined.attempts
+    if joined.objections:
+        return record("; ".join(f"{item.subject}/{item.role}: {item.reason}" for item in joined.objections))
+    if remaining() <= 0:
+        return record("research deadline expired")
+    screen = context.screen()
+    if not any(e.subject == "GLOBAL" and e.category == "macro" for e in context.excerpts):
+        return record("missing market context")
+    if any(not any(e.subject == row.candidate.security.code and e.category == "filing"
+                   for e in context.excerpts) for row in screen.ranked):
+        return record("missing issuer filing")
+    try:
+        forecasts = tuple(estimate(screen))
+    except ValidationError as exc:
+        return record(str(exc))
+    if remaining() <= 0:
+        return record("forecast deadline expired")
+    return record(forecasts=forecasts)

@@ -75,8 +75,8 @@ preserve its data and credentials; do not repeat [first start](#first-start).
 | OmniRoute `:20128` | Development UI only, outside the paper workflow | Reported healthy inside Docker; publication and Windows rendering unresolved. **Only target now.** |
 | Node-RED `:1880` and API `:8000/health` | Manual controls call the authenticated API by service name. The API runs simulator code; health returns data, not a dashboard. | Run, retry, status and restart tested. Safe mode on startup; no timer. |
 | Streamlit `:8501` | Reads curated PostgreSQL views, not the Node-RED editor | Page rendered. Linking evidence to each run remains open (4.2). |
-| MLflow `:5000` | Experiment tracking, not the paper ledger | Worker tracking destination and a persisted experiment still needed (4.1). No replay engine implied. |
-| Grafana `:3000` | Queries private Prometheus, which reads `api:8000/metrics` | Uses `tools_loopback` for loopback publication and `tools_private` to reach Prometheus. Verify actual publication on the target host. |
+| MLflow `:5000` | Experiment tracking, not the paper ledger | 4.1 recorded a persisted fictional experiment. This does not prove automatic research logging or replay. |
+| Grafana `:3000` | Queries private Prometheus, which reads `api:8000/metrics` | 4.3 recorded loopback access and an API scrape. Recheck each host; `tools_loopback` publishes the UI, `tools_private` reaches Prometheus. |
 | Obsidian desktop | Local Markdown; only explicitly scoped notes may be indexed | Indexing tested; native app and project vault check pending (1.3). |
 
 PostgreSQL and Prometheus have **no host ports**. pgvector is a database
@@ -988,6 +988,838 @@ After collecting evidence stop only the isolated test with
 backup. Never use `down -v` or prune volumes. For an owner-requested stop of
 the working database use `docker compose -p agentic-d1 -f compose.yaml stop db`.
 
+## Connected offline market
+
+**Development only.** Use [compose.connected-market.yaml](compose.connected-market.yaml)
+alone, not as an overlay. This is not a preview deployment or a gateway
+check. Use a trusted local Docker host. Check that loopback port 8501
+is free in WSL and Windows and that the `lab-connected-market` project,
+its volumes and the connected worker tag are unused or belong to this
+same demo. Stop for conflicts; do not replace another deployment.
+
+The [image preparation guide](#development-images-for-the-offline-market)
+describes build prerequisites. This mode needs the full worker, Node-RED,
+MLflow and Prometheus, not PostgreSQL or Grafana. A cold build needs
+approved package access. Build once from the project root before first
+use, not while the demo is active:
+
+```bash
+docker buildx build --builder default --load --pull=false --tag agentic-trading-lab-worker:connected-market-v1 .
+```
+
+Start or resume from the same directory in Bash (use the same project and
+file each time; `--no-recreate` resumes existing containers, not new code):
+
+```bash
+demo=(docker compose --env-file /dev/null -f compose.connected-market.yaml)
+"${demo[@]}" config --quiet
+"${demo[@]}" up --no-recreate --no-build --pull never --wait --wait-timeout 140
+"${demo[@]}" ps
+curl --noproxy '*' -fsS http://127.0.0.1:8501/_stcore/health
+```
+
+Expect five healthy containers and `ok`. Verify the same health URL in
+Windows PowerShell with `Invoke-WebRequest -UseBasicParsing`, then
+[exercise the workflow](README.md#run-the-connected-market-lab).
+Health alone does not test a scan. Stop without deleting volumes:
+
+```bash
+docker compose --env-file /dev/null -f compose.connected-market.yaml stop
+```
+
+Only Streamlit publishes a port, on loopback. Anyone with access to this
+local UI can operate the fictional examples. Do not forward it. Node-RED
+has no admin UI, scheduler or startup trigger. The API generates a temporary
+internal bearer token at startup in a memory volume read by the two
+clients; no operator, database or provider credentials are needed. Keep
+one API process and replica: its lock serializes equivalent MLflow writes.
+Only scored reviews log metrics, using a project-local MLflow file store
+(maintenance mode, development only). Completed repeats reuse the same
+run. A tracking error is a failed review, not a successful experiment.
+Prometheus samples HTTP and graph counters every 15 seconds.
+
+The tab holds the current decision; download it before leaving. Experiment
+metrics and monitoring samples survive `stop`, not the browser session.
+There is no operational ledger, persistent portfolio, vault, external model,
+market feed or order interface in this project. The original `/runs` API,
+restricted review dashboard and preview credentials are separate.
+
+## Persistent research memory
+
+Optional, fictional development project on **[127.0.0.1:8502](http://127.0.0.1:8502/)**.
+The base dashboard on port 8501 is unchanged. Use the connected manifest
+plus [the memory overlay](compose.market-memory.yaml) with the distinct project
+name below, never the D1 or preview manifests. This does not import any
+existing database, experiments or browser sessions. Do not use an existing
+deployment or transfer volumes between machines.
+
+**First use only:** confirm local Docker, the pinned connected images and
+`pgvector/pgvector:1.0.0-pg17-bookworm` are cached. Check port 8502 in
+WSL and Windows and that the new project, volume names and worker tag
+are unused. Stop on conflicts or errors. Use the same WSL Bash session
+from the repository root; cold builds need approved dependency access.
+
+```bash
+mem=(docker compose --env-file /dev/null -p lab-market-memory -f compose.connected-market.yaml -f compose.market-memory.yaml)
+docker buildx build --builder default --load --pull=false --tag agentic-trading-lab-worker:memory-v1 .
+"${mem[@]}" config --quiet
+"${mem[@]}" up --no-recreate --no-build --pull never --wait --wait-timeout 45 research-db
+```
+
+**Owner only, once on that empty project:** create the restricted peer
+role and apply [the research schema](scripts/research-memory.sql).
+Expect `COMMIT`. Stop on error. Do not repeat on restart or run against
+the operational database.
+
+```bash
+"${mem[@]}" exec -T -u postgres research-db createuser --no-superuser --no-createdb --no-createrole www-data &&
+"${mem[@]}" exec -T -u postgres research-db psql -X -v ON_ERROR_STOP=1 -d postgres -f /opt/research-memory.sql
+```
+
+**Start or resume** (no account setup or rebuild):
+
+```bash
+mem=(docker compose --env-file /dev/null -p lab-market-memory -f compose.connected-market.yaml -f compose.market-memory.yaml)
+"${mem[@]}" up --no-recreate --no-build --pull never --wait --wait-timeout 140 streamlit prometheus
+"${mem[@]}" ps
+curl --noproxy '*' -fsS http://127.0.0.1:8502/_stcore/health
+```
+
+Expect six healthy services and `ok`. Check Windows HTTP after WSL, then
+run a fictional scan and reveal its checkpoints. To stop just this project,
+run `"${mem[@]}" stop` in the same shell. Keep all volumes. Resume and open
+**Saved research** in a fresh browser tab. Compare the ID, evidence, held
+shares, closing cash and MLflow run with the originals. A restart test is
+not a backup or a disaster-recovery test.
+
+PostgreSQL has no Docker network or TCP listener. Only the API mounts the
+database's Unix socket, read-only. The app uses UID 33 (`www-data` in the
+database image) for peer authentication and needs SELECT and INSERT, never
+UPDATE, DELETE or TRUNCATE. The API health check verifies these permissions.
+There is no database password or provider file. Decisions store the full
+cutoff receipt as JSONB. Reviews are separate rows keyed by decision ID
+and checkpoint, with an MLflow run ID only for scored observations. A
+different payload for an existing key is a conflict, not an overwrite.
+The saved timestamps are real database times, distinct from the fictional
+clock. MLflow and PostgreSQL are separate stores: if recording a review
+fails, check both services and retry the same request. There is no fallback
+to browser-only storage. No schedules, vault access or ledger writes.
+
+## Research recall
+
+Use [the recall overlay](compose.market-recall.yaml) **last**, in a
+separate development project. Do not apply it to a running memory
+project. Use the same prerequisites and local-only boundaries as
+[persistent research memory](#persistent-research-memory). Check that
+8503 is available in WSL and Windows and that the project, volumes and
+image tag are unused. Stop on conflicts or errors.
+
+First setup only, in WSL Bash:
+
+```bash
+r=(docker compose --env-file /dev/null -p lab-market-recall -f compose.connected-market.yaml -f compose.market-memory.yaml -f compose.market-recall.yaml)
+docker buildx build --builder default --load --pull=false --tag agentic-trading-lab-worker:recall-v1 .
+"${r[@]}" config --quiet
+"${r[@]}" up --no-build --no-recreate --pull never --wait --wait-timeout 45 research-db
+```
+
+Owner only, once in that empty project: initialize both the memory tables
+and [the extra recall column](scripts/research-recall.sql). Expect two
+commits. Never repeat these steps on restart or point them at existing data.
+
+```bash
+"${r[@]}" exec -T -u postgres research-db createuser --no-superuser --no-createdb --no-createrole www-data &&
+"${r[@]}" exec -T -u postgres research-db psql -X -v ON_ERROR_STOP=1 -d postgres -f /opt/research-memory.sql -f /opt/research-recall.sql
+```
+
+Start or resume, without rebuilding:
+
+```bash
+r=(docker compose --env-file /dev/null -p lab-market-recall -f compose.connected-market.yaml -f compose.market-memory.yaml -f compose.market-recall.yaml)
+"${r[@]}" up --no-build --no-recreate --pull never --wait --wait-timeout 140 streamlit prometheus
+"${r[@]}" ps
+curl --noproxy '*' -fsS http://127.0.0.1:8503/_stcore/health
+```
+
+Expect six healthy services. Check Windows after WSL and try the
+[three-session example](README.md#run-the-connected-market-lab) at
+[127.0.0.1:8503](http://127.0.0.1:8503/). Stop only this project with
+`"${r[@]}" stop` in the same shell. Keep all volumes.
+
+The LangGraph recall step runs after ranking. It uses the fictional
+review clock, not the host's database write time. Only prior, scored,
+one-session cases from this project's approved fixtures can match.
+The model, portfolio, exchange scope, security and venue must agree.
+Skipped forecasts count as observations, not simulated fills. A selected
+position still open is excluded. A counterexample means the observed
+rise/no-rise disagreed with the more likely direction, not that a single
+forecast proves or disproves a model. The context is stored with the
+decision, not added to the portable CLI receipt. Neither new backfills nor
+retries rewrite it. No external model, note index or scheduler is involved.
+
+## Continuous portfolio
+
+For the optional [portfolio lab](http://127.0.0.1:8504/), use the
+[portfolio overlay](compose.market-portfolio.yaml) last, with the **new**
+`lab-market-portfolio` project. Check both WSL and Windows for port 8504
+conflicts and confirm the project name, volumes and tag are unused on
+first setup. Stop for conflicts. Use the same local builder, approved
+dependency cache and pinned support images as [research recall](#research-recall).
+Never run this setup on the recall database or a working ledger.
+
+First use only, in WSL Bash from the checkout root:
+
+```bash
+p=(docker compose --env-file /dev/null -p lab-market-portfolio -f compose.connected-market.yaml -f compose.market-memory.yaml -f compose.market-recall.yaml -f compose.market-portfolio.yaml)
+docker buildx build --builder default --load --pull=false --tag agentic-trading-lab-worker:portfolio-v1 .
+"${p[@]}" config --quiet
+"${p[@]}" up --no-recreate --no-build --pull never --wait --wait-timeout 45 research-db
+```
+
+Owner only, once on the new empty project, stop on any error. Expect three
+commits including the [append-only portfolio schema](scripts/research-portfolio.sql):
+
+```bash
+"${p[@]}" exec -T -u postgres research-db createuser --no-superuser --no-createdb --no-createrole www-data &&
+"${p[@]}" exec -T -u postgres research-db psql -X -v ON_ERROR_STOP=1 -d postgres -f /opt/research-memory.sql -f /opt/research-recall.sql -f /opt/research-portfolio.sql
+```
+
+Start or resume (no role or schema setup on restart):
+
+```bash
+p=(docker compose --env-file /dev/null -p lab-market-portfolio -f compose.connected-market.yaml -f compose.market-memory.yaml -f compose.market-recall.yaml -f compose.market-portfolio.yaml)
+"${p[@]}" up --no-recreate --no-build --pull never --wait --wait-timeout 140 streamlit prometheus
+"${p[@]}" ps
+curl --noproxy '*' -fsS http://127.0.0.1:8504/_stcore/health
+```
+
+Check WSL first, then the same health URL in Windows. Only Streamlit
+publishes a port. Stop this project with `"${p[@]}" stop` in the same
+shell. Retain all volumes. The six services use their own PostgreSQL
+socket, Prometheus and MLflow stores. The separate Grafana add-on for
+8503 does not monitor 8504. After scoring a prior session, check its
+independent research metrics with
+`"${p[@]}" exec -T api python -B - tracking < scripts/recall_report.py`.
+
+The private `/market` flow accepts `stage: book` with `market` and
+`portfolio` for a read, or `stage: advance` with the same fields and
+the next zero-based `step`. The eight checkpoints cover 17, 18, 21
+and 22 December 2026 (IST). No client supplies money, shares, winner
+or fill. A per-book transaction lock and unique checkpoint keys serialize
+concurrent advances. A repeated index returns the original history through
+that checkpoint. A skipped index returns HTTP 409. A refresh reads the
+latest committed state without advancing. Research receipts and experiment
+records are separate from the book transaction; after an interruption,
+retry the same step rather than creating a second book.
+
+At 09:00 previous net sale proceeds settle and the original research
+selection is checked against the book's available cash including fees.
+No same-session repurchase or fallback stock. At 09:16 the simulator
+attempts any exit before a different pre-funded entry. A partial, blocked
+or missing exit prevents the switch. The entry fee is charged on purchase;
+the remaining fixed exit fee is charged once on the first actual sale.
+No open price means no new valuation for held shares. The 22nd is
+exit-only, not a forecast session. This is a fictional one-position
+settlement model, not exchange rules or a D1 ledger migration. MLflow
+scores independent forecast windows; their cash is never added to the book.
+
+## Pre-decision research
+
+This development build is for a **fresh, owner-approved portfolio setup**.
+It uses the same six services and optional read-only UI. It does not need
+another database schema, account, provider, port or scheduled job. Building
+an image does not update the running services. Do not recreate a working
+deployment, rerun first-time SQL on existing data, or apply a new policy
+mid-book. Keep the existing build for completed or in-progress books.
+
+For a new installation use the [continuous portfolio](#continuous-portfolio)
+prerequisites, isolation checks and owner-only first setup, including a
+check that 8504 and 8505 are free. Instead of the two previous application
+tags, build the dedicated tag below once. Use this Compose array for all
+steps on that installation, with the [opt-in overlay](compose.predecision.yaml)
+**last**:
+
+```bash
+docker buildx build --builder default --load --pull=false --tag agentic-trading-lab-worker:predecision-v1 .
+p=(docker compose --env-file /dev/null -p lab-market-portfolio -f compose.connected-market.yaml -f compose.market-memory.yaml -f compose.market-recall.yaml -f compose.market-portfolio.yaml -f compose.portfolio-research.yaml -f compose.predecision.yaml)
+"${p[@]}" config --quiet
+"${p[@]}" config --images
+```
+
+Confirm the API, portfolio UI and insights UI resolve to `predecision-v1`.
+After first setup, use the normal manual portfolio startup and, if wanted,
+the insights-only startup below with that array. Verify WSL HTTP before
+Windows. Check the actual image IDs, not just Compose configuration.
+
+On **Advance** to a new 09:00 plan, expect the saved `pre_decision` object
+in the book JSON. Successful stages are `screen`, `recall`, `ingest`,
+`researcher`, `forecast`, `analyst`, `critic`, `coverage`, `rank` and
+`portfolio`. `COMPLETE` means the evidence passed review, **not** that an
+entry was approved. `BLOCKED` records why there is no new entry. The
+next opening can still process an exit. A storage failure or conflicting
+recall must not advance the checkpoint. Retrying a committed step returns
+its stored result, even if the current reader or notes have changed.
+
+The 09:16 simulator, separate historical comparisons, standalone `scan-market`
+and D1 ledger are not replaced. A manual independent scan is not proof that
+the portfolio ran this workflow. Use only the stored planning checkpoint
+for that claim.
+
+### Supervised research storage (development only)
+
+The [ordered research migrations](src/agentic_trading_lab/research_migrations/)
+are for a **new, disposable, owner-approved PostgreSQL 17/pgvector target**
+only. Do not point this command at D1, an active book or a demo database.
+The owner provides the migration connection through `RESEARCH_ADMIN_DB_URL`
+using the isolated Unix socket. The command has no fallback to the worker
+or D1 database, provisions no accounts and is not a service startup step.
+Use a worker containing these migrations, not the old pre-decision image.
+
+```bash
+agentic-lab migrate-research
+agentic-lab migrate-research
+```
+
+Expect `0001_runs.sql`, `0002_evidence.sql`, `0003_portfolio.sql` and
+`0004_evaluation.sql`, then `{"applied": []}`. A transaction-scoped lock serializes upgrades. The
+runner checks the entire applied prefix in `research_v1.schema_migrations`
+before committing the pending files together. Stop on missing, reordered
+or changed history. Restore the matching package; add a new numbered file
+for corrections. Never change an applied file or its recorded checksum.
+
+`research_v1` is separate from the old `research` and `public` tables.
+It does not copy old balances or switch running readers. Each book belongs
+to one experiment. Append new control generations and position snapshots;
+do not rewrite old steps. Every evidence revision must declare its scope:
+`shared_fixture` has no experiment or book, `experiment` has an experiment
+only, and `book` has both. Cases and lessons are book-only. The schema
+does not grant runtime access or deliver pending exports.
+
+For the [migration tests](tests/test_research_migrations.py) use a fresh
+network-disabled, RAM-only cluster named `r2p-migration-test` with listening
+addresses disabled and an isolated socket at `/run/r2p-test`. The test
+fixture uses the image's `www-data` OS identity for peer authentication as
+the disposable cluster owner, not as proof of application-role privileges.
+Mount the checkout's `src`, `tests` and three legacy `scripts/research-*.sql`
+files read-only in the test worker. Run from the project root:
+
+```bash
+R2P_MIGRATION_TEST=1 PYTHONPATH=src python -B -m unittest discover -s tests -p test_research_migrations.py
+```
+
+The tests refuse a different cluster name or TCP listener and create
+fresh databases. Stop the disposable instance after the checks. No
+working volume, gateway, provider, account setup or live feed is needed.
+
+### Supervised test project (opt in, not an upgrade)
+
+Use [the supervised overlay](compose.supervised.yaml) **last**, on one
+owner-approved disposable project. Do not use D1, the preview, another
+lab's volumes, `.env`, a provider, a scheduled trigger or a vault. Use
+WSL Bash at the repository root. Check the project name, worker tag,
+volumes and ports before first use; stop on a collision. Check Windows
+listeners too (`Get-NetTCPConnection -State Listen` in PowerShell). Never
+stop another listener. Use the [offline build](#reproducible-offline-worker)
+with the current source, a verified stage and an unused tag. The API and
+both UIs must resolve to the same image ID.
+
+```bash
+project=lab-r2p-example  # replace with the fresh test project's name
+export R2P_TAG=r2p-supervised-v3 R2P_OPERATOR_PORT=18504 R2P_VIEWER_PORT=18505 R2P_GRAFANA_PORT=3001
+export R2P_GID="$(id -g)"
+stack=(docker compose --env-file /dev/null -p "$project" -f compose.connected-market.yaml \
+  -f compose.market-memory.yaml -f compose.portfolio-research.yaml -f compose.supervised.yaml)
+docker ps -a --filter "label=com.docker.compose.project=$project"
+docker volume ls --filter "name=^${project}_"
+docker network ls --filter "name=^${project}_"
+ss -ltn
+"${stack[@]}" --profile tracking --profile review config --quiet
+"${stack[@]}" up --no-recreate --no-build --pull never --wait --wait-timeout 45 research-db
+"${stack[@]}" exec -T -u postgres research-db psql -X -Atd postgres \
+  -c "SELECT current_setting('cluster_name'), current_setting('listen_addresses'), inet_server_addr() IS NULL"
+```
+
+Require `r2p-supervised-test||t` and network mode `none`. The database
+image supplies the PostgreSQL bootstrap identity (UID 999). Use it only
+for isolated maintenance, never to run the API. The [peer rules](scripts/supervised-hba.conf)
+and [identity map](scripts/supervised-ident.conf) accept the two API roles
+from UID 33 and the tracker from UID 65534. Only the API and optional
+tracker mount the runtime socket. No TCP, database password or fallback
+connection is used. Do **not** run the older research SQL or D1 setup.
+If Docker reports exhausted address pools, stop before starting more
+services. Never prune networks or change the daemon. For this project
+only, a local Compose override can give `monitoring`, `tracking` and
+`grafana_loopback` distinct small subnets carved from an allocation
+already reserved for this **empty** project. Check ownership, no attached
+containers and no overlap first. Retain the override as the final `-f`
+argument for every subsequent command on this project.
+
+```bash
+migrate=(docker run --rm --pull never --network none --read-only --user 999:999 \
+  --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+  -e HOME=/tmp -e 'RESEARCH_ADMIN_DB_URL=host=/var/run/postgresql dbname=postgres user=postgres connect_timeout=3' \
+  --mount "type=volume,source=${project}_research_socket,dst=/var/run/postgresql,readonly" \
+  "agentic-trading-lab-worker:$R2P_TAG" migrate-research)
+"${migrate[@]}" && "${migrate[@]}"
+```
+
+**Owner only, once**, after the four checksums match and before any book
+exists: create the three passwordless, non-owner logins and apply
+[restricted grants](scripts/supervised-access.sql) in one transaction.
+Stop on error. Never repeat this on restart, enable trust authentication
+or substitute an owner connection for a failed role.
+
+```bash
+"${stack[@]}" exec -T -u postgres research-db psql -X -1 -v ON_ERROR_STOP=1 -d postgres \
+  -c 'CREATE ROLE r2p_reader LOGIN NOINHERIT; CREATE ROLE r2p_checkpoint LOGIN NOINHERIT; CREATE ROLE r2p_tracking LOGIN NOINHERIT' \
+  -f - < scripts/supervised-access.sql
+```
+
+Verify through **all three** peers, not as the owner. Expect `DO` and
+`ROLLBACK` each time. [The probes](scripts/check-supervised-access.sql)
+require actual permission denials, not just a trigger rejecting a change.
+The reader can select evidence and run history. The checkpoint role can
+append simulator results, not modify evidence or approve trials. Only
+the tracking role owns `mlflow_tracking`; it cannot access the book.
+
+```bash
+for pair in 33:r2p_reader 33:r2p_checkpoint 65534:r2p_tracking; do
+  "${stack[@]}" exec -T -u "${pair%:*}" research-db psql -X -v ON_ERROR_STOP=1 \
+    -U "${pair#*:}" -h /var/run/postgresql -d postgres -f - < scripts/check-supervised-access.sql || exit 1
+done
+```
+
+Start the application **without MLflow**. Verify `port` output against the
+requested bindings and check HTTP in WSL first. In a separate native
+Windows terminal use `curl.exe --noproxy "*" -fsS` on the same URLs before
+checking each page in a Windows browser. A shell response is not a UI
+test. No ports should be published for the API, relay, PostgreSQL,
+Prometheus or MLflow.
+
+```bash
+"${stack[@]}" up --no-recreate --no-build --pull never --wait --wait-timeout 150 streamlit insights prometheus
+"${stack[@]}" port streamlit 8501
+"${stack[@]}" port insights 8501
+for port in "$R2P_OPERATOR_PORT" "$R2P_VIEWER_PORT"; do
+  curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$port/_stcore/health" || exit 1
+  curl --noproxy '*' -fsS --max-time 5 -o /dev/null "http://127.0.0.1:$port/" || exit 1
+done
+```
+
+Use the [manual timeline](README.md#supervised-investigation-isolated-development-workflow)
+and a new fictional book. Start the optional private tracker separately:
+`"${stack[@]}" --profile tracking up --no-recreate --no-build --pull never --wait --wait-timeout 150 mlflow`.
+Only retry a pending export for its original run. Do not replay a fill.
+For shutdown use `"${stack[@]}" --profile tracking --profile review stop`
+and verify no test services are running. Retain all volumes.
+
+#### Capacity and private monitoring
+
+One API process opens two socket pools at startup: 1-4 connections each
+for the read-only and checkpoint roles, with at most four waiters per
+pool. Two concurrent research jobs use materialized inputs, not a
+connection per specialist. This leaves headroom for the two interactive
+clients. A manual tracking retry uses one separate short-lived session
+for the export lock, not a pooled or book transaction. Budget up to nine
+API sessions plus PostgreSQL maintenance and MLflow's own connections.
+The acquisition deadline is 500 ms and the lock timeout is 750 ms. On
+capacity exhaustion expect 503 with `Retry-After: 1`. Refresh, then retry
+the same operation. Do not retry a 403 as another user or turn a 409
+into a new purchase. The [load checks](tests/test_research_pool.py) need
+the separate RAM-only migration fixture, not this project's database.
+
+**Owner only:** initialize Grafana on a fresh volume after Prometheus
+is healthy and the chosen port is free in WSL and Windows. Use a private
+primary group. Prepare a new password locally (not a provider key); do
+not paste it into chat, arguments or environment variables. From the
+same WSL Bash session:
+
+```bash
+bash scripts/prepare-supervised-grafana.sh "$project"
+```
+
+Stop on error. The [owner helper](scripts/prepare-supervised-grafana.sh)
+creates the ignored `.secrets/supervised_grafana_password` and refuses
+an existing file. If startup previously failed on that missing mount,
+it accepts only an empty, unattached volume for this test project.
+Keep the file and volume together; never initialize
+again on restart. Verify owner, mode 640 and group `$R2P_GID`. Start
+only the add-on, verify the printed mapping and check WSL before Windows:
+
+```bash
+"${stack[@]}" --profile review up --no-deps --no-recreate --no-build --pull never --wait --wait-timeout 120 grafana
+"${stack[@]}" --profile review port grafana 3000
+curl --noproxy '*' -fsS "http://127.0.0.1:$R2P_GRAFANA_PORT/api/health"
+"${stack[@]}" --profile review exec -T grafana wget -q -O - 'http://prometheus:9090/api/v1/query?query=up'
+```
+
+Only the owner signs in locally as `operator`. Open `/d/supervised-paper`.
+Require `up=1` for the single `api:8000` target. After a scrape interval
+(15 s), match [the panel queries](monitoring/supervised.json) to the
+project's private Prometheus and the same database. Count distinct runs
+reaching a stage; count specialist failures separately from blocked
+investigations. The age is the oldest referenced input **at the latest
+09:00 research cutoff**, not time since a historical date on the host.
+An exit-only day is not a new cutoff. Missing observations have no age
+sample. Holdings reflect the latest opening per book; unpriced holdings
+are a subset. Tracking state is pending until an immutable confirmation
+or conflict. Job and HTTP errors reset at API restart. A scrape alone
+does not prove a confirmed export or a profitable forecast.
+
+#### Pause, backup and rollback rehearsal
+
+Use **Pause** in the operator UI before the next opening and refresh to
+check the new generation. Acknowledgement does not undo a committed fill.
+For a restart test, run `"${stack[@]}" restart --no-deps -t 75 api`, wait
+for health, then reopen the same run. The viewer must still see the pause;
+a stale advance must return 409. **Resume** only when explicitly requested.
+If a job was interrupted while running, pause and resume that run rather
+than creating a replacement. The original deadline still applies. Leave
+unavailable tracking pending. After tracking recovers, **Retry pending
+export** on the original decision; a conflict requires review, not a new
+experiment or a second opening.
+
+**Cold backup of this fictional cluster only.** Use the same PostgreSQL
+image and architecture for recovery. This procedure covers the dedicated
+PostgreSQL volume, including the peer grants, research and tracking
+schemas together. It does not move the socket, Grafana, passwords, app
+tokens, D1 or a vault. Keep the archive private and outside Git. Do not
+use it for a server with other databases, external tablespaces or
+licensed content. Use the same shell arrays as above, stop on any error,
+and check that the printed source volume belongs to `$project`.
+
+```bash
+umask 077
+backup=$(mktemp -d)
+pgimage=pgvector/pgvector:1.0.0-pg17-bookworm
+pgtool=(docker run --rm --pull never --network none --read-only --user postgres \
+  --cap-drop ALL --security-opt no-new-privileges:true --entrypoint /bin/sh)
+docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}' "${project}_research_data"
+"${stack[@]}" --profile tracking --profile review stop -t 75 streamlit insights node-red grafana prometheus api mlflow
+"${stack[@]}" exec -T -u postgres research-db psql -X -qAtd postgres -f - \
+  < scripts/supervised-snapshot.sql > "$backup/before.txt"
+"${stack[@]}" stop -t 60 research-db
+"${pgtool[@]}" --mount "type=volume,source=${project}_research_data,dst=/var/lib/postgresql/data,readonly" \
+  "$pgimage" -ec 'test ! -e "$PGDATA/postmaster.pid"
+    LC_ALL=C pg_controldata "$PGDATA" | grep -Eq "Database cluster state: +shut down$"
+    exec tar -C "$PGDATA" -cf - .' > "$backup/research.tar" &&
+  (cd "$backup" && sha256sum research.tar > research.sha256)
+```
+
+**Restore to a second unused project only.** Check there are no containers,
+networks or volumes with its prefix. `create` reserves an empty volume;
+do not start or initialize it yet. Never extract over an existing volume.
+
+```bash
+target=lab-r2p-restore-example
+restore=(docker compose --env-file /dev/null -p "$target" -f compose.connected-market.yaml \
+  -f compose.market-memory.yaml -f compose.portfolio-research.yaml -f compose.supervised.yaml)
+test "$target" != "$project" && test -z "$(docker volume ls -q --filter "name=^${target}_")" || exit 1
+"${restore[@]}" create --no-build --pull never research-db
+(cd "$backup" && sha256sum -c research.sha256) || exit 1
+"${pgtool[@]}" -i --mount "type=volume,source=${target}_research_data,dst=/var/lib/postgresql/data" \
+  "$pgimage" -ec 'entries=$(ls -A "$PGDATA"); test -z "$entries"
+    tar --no-same-owner -C "$PGDATA" -xpf -; test -s "$PGDATA/PG_VERSION"' < "$backup/research.tar"
+"${restore[@]}" up --no-recreate --no-build --pull never --wait --wait-timeout 60 research-db
+"${restore[@]}" exec -T -u postgres research-db psql -X -qAtd postgres -f - \
+  < scripts/supervised-snapshot.sql > "$backup/restored.txt"
+cmp "$backup/before.txt" "$backup/restored.txt"
+```
+
+Repeat the three peer probes using `restore` instead of `stack`. From a
+networkless worker mount **only** `${target}_research_socket` read-only
+at `/var/run/postgresql`. Use the same two non-owner connections as the
+API. Reopen the saved plans, retry existing step keys and confirmed
+exports, and verify the paused generation still rejects an opening.
+Run [the manifest](scripts/supervised-snapshot.sql) again: require identical
+table counts, SHA-256 digests, balances, fees and unresolved holdings.
+Record actual container `memory.peak`, `memory.events`, `RestartCount`,
+OOM state and host headroom, not the sum of configured memory limits.
+
+For rollback, keep the candidate disabled and compare the last compatible
+worker's read-only receipt on this copy. Do not switch incompatible books,
+downgrade migrations, edit receipts or roll out either build. Stop the
+second target with `"${restore[@]}" stop -t 60 research-db` and keep both
+sets of volumes. Do not remove volumes or prune networks.
+
+## Portfolio research view
+
+This optional seventh service adds a read-only **UI** to the existing
+[continuous portfolio](#continuous-portfolio) project. It uses the same
+private Node-RED connection and temporary client token as Streamlit.
+It does not mount the database socket, hold database credentials, start
+a second database or require a new login. The UI permits only `book` and
+`reopen` with `checkpoint: scan`; the shared internal token itself is
+not a separate read-only database role. Keep both UIs on trusted loopback.
+
+Start the six portfolio services first. Check that 8505 is free in WSL
+and Windows, that the `insights` name and image tag are not in use, and
+that the local worker build prerequisites are available. Stop for conflicts.
+Build only before first use, never over an active image:
+
+```bash
+docker buildx build --builder default --load --pull=false --tag agentic-trading-lab-worker:portfolio-research-v1 .
+```
+
+From the checkout root in WSL Bash, start or resume **only** the view:
+
+```bash
+p=(docker compose --env-file /dev/null -p lab-market-portfolio -f compose.connected-market.yaml -f compose.market-memory.yaml -f compose.market-recall.yaml -f compose.market-portfolio.yaml -f compose.portfolio-research.yaml)
+"${p[@]}" config --quiet
+"${p[@]}" up --no-deps --no-recreate --no-build --pull never --wait --wait-timeout 100 insights
+"${p[@]}" port insights 8501
+curl --noproxy '*' -fsS http://127.0.0.1:8505/_stcore/health
+```
+
+Expect `127.0.0.1:8505` and `ok`. After WSL verify Windows HTTP, then
+[run a report](README.md#research-a-saved-portfolio-plan) and compare the
+book history before and after. Stop only the additional UI with
+`"${p[@]}" stop insights` before stopping the base stack. Keep the volumes.
+
+The UI reads a saved 09:00 decision, verifies the entire receipt against
+the bundled fictional inputs and checks the ID, cutoff, exchange and
+portfolio policy before running the graph locally. The report is a fresh
+analysis with the current bundled, cutoff-filtered notes, not a claim that
+the original scanner used those notes. No reports are saved to PostgreSQL
+or MLflow. No provider, schedule, orders or external data are enabled.
+
+## Recall monitoring and Markdown
+
+This optional seventh service belongs to the [recall project](#research-recall)
+only. It does not require a new worker build. Start the six recall services
+first. Use the pinned local `grafana/grafana:13.4.0` image. On first setup,
+choose a port free **in both WSL and Windows**. Check `ss -ltn` in WSL and
+`Get-NetTCPConnection -State Listen` in PowerShell. A native Windows Grafana
+can occupy the same port as a different WSL Grafana. Do not sign in to
+an unidentified page or stop the other service.
+
+From the project root in WSL Bash, the owner runs:
+
+```bash
+port=3001  # example only: choose a free port; for an existing project use its actual WSL port
+bash scripts/start-recall-grafana.sh "$port"
+```
+
+Use a unique local password at the terminal prompts, not a provider key or
+an existing account password. The script saves it once in the ignored
+`.secrets/recall_grafana_password` (mode 640; use a private primary group).
+It starts only Grafana, never recreates existing containers and will not
+rotate a password in an existing Grafana volume. No cloud registration.
+Keep both the local secret and volume. Do not share or print the password.
+
+Check the printed binding and `curl --noproxy '*' -fsS "http://127.0.0.1:$port/api/health"`
+from WSL before checking the same URL in Windows. Verify the Windows port
+owner first; a successful response from another Grafana proves nothing.
+The owner signs in locally as `operator` and opens **Market recall · service
+health** (`/d/market-recall`). Expect scrape = 1, counts of completed graph
+steps and market requests grouped by HTTP status. The provisioned dashboard
+is non-editable. Counts are since API startup, not counts of unique decisions.
+Saved history reads do not run the graph. A scrape alone does not prove a
+review or ledger operation. No database access is granted to Grafana.
+
+**Read-only check and evidence export.** First complete the three-session
+example in the [README](README.md#run-the-connected-market-lab), then allow
+at least one 15-second scrape. After an API restart, run a manual scan
+before checking graph counters. Use the existing Grafana host port:
+
+```bash
+bash scripts/check-recall.sh "$port" --session 2026-12-21 --market BOTH --portfolio standard
+```
+
+The check needs seven healthy services, both loopback bindings, a scored
+review and the requested saved decision. It verifies saved checkpoints
+against the fictional simulator in memory and compares run IDs, hashes,
+scores and any closed net with MLflow. It runs the panel expressions from
+the Grafana container against private Prometheus; the authenticated UI
+remains an owner check. The exporter goes through the Streamlit container,
+Node-RED and FastAPI with `history` and `reopen` only. It verifies the
+stored cutoff receipt and the source of each frozen prior case before
+writing `market-export.XXXXXXXX/research.md` in a new ignored directory.
+No current-scan outcome is included. Open that folder as a separate vault
+in Obsidian, or preview the file in VS Code. The note is a one-way export;
+manual edits do not become historical evidence. No personal vault, plugin
+or account is required to generate the note.
+
+To stop only the add-on, retaining its volume:
+
+```bash
+RECALL_GID="$(id -g)" RECALL_GRAFANA_PORT="$port" docker compose --env-file /dev/null \
+  -p lab-market-recall -f compose.connected-market.yaml -f compose.market-memory.yaml \
+  -f compose.market-recall.yaml -f compose.recall-monitoring.yaml stop grafana
+```
+
+Stop Grafana before stopping the six base services. Resume those services
+first, then use the start script with the same port. Never remove volumes.
+
+## Offline research pipeline
+
+One-shot fictional development worker only. Use the cached full-worker
+prerequisites in [development images](#development-images-for-the-offline-market).
+Check that the development tag is unused and stop for conflicts. No new
+Compose project, service, host port or secret is required. Use a local
+builder with approved build dependencies; a cold build needs package
+access. From the repository root:
+
+```bash
+docker buildx build --builder default --load --pull=false --tag agentic-trading-lab-worker:research-v1 .
+```
+
+Run the [network-disabled report commands](README.md#run-a-fictional-research-report).
+The lightweight `market` target still supports the standalone scanner,
+not `research-market`. Use the full worker for this command. The options
+are the same session, exchange and portfolio choices as `scan-market`;
+the research default date is the last fictional session. `--html -`
+streams HTML instead of JSON. Do not mount a personal vault or provide
+credentials. An invalid feed, unverified citation or reader error stops
+the command; do not treat a redirected file from a failed run as a result.
+
+The [packaged CSV](src/agentic_trading_lab/fictional_moves.csv) contains
+20 fictional weekdays of INR moves on equal INR 10,000 observations.
+The calendar is synthetic, not an exchange calendar. The [bundled
+notes](src/agentic_trading_lab/research_notes/) use JSON front matter.
+Only approved, role-permitted, same-horizon notes for eligible codes or
+GLOBAL can be cited. Publication, receipt and availability must all precede
+09:00 IST. Revisions are resolved after filtering. These are separate
+from exported Obsidian notes and do not change the market receipt.
+
+LangGraph runs ingestion, forecasting and the three reader roles. The
+logistic model uses last return, compounded five-session momentum,
+population volatility of five returns and excess momentum over the sector
+in percentage points. A sample ending at open `i` uses observations only
+through `i-2`, because even open `i-1` was unknown at its 09:00 forecast.
+Each model is refit at its own forecast origin. The scores use the same
+earlier eligible names (including skips) and only comparable opens known
+before the report cutoff. The HTTPX mock uses a Chat Completions-shaped
+exchange with no external transport. It selects references, not orders or
+free-form claims. The result is not fed into portfolio accounting, MLflow
+or model promotion. VIO, OmniRoute, live prices and schedules remain off.
+
+## Development images for the offline market
+
+**Development only, not the preview's 5.1 procedure.** These steps prepare
+images; they do not initialise accounts, run migrations, start a stack or
+close any deployment check. Use the owner-approved source revision, a local
+Docker builder and a separate development project. Do not overwrite image
+tags used by other checkouts. Never transfer working volumes or credential
+files to make a test pass.
+
+The [Dockerfile](Dockerfile) has three runnable targets. `market` uses the pinned
+Python base and the application source only. `worker` remains the default
+with the hash-locked packages, pinned Debian library, tests and fictional
+fixtures. `worker-offline` uses [pre-staged dependencies](#reproducible-offline-worker)
+instead. All three run as UID/GID 10001. Only the default full build needs
+package registry access on a cold cache; runtime does not need that access.
+
+1. Inspect `python:3.12.16-slim-bookworm` locally. If missing, obtain
+   approval for `docker pull python:3.12.16-slim-bookworm` or an approved
+   verified image-only transfer. Check platform and digest. Build and
+   [run the scanner alone](README.md#run-the-same-scan-in-docker) using
+   [compose.market.yaml](compose.market.yaml). Its tag is
+   `agentic-trading-lab-market:offline-v1`. The `market` build has no
+   package install step. A missing base may still trigger registry access.
+2. For the separate full development build, use
+   [compose.market-test.yaml](compose.market-test.yaml) **after** the
+   base and tools manifests. It pins the worker, API and Streamlit to
+   `agentic-trading-lab-worker:market-v1`, leaving `:d1` alone. Check the
+   non-gateway model without loading service environment files:
+
+```bash
+images=(docker compose --env-file /dev/null -p lab-market-build \
+  -f compose.yaml -f compose.tools.yaml -f compose.market-test.yaml \
+  --profile tools --profile workflow --profile review --profile monitoring --profile replay)
+"${images[@]}" config --no-env-resolution --images | sort -u
+```
+
+3. Expect the new worker tag and exactly five other images: pgvector,
+   Node-RED, MLflow, Prometheus and Grafana. Check each with `docker image
+   inspect`. If a dependency is missing, use only its printed pinned tag
+   with an approved `docker pull` or a verified image-only transfer. Do not
+   pull the project worker, substitute `latest`, or start the profiles.
+   Stop for any unapproved existing tag, platform mismatch or access error.
+4. After approval for build-time dependencies, build the worker from
+   the checkout. The following test uses no database, provider file or
+   project mounts. It skips the PostgreSQL integration class and the
+   optional local macro snapshot. Neither skip is deployment evidence.
+
+```bash
+docker buildx build --builder default --load --pull=false \
+  --tag agentic-trading-lab-worker:market-v1 .
+docker run --rm --pull never --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+  --env HOME=/tmp --entrypoint python agentic-trading-lab-worker:market-v1 \
+  -B -m unittest discover -s tests -v
+```
+
+For a separately approved deployment, keep a machine-specific ports
+override **outside Git** and supply it last. Recheck both Windows and WSL.
+Replace only conflicting loopback host bindings, not container ports,
+health checks or service names. The scanner does not need that override.
+
+### Reproducible offline worker
+
+Use Linux amd64, a local BuildKit builder with named contexts (tested with
+Buildx 0.25.0 / BuildKit 0.23.2) and the already verified
+`python:3.12.16-slim-bookworm` image. The tested base image ID is
+`sha256:f4a31709c79ea38eafccf1234211e87d36625b5f9752d3df28319b43b48c0f23`.
+Verify that ID and the platform locally before going offline. The build
+uses Pydantic 2.14.4, psycopg 3.3.10, psycopg-pool 3.3.4 and setuptools
+80.9.0 from [requirements.lock](requirements.lock). To update the lock
+deliberately, use Python 3.12 with `pip-tools==7.7.0` and the command at
+the top of the lock. Do not regenerate it during an offline build.
+
+**Separate preparation step (approved downloads only).** Either obtain a
+verified staged directory from the owner or populate an empty directory
+outside this checkout as follows. The preparation container receives only
+the public dependency lock and output directory. No application data,
+provider files or environment files are needed.
+
+```bash
+stage=$(mktemp -d)
+docker run --rm --pull never --network bridge --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=768m \
+  --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  --mount "type=bind,src=$PWD/requirements.lock,dst=/requirements.lock,readonly" \
+  --mount "type=bind,src=$stage,dst=/staged" \
+  python:3.12.16-slim-bookworm python -m pip --isolated --disable-pip-version-check download \
+  --no-cache-dir --only-binary=:all: --require-hashes --dest /staged -r /requirements.lock
+curl --fail --silent --show-error --output "$stage/libgomp1.deb" \
+  'https://deb.debian.org/debian/pool/main/g/gcc-12/libgomp1_12.2.0-14+deb12u1_amd64.deb'
+echo "48fec46bda7f5b1638b9e959889bfbc20491247d402d120bb152687eb48143d7  $stage/libgomp1.deb" | sha256sum -c -
+```
+
+**Disconnected build.** Stop on any missing file, hash error or occupied
+tag. `stage` must contain just the matching wheels and the pinned
+`libgomp1.deb`. The offline target extracts that verified native package
+without running a package manager against a repository. Only the installed
+files are copied to the final runtime; the staged directory is never baked
+into it. Keep the same source tree (including uncommitted changes), base
+image, builder, architecture, dependency set and epoch for both builds.
+
+```bash
+epoch=$(git --no-pager log -1 --format=%ct)
+for tag in r2p-check-a r2p-check-b; do
+  docker buildx build --builder default --pull=false --no-cache --network=none \
+    --platform linux/amd64 --build-context "staged=$stage" \
+    --build-arg "SOURCE_DATE_EPOCH=$epoch" --target worker-offline --load \
+    --tag "agentic-trading-lab-worker:$tag" . || exit 1
+done
+docker image inspect --format '{{.Id}}' \
+  agentic-trading-lab-worker:r2p-check-a agentic-trading-lab-worker:r2p-check-b
+docker run --rm --pull never --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+  -e HOME=/tmp -e LANGSMITH_TRACING=false -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
+  --entrypoint python agentic-trading-lab-worker:r2p-check-a -IB -c \
+  'import pydantic, psycopg_pool, lightgbm; from agentic_trading_lab import connected_market, research_contracts'
+```
+
+Require identical image IDs and successful imports. In the same networkless
+worker run `python -B -m unittest discover -s tests -k ResearchHandoffTests
+-k ResearchContractTests -k portable_baseline -k isolated_postgres_baseline`.
+Rebuild `--target market` under a separate unused tag and compare its
+`scan-market --session 2026-12-17 --market BOTH --portfolio standard`
+output byte-for-byte with the prior scanner. Do not switch the running
+portfolio to either development tag as part of packaging verification.
+
 ## D2/D3 local tool overlay (development branch only)
 
 **Reference after the relevant checks pass.** This section describes
@@ -995,8 +1827,8 @@ intended service operation, not evidence that all profiles work. Follow
 the [review gates](docs/deployment-review.md) first. The examples use
 `agentic-d3` only for a separate, owner-approved deployment. Do not reuse
 its database for automated tests or overwrite a live worker image.
-The API and Node-RED workflow and monitoring profile have been checked on
-the current preview branch; see the OpenSpec task list for remaining work.
+The API and Node-RED workflow, fictional MLflow experiment and monitoring
+profile have recorded checks; see the OpenSpec task list for remaining work.
 
 The `compose.tools.yaml` overlay is for local development on
 `wip/d2-d3-tools`; it is not part of the D1 deployment. It adds opt-in

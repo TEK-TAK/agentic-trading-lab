@@ -8,5 +8,8 @@
 !fixtures/**
 !tests/
 !tests/**
+!scripts/init-d1-secrets.py
 !vault/
 !vault/Example.md
+**/__pycache__/
+**/*.pyc

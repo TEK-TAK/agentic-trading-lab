@@ -6,8 +6,13 @@ from datetime import date, datetime, time, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    import psycopg
+
+    from .research_contracts import ResearchRunRequest
 
 
 SYNTHETIC_VECTOR_VERSION = "d1-synthetic-v1"
@@ -17,7 +22,7 @@ class EvidenceFixtureError(ValueError):
     """Raised when a fictional evidence fixture is malformed or changed."""
 
 
-def _read_fixture(path: Path, root: Path) -> tuple[dict[str, object], str, str]:
+def read_markdown_fixture(path: Path) -> tuple[dict[str, object], str, str]:
     raw = path.read_bytes()
     text = raw.decode("utf-8")
     if not text.startswith("---\n"):
@@ -43,7 +48,7 @@ def load_markdown_fixtures(admin_dsn: str, fixture_dir: Path) -> int:
     paths = sorted(fixture_dir.glob("*.md"))
     if not paths:
         raise EvidenceFixtureError(f"No Markdown fixtures found in {fixture_dir}.")
-    records = [(_read_fixture(path, fixture_dir), path) for path in paths]
+    records = [(read_markdown_fixture(path), path) for path in paths]
     records.sort(key=lambda item: str(item[0][0]["published_at"]))
     loaded = 0
     with psycopg.connect(admin_dsn) as conn:
@@ -161,6 +166,56 @@ eligible_passages AS MATERIALIZED (
 """
 
 
+_RESEARCH_FILTERS = """
+WITH eligible_documents AS MATERIALIZED (
+    SELECT d.*
+    FROM research_v1.evidence_documents AS d
+    WHERE d.batch_id = %s AND d.data_class = 'fictional'
+      AND (
+          (d.scope = 'shared_fixture' AND d.experiment_id IS NULL AND d.book_id IS NULL)
+          OR (d.scope = 'experiment' AND d.experiment_id = %s AND d.book_id IS NULL)
+          OR (d.scope = 'book' AND d.experiment_id = %s AND d.book_id = %s)
+      )
+      AND (d.evidence_type = 'note' OR d.scope = 'book')
+      AND d.publication_status = 'approved'
+      AND 'paper_analyst' = ANY(d.access_roles)
+      AND d.trading_horizon = %s
+      AND (
+          (d.scope_level = 'issuer' AND d.issuer_id = ANY(%s::text[])
+           AND d.granularity <> 'exchange_aggregate')
+          OR (d.issuer_id = 'GLOBAL' AND d.scope_level IN ('market', 'global')
+              AND (d.granularity <> 'exchange_aggregate' OR d.scope_level = 'market'))
+      )
+      AND d.published_at < %s AND d.received_at < %s AND d.available_from < %s
+      AND (
+          (NOT d.requires_settlement AND d.settlement_status IS NULL AND d.settled_at IS NULL)
+          OR (d.settlement_status = 'settled' AND d.settled_at < %s)
+      )
+),
+active_documents AS MATERIALIZED (
+    SELECT d.*
+    FROM eligible_documents AS d
+    WHERE NOT EXISTS (
+        SELECT 1 FROM eligible_documents AS newer
+        WHERE newer.scope = d.scope
+          AND newer.experiment_id IS NOT DISTINCT FROM d.experiment_id
+          AND newer.book_id IS NOT DISTINCT FROM d.book_id
+          AND newer.issuer_id = d.issuer_id AND newer.scope_level = d.scope_level
+          AND newer.evidence_type = d.evidence_type
+          AND newer.evidence_id = d.evidence_id AND newer.supersedes_revision_id = d.revision_id
+    )
+),
+eligible_passages AS MATERIALIZED (
+    SELECT d.scope, d.issuer_id, d.evidence_id, d.revision_id, p.passage_id,
+           d.granularity, d.scope_level, p.heading, p.passage, d.document_sha256, d.evidence_type,
+           d.published_at, d.received_at, d.available_from, d.settled_at,
+           p.vector_version, p.search_vector, p.synthetic_embedding
+    FROM active_documents AS d
+    JOIN research_v1.evidence_passages AS p USING (document_id)
+)
+"""
+
+
 def session_cutoff_ist(session: str, cutoff_ist: str) -> datetime:
     """Combine an ISO market session and local cutoff in Asia/Kolkata."""
     try:
@@ -188,6 +243,86 @@ def _vector_literal(vector: Sequence[float] | None) -> str | None:
     return "[" + ",".join(f"{value:.8f}" for value in values) + "]"
 
 
+def _validate_search(query: str, vector: Sequence[float] | None, limit: int) -> str | None:
+    if not query.strip():
+        raise ValueError("Search query cannot be empty.")
+    if not 1 <= limit <= 100:
+        raise ValueError("Result limit must be between 1 and 100.")
+    return _vector_literal(vector)
+
+
+def _rank_passages(
+    conn: psycopg.Connection, filters: str, params: tuple, columns: str, key: tuple[str, ...],
+    query: str, vector_value: str | None, limit: int,
+) -> list[dict]:
+    """Both stores rank the same materialized candidates in each search mode."""
+    from psycopg.rows import dict_row
+
+    # Only fixed column names and CTEs from this module enter the SQL.
+    tie_break = ", ".join(key)
+    merged = {}
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            filters + f"""
+            SELECT {columns} FROM eligible_passages
+            WHERE search_vector @@ plainto_tsquery('english', %s)
+            ORDER BY ts_rank(search_vector, plainto_tsquery('english', %s)) DESC, {tie_break}
+            LIMIT %s
+            """,
+            (*params, query, query, limit),
+        )
+        rows = {"text_rank": cur.fetchall()}
+        if vector_value is not None:
+            cur.execute(
+                filters + f""",
+                eligible_vectors AS MATERIALIZED (
+                    SELECT * FROM eligible_passages WHERE vector_version = %s
+                )
+                SELECT {columns} FROM eligible_vectors
+                ORDER BY synthetic_embedding <=> %s::vector, {tie_break}
+                LIMIT %s
+                """,
+                (*params, SYNTHETIC_VECTOR_VERSION, vector_value, limit),
+            )
+            rows["vector_rank"] = cur.fetchall()
+
+    # Reciprocal-rank fusion keeps scores from the two engines comparable.
+    for method, matches in rows.items():
+        for rank, row in enumerate(matches, start=1):
+            identity = tuple(row[name] for name in key)
+            if identity not in merged:
+                merged[identity] = {
+                    name: value.isoformat() if isinstance(value, datetime) else value
+                    for name, value in row.items()
+                }
+                merged[identity].update(text_rank=None, vector_rank=None, score=0.0)
+            entry = merged[identity]
+            entry[method] = rank
+            entry["score"] += 1.0 / (60 + rank)
+    ordered = sorted(merged, key=lambda identity: (-merged[identity]["score"], identity))
+    return [merged[identity] for identity in ordered[:limit]]
+
+
+def _research_passages(
+    conn: psycopg.Connection, request: ResearchRunRequest, issuer_ids: list[str],
+    query: str, vector: Sequence[float] | None, limit: int,
+) -> list[dict]:
+    cutoff = _timestamp(request.cutoff)
+    params = (
+        request.batch_id, request.experiment_id, request.experiment_id, request.book_id,
+        request.horizon, issuer_ids, cutoff, cutoff, cutoff, cutoff,
+    )
+    columns = """
+        scope, issuer_id, evidence_id, revision_id, passage_id, granularity, scope_level, heading,
+        passage, document_sha256, evidence_type, published_at, received_at, available_from, settled_at
+    """
+    # Within this batch there is at most one eligible owner of each scope.
+    return _rank_passages(
+        conn, _RESEARCH_FILTERS, params, columns, ("passage_id", "scope", "revision_id"),
+        query, _validate_search(query, vector, limit), limit,
+    )
+
+
 def search_evidence(
     reader_dsn: str,
     query: str,
@@ -203,75 +338,19 @@ def search_evidence(
     """Search eligible local evidence with PostgreSQL full-text and optional pgvector."""
     import psycopg
 
-    if not query.strip():
-        raise ValueError("Search query cannot be empty.")
-    if not 1 <= limit <= 100:
-        raise ValueError("Result limit must be between 1 and 100.")
+    vector_value = _validate_search(query, vector, limit)
     cutoff = _timestamp(as_of)
-    vector_value = _vector_literal(vector)
     common = (
         role, issuer_id, trading_horizon, evidence_id, evidence_id,
         cutoff, cutoff, cutoff, cutoff,
     )
-    text_rows = []
-    vector_rows = []
     select_columns = """
-        p.passage_id, p.evidence_id, p.revision_id, p.source_path, p.title,
-        p.heading, p.passage, p.published_at, p.received_at, p.available_from,
-        p.issuer_id, p.trading_horizon, p.vector_version
+        passage_id, evidence_id, revision_id, source_path, title,
+        heading, passage, published_at, received_at, available_from,
+        issuer_id, trading_horizon, vector_version
     """
     with psycopg.connect(reader_dsn) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SET TRANSACTION READ ONLY")
-            cur.execute(
-                _BASE_FILTERS
-                + f"""
-                SELECT {select_columns}, ts_rank(p.search_vector, plainto_tsquery('english', %s)) AS score
-                FROM eligible_passages AS p
-                WHERE p.search_vector @@ plainto_tsquery('english', %s)
-                ORDER BY score DESC, p.passage_id
-                LIMIT %s
-                """,
-                (*common, query, query, limit),
-            )
-            text_rows = cur.fetchall()
-            if vector_value is not None:
-                cur.execute(
-                    _BASE_FILTERS
-                    + f"""
-                    SELECT {select_columns}
-                    FROM eligible_passages AS p
-                    WHERE p.vector_version = %s
-                    ORDER BY p.synthetic_embedding <=> %s::vector, p.passage_id
-                    LIMIT %s
-                    """,
-                    (*common, SYNTHETIC_VECTOR_VERSION, vector_value, limit),
-                )
-                vector_rows = cur.fetchall()
-
-    # Reciprocal-rank fusion keeps scores from the two engines comparable.
-    merged: dict[str, dict[str, object]] = {}
-    for rank, row in enumerate(text_rows, start=1):
-        merged[row[0]] = {
-            "passage_id": row[0], "evidence_id": row[1], "revision_id": row[2],
-            "source_path": row[3], "title": row[4], "heading": row[5], "passage": row[6],
-            "published_at": row[7].isoformat(), "received_at": row[8].isoformat(),
-            "available_from": row[9].isoformat(), "issuer_id": row[10],
-            "trading_horizon": row[11], "vector_version": row[12],
-            "text_rank": rank, "vector_rank": None, "score": 1.0 / (60 + rank),
-        }
-    for rank, row in enumerate(vector_rows, start=1):
-        entry = merged.setdefault(
-            row[0],
-            {
-                "passage_id": row[0], "evidence_id": row[1], "revision_id": row[2],
-                "source_path": row[3], "title": row[4], "heading": row[5], "passage": row[6],
-                "published_at": row[7].isoformat(), "received_at": row[8].isoformat(),
-                "available_from": row[9].isoformat(), "issuer_id": row[10],
-                "trading_horizon": row[11], "vector_version": row[12],
-                "text_rank": None, "vector_rank": None, "score": 0.0,
-            },
+        conn.execute("SET TRANSACTION READ ONLY")
+        return _rank_passages(
+            conn, _BASE_FILTERS, common, select_columns, ("passage_id",), query, vector_value, limit,
         )
-        entry["vector_rank"] = rank
-        entry["score"] = float(entry["score"]) + 1.0 / (60 + rank)
-    return sorted(merged.values(), key=lambda row: (-float(row["score"]), str(row["passage_id"])))[:limit]

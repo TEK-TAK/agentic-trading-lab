@@ -7,7 +7,9 @@ name = "agentic-trading-lab"
 version = "0.1.0"
 description = "Deterministic Indian equity paper-trading lab (Milestone 1: paper ledger & worker)."
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pydantic==2.14.4",
+]
 
 [project.optional-dependencies]
 api = [
@@ -16,6 +18,7 @@ api = [
 ]
 db = [
     "psycopg[binary]==3.3.10",
+    "psycopg-pool==3.3.4",
 ]
 dev = [
     "pytest>=8.3",
@@ -23,6 +26,7 @@ dev = [
     "pip-tools==7.7.0",
 ]
 research = [
+    "httpx==0.29.0",
     "duckdb==2.0.1",
     "lightgbm==4.7.0",
     "numpy==2.5.5",
@@ -58,4 +62,4 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.setuptools.package-data]
-agentic_trading_lab = ["migrations/*.sql"]
+agentic_trading_lab = ["migrations/*.sql", "research_migrations/*.sql", "market_view.html", "fictional_moves.csv", "research_notes/*.md"]

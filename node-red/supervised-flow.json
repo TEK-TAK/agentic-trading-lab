@@ -1,0 +1,36 @@
+[
+    {
+        "id": "v2", "type": "tab", "label": "Manual supervised research"
+    },
+    {
+        "id": "read", "z": "v2", "type": "http in", "name": "Committed status only",
+        "method": "get", "url": "/market/v2/status", "x": 130, "y": 80, "wires": [["allow"]]
+    },
+    {
+        "id": "write", "z": "v2", "type": "http in", "name": "Manual command",
+        "method": "post", "url": "/market/v2/:action", "x": 130, "y": 150, "wires": [["allow"]]
+    },
+    {
+        "id": "allow", "z": "v2", "type": "function", "name": "Fixed destination and allowlist",
+        "func": "const req = msg.req;\nconst get = req.method === 'GET';\nconst action = get ? 'status' : req.params.action;\nconst allowed = ['start', 'advance', 'pause', 'resume', 'cancel', 'tracking-retry'];\nif (!get && !allowed.includes(action)) {\n    msg.statusCode = 404;\n    msg.payload = {detail:'Unknown command'};\n    return [null, msg];\n}\nmsg.method = get ? 'GET' : 'POST';\nmsg.url = 'http://api:8000/market/v2/' + action;\nif (get) {\n    const params = [];\n    for (const key of ['run_id', 'export']) {\n        if (req.query[key] !== undefined) params.push(key + '=' + encodeURIComponent(req.query[key]));\n    }\n    if (params.length) msg.url += '?' + params.join('&');\n    delete msg.payload;\n}\nmsg.headers = {'content-type':'application/json'};\nif (req.headers.authorization) msg.headers.authorization = req.headers.authorization;\nmsg.followRedirects = false;\nreturn [msg, null];",
+        "outputs": 2, "x": 380, "y": 110, "wires": [["relay"], ["finish"]]
+    },
+    {
+        "id": "relay", "z": "v2", "type": "http request", "name": "Private API",
+        "method": "use", "url": "", "ret": "txt", "senderr": false,
+        "x": 630, "y": 80, "wires": [["finish"]]
+    },
+    {
+        "id": "failed", "z": "v2", "type": "catch", "scope": ["allow", "relay"],
+        "name": "Transport failure", "x": 610, "y": 190, "wires": [["finish"]]
+    },
+    {
+        "id": "finish", "z": "v2", "type": "function", "name": "Keep API response status",
+        "func": "if (msg.error || !Number.isInteger(msg.statusCode)) {\n    msg.statusCode = 502;\n    msg.payload = {detail:'Private API unavailable'};\n}\nconst retry = msg.statusCode === 503 && msg.headers?.['retry-after'] === '1';\nmsg.headers = {'content-type':'application/json', 'x-market-flow':msg._msgid, 'cache-control':'no-store'};\nif (retry) msg.headers['retry-after'] = '1';\nreturn msg;",
+        "x": 850, "y": 110, "wires": [["response"]]
+    },
+    {
+        "id": "response", "z": "v2", "type": "http response", "name": "Reply",
+        "x": 1070, "y": 110, "wires": []
+    }
+]

@@ -1,0 +1,26 @@
+{
+  "graph_version": "predecision-v1",
+  "request": {
+    "version": "r2p.v1",
+    "run_id": "original-17",
+    "experiment_id": "trial-predecision-v1",
+    "book_id": "book-predecision-v1",
+    "market": "BOTH",
+    "session": "2026-12-17",
+    "horizon": "next_session",
+    "batch_id": "original-market-17",
+    "policy_version": "fictional-long-only-v1"
+  },
+  "roles": ["researcher", "analyst", "critic"],
+  "expected": {
+    "snapshot_hash": "834ed36305056de6732a656598be4413eb890c5d85112254e340a1370c94f52f",
+    "decision_id": "ed8f553166137d5e8123019623936a8cb4882caf137241996dead7c379c63704",
+    "checkpoint_id": "5160dbcc12feda2cc2b598a1255f676537500cacb9102f15c9014d43bc540143",
+    "cash_after_open_inr": "93991.00",
+    "shares_after_open": 12,
+    "scored": 3,
+    "review_id": "1a642f64535b622085a51475ebdf860927b1a1de8ad8cc60e4327c2f1b5bc87c",
+    "export_id": "fd25fc8c7308097473de366396f08a7465ee3fa8702baf806796eadbeb0a48f6",
+    "verdict": "engineering only"
+  }
+}

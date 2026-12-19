@@ -232,6 +232,350 @@ analysis should return event type, timestamp, source ID and uncertainty, not
 prices or orders. Do not let a modern model's knowledge of later events leak
 into historical features. Keep such analysis forward-only if this cannot be ruled out.
 
+#### Pre-decision rule
+
+For the [fictional pre-decision build](../DEPLOYMENT.md#pre-decision-research)
+the question is **“Do we have enough checked evidence to consider a new
+position?”**, not “How many models voted to buy?” The simulated analyst
+and critic read the same underlying observations. Their agreement is not
+independent confirmation.
+
+| Stage | What this lab requires |
+| --- | --- |
+| Eligibility | Screen all known listings. Keep exclusions, but choose no winner. Filter dated facts before resolving corrections. |
+| Recall | Use only earlier comparable, settled observations, including skips and counterexamples. An empty first lookup is valid. A failed database lookup is not an empty lookup. |
+| Research | Require an eligible filing per candidate, the approved global scenario note, numerical estimates for each candidate and complete role-specific citations. Expose conflicting directions to the critic. |
+| Selection | Only after coverage passes, rank by mean fictional change less costs. Keep the existing cash, issuer, single-name and exposure rules. Recheck the actual book before planning a purchase. |
+| Failure | Missing or invalid required research blocks **new entries**. Preserve the holding and allow normal exit processing. Storage errors abort the checkpoint. A 09:00 plan is never a fill. |
+| Evaluation | Score past forecasts only when their outcomes are known. Compare alternative rules later on unseen sessions, including no-trades, costs, turnover and drawdown. Never promote on these fixtures. |
+
+Coverage is a conservative engineering choice for this controlled
+exercise. It checks provenance, not whether the economic claims are true.
+The 20 observations, INR 10,000 notional and INR 15 buffer are inherited
+test inputs, not estimates of what an investor should use. No improvement
+in returns is implied.
+
+**Regression baseline.** In the pinned worker, run
+`python -B -m unittest discover -s tests -k portable_baseline -k isolated_postgres_baseline`.
+The scanner check hashes one canonical JSON array of 27 decisions in
+session, market (BOTH, NSE, BSE) and policy (standard, issuer-cap,
+low-cash) order. The book check replays the three simulated roles in
+memory against nine eight-step histories captured via the portfolio API
+on a disposable PostgreSQL instance. It uses `fictional-run` for scored
+reviews and omits only the raw numeric estimates from the comparison
+to avoid solver precision differences. Cited forecasts, audit stages,
+balances, fees, holdings and fills remain in scope. This is not a live
+database, provider or MLflow connectivity test. Keep new fixture versions
+separate rather than overwriting these references.
+
+#### Supervised research handoffs (`r2p.v1`)
+
+The [contract models](../src/agentic_trading_lab/research_contracts.py)
+describe the new handoffs, not an enabled API or database migration.
+The existing portfolio and the D1 supplied-price exercise keep their own
+request formats. Only `ResearchRunRequest` is caller input for starting
+an investigation. A fictional example:
+
+```json
+{
+  "version": "r2p.v1",
+  "run_id": "r17",
+  "experiment_id": "baseline",
+  "book_id": "standard",
+  "market": "BOTH",
+  "session": "2026-12-17",
+  "horizon": "next_session",
+  "batch_id": "fictional-17",
+  "policy_version": "fictional-long-only-v1"
+}
+```
+
+The server resolves references; an identifier grants no permissions.
+Do not send a ticker, ranking, price, fill, approval, balance, cutoff
+or manifest. Unknown fields and unrecognized wire versions are rejected.
+Use `model_validate_json` for wire input and `model_dump_json` for
+round trips. The models are immutable, including nested records.
+
+| Case | Example sequence and expected result |
+| --- | --- |
+| Normal | Resolve `fictional-17` to a fictional `MarketManifest` with four coverage fields. `FrozenRun.from_screen` binds the 09:00 IST unranked screen, model and graph to the request. Record each `ResearchPacket.digest()` in the checkpoint. A planned checkpoint references the matching decision. The 18 December 09:16 review can produce a `ForecastScore` for three matched observations. |
+| Late | A filing received at 08:59 but available at 09:00 IST is rejected from the 17 December packet, as is a case settling exactly then. Identify the missing item instead of changing the cutoff. At 09:00 on the 18th the next open is still unknown: zero scored, null metrics, no pending export. |
+| Blocked | After one unsuccessful recheck, save `stage=blocked`, `rechecks=1`, `blocked_reason=reader unavailable` and no new decision ID. Review existing exits independently. A paused `ControlState` retains its generation; it does not rewrite the research verdict. |
+| Retry | Reordering the request's JSON keys preserves its digest. A changed book or batch under `r17` has a different digest and must not resume that run. `PendingExport` for book step 3 keeps the same `export_id` on replay; compare the payload digest before confirming an existing result. Never replay a fill to retry tracking. |
+
+The screen ID, not just the snapshot hash, distinguishes policies on
+the same market data. Scores carry the existing review digest; export
+identity also includes the experiment and book. These validation checks
+do not themselves persist a checkpoint, enforce access grants or send an
+export. Run `python -B -m unittest discover -s tests -k ResearchContractTests`
+in the worker with the current source and tests.
+
+The shared examples are [the original three-role replay](../fixtures/research-to-paper/predecision-v1.json)
+and [the five-branch contract example](../fixtures/research-to-paper/five-branch-v2.json).
+Run `python -B -m unittest discover -s tests -k ResearchHandoffTests` offline.
+Each example keeps the start request separate from expected outputs. The
+V2 example changes only one prior liquidity observation on a copy of the
+market day. It supplies five sets of citations, not live specialist results.
+
+| Workstream | Handoff to verify |
+| --- | --- |
+| A - research | Resolve citations from the eligible screen; keep the original three findings separate from the five V2 packets. |
+| B - portfolio | Use the matching decision to simulate the opening; 12 shares and INR 93,991 cash are expected, not supplied. |
+| C - controls | Bind the request and control generation to the planned checkpoint. Its digest covers the packet IDs. |
+| D - evaluation | No matched outcomes at 09:00 on the 18th; three at 09:16. Both runs remain engineering only. |
+| E - tracking | Round-trip the pending export and compare its run, experiment, book, snapshot and decision with the saved checkpoint. |
+
+Neither a matching result nor a different score makes these two input
+batches a controlled comparison of research skill. No tracking service,
+private notes, provider files or model keys are required.
+
+#### Running the five-branch research workflow
+
+`supervised-research` is a manual, fictional worker command, not an
+upgrade of an active portfolio. Use the current source with the full worker
+and the [isolated research schema](../DEPLOYMENT.md#supervised-research-storage-development-only).
+The owner must supply `RESEARCH_V2_READER_URL` and `RESEARCH_V2_CHECKPOINT_URL`
+for that same disposable database. There is no fallback to D1, the existing
+portfolio, a personal vault or a model service. The reader needs scoped
+research access; the checkpoint writer needs to append the run and its
+research records. Never use a working book or the migration owner's login
+for a deployed service.
+
+From the project root inside that worker, send **only** the request, not
+the test's expected answers:
+
+```bash
+python -c 'import json; print(json.dumps(json.load(open("fixtures/research-to-paper/five-branch-v2.json"))["request"]))' \
+  | python -m agentic_trading_lab supervised-research
+```
+
+The three-role `predecision-v1` path still uses the original
+`researcher -> analyst -> critic` sequence and its existing receipts.
+V2 follows this sequence:
+
+1. Check the local source policy **before** opening payloads. Report the
+   four coverage fields, scope, purpose and expiry. Historical processing
+   is disabled even with a complete example licence. The small fictional
+   universe is a fixed sample, not exchange-wide coverage.
+2. Screen without selecting a winner at 09:00 IST. Resolve valid symbols
+   and share classes before venue selection. The fictional ASM stage 4/GSM
+   veto applies to entries, not exit eligibility. An unavailable opening
+   cannot produce a fill. Quarantine bad bars and unresolved actions; keep
+   raw prices separate from split-adjusted comparisons. A macro observation
+   dated yesterday but released this afternoon is still unavailable.
+3. Read eligible passages and earlier settled reviews in one read-only
+   repeatable-read transaction. Restrict batch, permissions, scope,
+   issuer, horizon, revision and times **before** limiting text and
+   synthetic-vector matches. Empty recall is a result; a failed lookup
+   is a storage error. The synthetic vectors are not semantic models.
+4. Freeze that context, then dispatch company/ownership, sector/peers,
+   macro/events, technical/liquidity and memory/cases in parallel. The
+   17 December example yields five branches for three candidates, or 15
+   first attempts. The in-process mock reports cited excerpts and computed
+   figures, not independent model opinions. A fuel hedge is not evidence
+   of FX protection. Aggregate flows cannot identify purchases of one stock.
+5. Join in stable order. One recoverable missing citation or unanswered
+   counterexample gets one targeted recheck for the **entire run**.
+   Reserve it durably before dispatch. A restart never refreshes the
+   original 60-second deadline or repeats a reserved call. Preserve the
+   attempts and any remaining objection. Unsupported values, wrong units,
+   missing required evidence, unresolved contradictions, timeouts and
+   reader outages block new entries. Optional unknowns and forecast
+   disagreement remain visible warnings, not votes or overrides.
+6. Compute the numerical comparisons and rank only after validation.
+   Repeating the same request reopens the saved result; a changed request
+   under the same key conflicts. Inspect `audit.status`, not just process
+   exit: `BLOCKED` is a recorded no-entry decision. Storage failures are
+   errors, not successful skips. This research command writes no portfolio
+   steps, fees or fills and does not send tracking events. Group 3 owns
+   book integration, including independent exit handling.
+
+For isolated checks run `python -B -m unittest discover -s tests -k
+MarketSnapshotTests -k SpecialistTests -k RecheckTests`. In the disposable
+cluster setup described in the storage guide, run
+`R2P_MIGRATION_TEST=1 python -B -m unittest discover -s tests -p test_scoped_retrieval.py`
+to include PostgreSQL ranking, cross-book exclusions and a restart after
+the retry reservation.
+
+#### Supervised fictional books
+
+The separate V2 path uses only the isolated `research_v1` tables. Pass
+`supervised_dsn` explicitly to the private API factory to opt in. The
+authenticated `POST /market/v2/advance` body contains the original
+`request`, the next integer `step` and the current control `generation`
+(initially zero). It does **not** accept stock selections, balances,
+approvals, fees or prices. Only the [isolated test overlay](../DEPLOYMENT.md#supervised-test-project-opt-in-not-an-upgrade)
+opts into this path, never an existing portfolio.
+
+Start from a completed or blocked research run. Advance steps 0/1 for the
+17th, 2/3 for the 18th and 4/5 for the 21st, using a new run ID and the
+corresponding batch for each session. The 22nd is exit-only: steps 6/7
+use the final run without ranking again. An even step freezes the 09:00
+plan; its odd step simulates the 09:16 opening. A blocked reader prevents
+new exposure, not a due exit. A suspended or unpriced holding cannot
+be counted as a sale. A missing mark leaves equity unknown, not zero.
+
+Experiment and book together scope locks, receipts, economic event IDs,
+positions and pending exports. The original `fictional-long-only-v1`,
+`fictional-issuer-cap-v1` and `fictional-low-cash-v1` versions use
+`single_exit_first`. The server chooses the limits and starting balance;
+the book name never supplies capital. A switch requires full sale and
+settled funding including charges before the opening. A partial exit
+retains the remainder and consumes the original exit fee only once.
+
+The research reference, run checkpoint, book snapshot, positions and
+applicable review/export commit together. A failed commit leaves the last
+plan and its reservations intact. Retry the **same** step and inputs; a
+changed input or a skipped step returns 409. A completed retry returns the
+stored result without new fills. A pending export ID is not a confirmed
+MLflow run. The independent forecast-window result is never added to
+book cash; only actual simulated fills change it. No tracking call is
+made inside a V2 book transaction.
+
+**Manual tracking recovery.** An unavailable tracker does not prevent
+startup or settlement. Once the private PostgreSQL-backed MLflow service
+is ready, select the **original forecast run**, not the session that
+revealed its outcome. Choose **Retry pending export**. The API matches
+the export, experiment, book, decision, snapshot, review, parameters
+and metric histories. It completes missing fields on a matching partial
+run or confirms a finished one without appending the metrics again.
+If unavailable, leave the request pending and retry later. A conflicting
+value, identity, duplicate history or ambiguous match records a conflict;
+do not delete the receipt or manually start another experiment. A busy
+export slot is a retryable 503, not a failed trade. The standalone scan
+still reports an unconfirmed experiment as an error.
+
+For [the outbox integration checks](../tests/test_supervised_book.py),
+use only the disposable `r2p-migration-test` cluster and a **new private
+test network** with the isolated tracker at `http://mlflow:5000`. Run
+`R2P_MIGRATION_TEST=1 R2P_TRACKING_TEST=1 python -B -m unittest discover -s tests -p test_supervised_book.py -k test_outbox_`.
+These tests deliberately create ambiguous and partial test runs. Never
+run them on a working project or its experiment store.
+
+**Manual controls.** The opt-in `POST /market/v2/control` accepts the
+original `request`, the last observed `generation` and one `action`:
+`pause`, `resume` or `cancel`. Each accepted transition appends a new
+generation. An immediate identical retry returns the recorded transition.
+Resume requires a pause; cancellation is terminal. A stale command or
+reply is a conflict, not permission to continue. Pause and resume do not
+reset the snapshot, deadline or recheck budget.
+
+The worker checks authority before dispatch, before joining replies and
+at the commit boundary. An in-flight reader can finish, but its obsolete
+answer cannot be saved. Controls and fills serialize on the run lock:
+if the fill committed first, cancellation cannot reverse it. If a plan
+was cancelled before the open, a fresh run ID with otherwise identical
+inputs can review the same opening for **exits only**. Its cancelled
+reservation cannot buy a replacement. Inspecting a previously committed
+step always returns that receipt rather than re-executing the operation.
+
+**Multi-position exercise.** Select `policy_version: multi_position_v1`
+only when starting a **fresh** experiment/book pair. No existing book is
+converted or funded by another. The [multi-position simulator](../src/agentic_trading_lab/multi_position.py)
+uses fictional INR 100,000 initial cash, INR 10,000 per intent and a
+INR 1,000 cash buffer. It can admit otherwise qualifying lower-ranked
+names, never those vetoed by evidence, costs, cash or issuer limits.
+The prior leader can be held, a displaced qualifier reduced, or an
+ineligible holding reviewed for sale. Outstanding sales stay due.
+
+Reserve notional and estimated charges in rank order. Net sale proceeds
+settle at the next fictional session cutoff. Check projected holdings
+plus reservations against INR 15,000 per issuer and INR 25,000 per sector;
+repeat the checks against actual survivors at the opening. Missing marks,
+INR 2,000 daily loss or INR 3,000 drawdown freeze additions but leave
+reductions eligible. Slippage depends on executed volume relative to
+available capacity, up to 20 basis points. It is already in the execution
+price and must not be subtracted a second time.
+
+The two **fictional**, not statutory, equity-delivery fee tables switch
+on 21 December 2026. The plan freezes the applicable date, venue, side
+and rates. Charge STT, exchange, SEBI, buy-side stamp and brokerage on
+actual executed turnover. Round STT half-up to rupees and the other
+components to paise. The exercise's GST base is rounded exchange, SEBI,
+brokerage and DP charges. Charge DP once per security across venues
+per positive sell day. Missing or overlapping terms prevent the affected
+trade and are shown as unresolved. These assumptions are engineering
+fixtures, not a recommendation or a claim about current exchange rates.
+
+Run `python -B -m unittest discover -s tests -p test_multi_position.py`
+for the pure simulator. Use `-p test_supervised_book.py` with the
+[disposable migration-test setup](../DEPLOYMENT.md#supervised-research-storage-development-only)
+and `R2P_MIGRATION_TEST=1` for the private API, rollback and control races.
+
+#### Reviewing a fictional trial
+
+Use [the offline commands](../README.md#offline-paper-evaluation) and
+[the preregistered fixture](../fixtures/research-to-paper/evaluation-plan.json).
+The owner supplies an isolated trial connection with read access to its
+research and book records and permission to append registrations,
+holdouts and results. Neither the deployed API nor MLflow has those
+write grants. Do not give them the offline trial or review connection.
+
+1. Register before any test run. The example compares `incumbent/standard`
+   and `challenger/standard`, BOTH, `fictional-long-only-v1`, starting
+   at INR 100,000. Use separate run IDs. Complete the plan and opening
+   on 17, 18 and 21 December in both books. Do not tune on the reserved
+   dates, reuse them under another trial ID or substitute another policy.
+2. Evaluate once. Date groups stay together. Labels overlapping the
+   boundary are purged. Scaling and logistic fitting use earlier
+   settled observations; later, still eligible dates fit the sigmoid.
+   The comparison uses saved reviews at the book cutoff, including
+   scored skips. Inspection and repeat evaluation reopen the frozen
+   result without fitting. Keep the exclusions and sparse bands.
+3. Review the evidence and run references, disagreements, duration,
+   attempted readings, rechecks and failures. The six error categories
+   separate missed retrievals, directional forecast misses, skipped rises
+   or considered declines, exposure differences, incomplete fills and
+   costs. These are diagnostics, not six additive sources of P&L.
+   Fee and slippage stresses hold quantities fixed. Never subtract
+   embedded slippage again or credit an independent forecast window.
+4. Require comparable books, complete marks, matched samples, adequate
+   calibration bands and the minimum gain including its paired
+   session-bootstrap lower bound. Reject unsafe, contaminated or
+   after-cost underperforming claims. Missing or sparse evidence stays
+   inconclusive. The fixture's Brier errors were about 0.3132 and 0.2713,
+   with five scored skips, seven pairs and four unresolved observations.
+   The candidate did **not** choose either book's fills. Both returned
+   -0.163% through the 21st; this is engineering evidence only.
+
+**Explicit human actions only.** `agentic-lab paper-trial review` reads
+one JSON command on stdin via a separate owner-controlled
+`RESEARCH_REVIEW_URL` socket. This offline role needs to inspect the
+trial, results, reviews and supporting cases and append trial reviews and
+approved evidence, not write the portfolio. No web route accepts reviews.
+Use `version: r2p.v1`, `trial_id`, the `result_hash` returned by `inspect`,
+`reason` and `action`. Never send credentials, private notes or live data.
+
+| Action | Required evidence and effect |
+| --- | --- |
+| `reject` | Preserve the reason against this exact result. The previous version remains unchanged. |
+| `draft` | Include a `draft` with `issuer`, `supporting_review` (a matched challenger review ID), `target_batch`, `lesson` and one to five `questions`. Drafts are not searchable. |
+| `approve_lesson` | Set `reference` to the draft's review ID. Only later eligible queries in the same challenger book and target batch may retrieve it, strictly after approval, settlement and evaluation. Questions and lessons are separate from trusted observations. |
+| `approve_paper` | Only a result marked `review required` can record a paper approval. Record the exact candidate, fitted result and previous version for a separately authorized fresh paper book. |
+| `rollback` | Set `reference` to the paper approval ID. Select the previous version for compatible paper work only; never change a previous decision or receipt. |
+
+The last two actions record decisions, not activation. No automatic
+promotion, reward update, risk change, reinforcement learning, provider
+activation or real capital follows from any score or approval.
+
+#### Evidence and limits of the pre-decision rule
+
+| Evidence reviewed | Application and limits |
+| --- | --- |
+| [Timmermann, *Forecast Combinations* (2006)](https://ideas.repec.org/h/eee/ecofch/1-04.html) discusses how gains from combining forecasts depend on the correlation of their errors. | Both estimates here use much of the same history. Record disagreement and expose the opposing estimate. Neither unanimity nor a particular voting threshold was established by this research. |
+| [Novy-Marx and Velikov, *A Taxonomy of Anomalies and Their Trading Costs*](https://www.nber.org/papers/w20721) find that trading costs erode measured strategy returns, particularly with high turnover. | Retain the cost deduction and distinguish holding from re-entry. Measure turnover in future comparisons. Their US findings do not set Indian fees or an INR threshold. |
+| [Cerqueira, Torgo and Mozetič (2020), §4.2.2](https://link.springer.com/article/10.1007/s10994-020-05910-7) find repeated out-of-sample evaluation useful for non-stationary series. | Keep the strict information cutoff. Compare rules on successive unseen periods, not shuffled observations. The current short fixture tests timing, not long-run performance. |
+| [UK PRA SS1/23, *Model risk management principles for banks*](https://www.bankofengland.co.uk/prudential-regulation/publication/2023/may/model-risk-management-principles-for-banks-ss) identifies governance, independent validation and risk mitigation as separate responsibilities. | Keep the numerical limits and simulator independent of reader text. This is a governance analogy, not an Indian legal requirement. Three simulated roles are not independent human or model validation. |
+
+**Before considering a voting rule:** fix its definition and costs in
+advance. Replay a separate agreement-only rule on the same dates, eligible
+names and starting balances. Track skipped opportunities and turnover as
+well as after-cost return and drawdown. Measure probability error on all
+comparable forecasts, not just executed trades. Reserve the final period
+for one untouched evaluation. [Harvey, Liu and Zhu (2016)](https://www.nber.org/papers/w20592)
+explain why testing many financial hypotheses can make a lucky result look
+convincing. No such challenger or automatic promotion runs in this build.
+
 #### Retrieval from the first build
 
 Start with a small **fictional** corpus in D1 alongside the journal. Design

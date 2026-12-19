@@ -1,0 +1,8 @@
+# Use last with compose.yaml and compose.tools.yaml for the development worker.
+services:
+  worker:
+    image: agentic-trading-lab-worker:market-v1
+  api:
+    image: agentic-trading-lab-worker:market-v1
+  streamlit:
+    image: agentic-trading-lab-worker:market-v1

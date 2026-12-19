@@ -1,0 +1,14 @@
+services:
+  api:
+    image: agentic-trading-lab-worker:predecision-v1
+    environment:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+  streamlit:
+    image: agentic-trading-lab-worker:predecision-v1
+    environment:
+      LANGSMITH_TRACING: "false"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+  insights:
+    image: agentic-trading-lab-worker:predecision-v1

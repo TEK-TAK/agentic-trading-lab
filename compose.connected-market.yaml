@@ -1,0 +1,144 @@
+name: lab-connected-market
+
+x-service: &service
+  init: true
+  pull_policy: never
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=96m"]
+  restart: unless-stopped
+  cpus: 1
+  mem_limit: 640m
+
+x-check: &check
+  interval: 10s
+  start_interval: 2s
+  start_period: 30s
+  timeout: 5s
+  retries: 6
+
+services:
+  mlflow:
+    <<: *service
+    image: ghcr.io/mlflow/mlflow:v3.18.2-full
+    user: "10001:10001"
+    mem_limit: 1280m
+    entrypoint: ["mlflow", "server"]
+    command:
+      - --backend-store-uri=file:///var/tmp/market-runs
+      - --no-serve-artifacts
+      - --host=0.0.0.0
+      - --port=5000
+      - --workers=1
+      - --allowed-hosts=127.0.0.1:5000,mlflow:5000
+    environment:
+      HOME: /tmp
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+      MLFLOW_ALLOW_FILE_STORE: "true"
+    working_dir: /tmp
+    volumes: ["experiments:/var/tmp"]
+    networks: [tracking]
+    healthcheck:
+      <<: *check
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+
+  api:
+    <<: *service
+    image: agentic-trading-lab-worker:connected-market-v1
+    mem_limit: 1024m
+    entrypoint: ["python", "-m", "uvicorn"]
+    command: ["agentic_trading_lab.connected_market:start_private_api", "--factory", "--host=0.0.0.0", "--port=8000", "--workers=1"]
+    environment:
+      HOME: /tmp
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      MLFLOW_HTTP_REQUEST_TIMEOUT: "3"
+      MLFLOW_HTTP_REQUEST_MAX_RETRIES: "0"
+      LANGSMITH_TRACING: "false"
+    volumes: ["auth:/run/market"]
+    networks: [workflow, tracking, monitoring]
+    depends_on:
+      mlflow: {condition: service_healthy}
+    healthcheck:
+      <<: *check
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+
+  node-red:
+    <<: *service
+    image: nodered/node-red:5.0.11-24
+    user: "10001:10001"
+    entrypoint: ["node", "node_modules/node-red/red.js"]
+    command: ["--no-telemetry", "--userDir", "/tmp/data", "--settings", "/opt/market/settings.js"]
+    environment:
+      HOME: /tmp
+      NODE_OPTIONS: --max_old_space_size=384
+    volumes:
+      - ./node-red/market-settings.js:/opt/market/settings.js:ro
+      - ./node-red/market-flow.json:/opt/market/market-flow.json:ro
+      - auth:/run/market:ro
+    networks: [dashboard, workflow]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      <<: *check
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:1880/market',{method:'POST'}).then(r => process.exit(r.status === 401 ? 0 : 1))"]
+
+  streamlit:
+    <<: *service
+    image: agentic-trading-lab-worker:connected-market-v1
+    mem_limit: 896m
+    entrypoint: ["python", "-m", "streamlit"]
+    command:
+      - run
+      - /app/src/agentic_trading_lab/market_app.py
+      - --server.address=0.0.0.0
+      - --server.port=8501
+      - --server.headless=true
+      - --server.fileWatcherType=none
+      - --browser.gatherUsageStats=false
+    environment:
+      HOME: /tmp
+      MARKET_TOKEN_FILE: /run/market/token
+    volumes: ["auth:/run/market:ro"]
+    networks: [dashboard, loopback]
+    ports: ["127.0.0.1:8501:8501"]
+    depends_on:
+      node-red: {condition: service_healthy}
+    healthcheck:
+      <<: *check
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+
+  prometheus:
+    <<: *service
+    image: prom/prometheus:v3.17.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=1d"]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - samples:/prometheus
+    networks: [monitoring]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      <<: *check
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9090/-/ready"]
+
+networks:
+  dashboard: {internal: true}
+  workflow: {internal: true}
+  tracking: {internal: true}
+  monitoring: {internal: true}
+  loopback:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+
+volumes:
+  experiments:
+  samples:
+  auth:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64k,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec"

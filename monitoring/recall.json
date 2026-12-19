@@ -1,0 +1,49 @@
+{
+  "uid": "market-recall",
+  "title": "Market recall · service health",
+  "description": "Fictional research only. Counters reset when the API restarts. Opening saved research does not run graph steps.",
+  "editable": false,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": {"from": "now-1h", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "API scrape (1 = reachable)",
+      "description": "Prometheus can read the API, not proof of a successful research run.",
+      "gridPos": {"x": 0, "y": 0, "w": 8, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "up{job=\"agentic-lab-api\"}", "instant": true, "legendFormat": "API"}
+      ],
+      "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute", "steps": [
+        {"color": "red", "value": null}, {"color": "green", "value": 1}
+      ]}}, "overrides": []},
+      "options": {"colorMode": "background", "graphMode": "none"}
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Completed graph steps since API start",
+      "description": "A scan prepares, ranks and checks memory. Reveal runs only when a checkpoint is requested.",
+      "gridPos": {"x": 8, "y": 0, "w": 16, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (stage) (market_stage_completed_total{job=\"agentic-lab-api\"})", "instant": true, "legendFormat": "{{stage}}"}
+      ],
+      "options": {"textMode": "value_and_name", "graphMode": "none"}
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Market requests by HTTP status (includes saved research)",
+      "gridPos": {"x": 0, "y": 6, "w": 24, "h": 9},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (status) (agentic_lab_http_requests_total{job=\"agentic-lab-api\",route=\"/market\",method=\"POST\"})", "legendFormat": "HTTP {{status}}"}
+      ]
+    }
+  ]
+}

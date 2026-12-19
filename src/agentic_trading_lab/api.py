@@ -1,5 +1,6 @@
 """Internal HTTP API contract (FastAPI when installed) for paper worker calls."""
 
+from collections.abc import Callable
 from decimal import Decimal
 import hmac
 import os
@@ -30,7 +31,7 @@ def build_default_service() -> PaperLedgerService:
 def create_app(service: PaperLedgerService | None = None, *, api_token: str | None = None):
     """Create the FastAPI application exposing /health, POST /runs, and GET /runs/{run_id}."""
     try:
-        from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response  # type: ignore[import-not-found]
+        from fastapi import Depends, FastAPI, HTTPException, Query, Response  # type: ignore[import-not-found]
         from pydantic import BaseModel, Field  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError(
@@ -39,14 +40,12 @@ def create_app(service: PaperLedgerService | None = None, *, api_token: str | No
         ) from exc
 
     svc = service or build_default_service()
-    token = api_token or read_secret("WORKER_API_TOKEN")
-    if not token:
-        raise RuntimeError("WORKER_API_TOKEN must not be empty.")
     app = FastAPI(
         title="Agentic Trading Lab Worker (Paper Only)",
         version="0.1.0",
         description="Deterministic Milestone 1 paper-trading worker for local simulation.",
     )
+    require_local_token = configure_local_api(app, api_token or read_secret("WORKER_API_TOKEN"))
 
     class TradePayload(BaseModel):
         book: str = Field(default="paper-exercise")
@@ -67,30 +66,9 @@ def create_app(service: PaperLedgerService | None = None, *, api_token: str | No
         snapshot_hash: str | None = None
         trade: TradePayload
 
-    def require_local_token(authorization: str | None = Header(default=None)) -> None:
-        expected = f"Bearer {token}"
-        if authorization is None or not hmac.compare_digest(authorization, expected):
-            raise HTTPException(
-                status_code=401,
-                detail="A valid local bearer token is required.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-
-    @app.middleware("http")
-    async def collect_metrics(request, call_next):
-        response = await call_next(request)
-        route = request.scope.get("route")
-        route_name = getattr(route, "path", "unmatched")
-        _API_REQUESTS.labels(request.method, route_name, str(response.status_code)).inc()
-        return response
-
     @app.get("/health")
     def health() -> dict[str, object]:
         return svc.health()
-
-    @app.get("/metrics")
-    def metrics() -> Response:
-        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/vault/search", dependencies=[Depends(require_local_token)])
     def vault_search(
@@ -127,3 +105,51 @@ def create_app(service: PaperLedgerService | None = None, *, api_token: str | No
         return result.to_dict()
 
     return app
+
+
+def bearer_guard(token: str | None, viewer_token: str | None = None, *, read_only: bool = False):
+    from fastapi import Header, HTTPException
+
+    if not token or viewer_token == "" or token == viewer_token:
+        raise RuntimeError("API credentials must be non-empty and distinct.")
+
+    def require_local_token(authorization: str | None = Header(default=None)) -> None:
+        supplied = (authorization or "").encode()
+        if hmac.compare_digest(supplied, f"Bearer {token}".encode()):
+            return
+        if viewer_token and hmac.compare_digest(supplied, f"Bearer {viewer_token}".encode()):
+            if read_only:
+                return
+            raise HTTPException(403, "Operator authority required.")
+        raise HTTPException(
+            status_code=401, detail="A valid local bearer token is required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return require_local_token
+
+
+def configure_local_api(
+    app, token: str | None, viewer_token: str | None = None, *, extra_metrics: Callable[[], bytes] | None = None,
+):
+    """Share authentication and request metrics, never service credentials or ledger access."""
+    from fastapi import Response
+
+    require_local_token = bearer_guard(token, viewer_token)
+
+    @app.middleware("http")
+    async def collect_metrics(request, call_next):
+        response = await call_next(request)
+        route = request.scope.get("route")
+        route_name = getattr(route, "path", "unmatched")
+        _API_REQUESTS.labels(request.method, route_name, str(response.status_code)).inc()
+        return response
+
+    @app.get("/metrics")
+    def metrics() -> Response:
+        content = generate_latest()
+        if extra_metrics:
+            content += extra_metrics()
+        return Response(content=content, media_type=CONTENT_TYPE_LATEST)
+
+    return require_local_token

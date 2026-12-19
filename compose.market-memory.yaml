@@ -1,0 +1,60 @@
+name: lab-market-memory
+
+services:
+  research-db:
+    image: pgvector/pgvector:1.0.0-pg17-bookworm
+    pull_policy: never
+    user: postgres
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          initdb --auth-local=peer --auth-host=reject --encoding=UTF8 --no-locale
+        fi
+        exec postgres -c listen_addresses='' -k /var/run/postgresql
+    volumes:
+      - research_data:/var/lib/postgresql/data
+      - research_socket:/var/run/postgresql
+      - ./scripts/research-memory.sql:/opt/research-memory.sql:ro
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "/var/run/postgresql", "-U", "postgres", "-d", "postgres"]
+      interval: 10s
+      start_period: 20s
+      start_interval: 2s
+      timeout: 4s
+      retries: 6
+
+  api:
+    image: agentic-trading-lab-worker:memory-v1
+    user: "33:33"
+    environment:
+      MARKET_MEMORY: postgres
+      RESEARCH_DB_URL: "dbname=postgres user=www-data host=/var/run/postgresql connect_timeout=3"
+    volumes: ["research_socket:/var/run/postgresql:ro"]
+    depends_on:
+      research-db: {condition: service_healthy}
+
+  node-red:
+    user: "33:33"
+
+  streamlit:
+    image: agentic-trading-lab-worker:memory-v1
+    user: "33:33"
+    environment:
+      MARKET_MEMORY: postgres
+    ports: !override ["127.0.0.1:8502:8501"]
+
+volumes:
+  research_data:
+  research_socket:
+  auth:
+    driver_opts:
+      o: "size=64k,uid=33,gid=33,mode=0700,nosuid,nodev,noexec"

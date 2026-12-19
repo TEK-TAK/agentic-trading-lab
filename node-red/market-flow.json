@@ -1,0 +1,37 @@
+[
+    {
+        "id": "fictional", "type": "tab", "label": "Manual market research"
+    },
+    {
+        "id": "start", "z": "fictional", "type": "http in",
+        "name": "Dashboard request", "method": "post", "url": "/market",
+        "x": 120, "y": 100, "wires": [["prepare"]]
+    },
+    {
+        "id": "prepare", "z": "fictional", "type": "function",
+        "name": "Forward JSON only",
+        "func": "msg.headers = {authorization: msg.req.headers.authorization, 'content-type': 'application/json'};\nmsg.followRedirects = false;\nreturn msg;",
+        "x": 340, "y": 100, "wires": [["analyse"]]
+    },
+    {
+        "id": "analyse", "z": "fictional", "type": "http request",
+        "name": "Private market API", "method": "POST", "ret": "txt",
+        "url": "http://api:8000/market", "senderr": true,
+        "x": 570, "y": 100, "wires": [["finish"]]
+    },
+    {
+        "id": "failure", "z": "fictional", "type": "catch",
+        "name": "Worker connection failed", "scope": ["prepare", "analyse"],
+        "x": 560, "y": 180, "wires": [["finish"]]
+    },
+    {
+        "id": "finish", "z": "fictional", "type": "function",
+        "name": "Return result or explicit error",
+        "func": "if (msg.error) { msg.statusCode = 502; msg.payload = {detail: 'Market API unavailable'}; }\nmsg.headers = {'content-type': 'application/json', 'x-market-flow': msg._msgid};\nreturn msg;",
+        "x": 830, "y": 100, "wires": [["reply"]]
+    },
+    {
+        "id": "reply", "z": "fictional", "type": "http response",
+        "name": "Dashboard result", "x": 1080, "y": 100, "wires": []
+    }
+]

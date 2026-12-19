@@ -6,6 +6,292 @@ a **Milestone 1 Python simulator** with a CLI, optional FastAPI routes and
 PostgreSQL and SQLite test backends. It does not fetch prices, run autonomous
 agents, connect to a broker or place orders.
 
+## Supervised investigation (isolated development workflow)
+
+Use the [V2 operator overlay](compose.supervised.yaml) **only on a fresh
+test project**. Follow the [isolated setup and owner checks](DEPLOYMENT.md#supervised-test-project-opt-in-not-an-upgrade)
+before starting the operator and viewer (default loopback ports 18504 and
+18505). Tracking and Grafana are optional, not startup dependencies.
+This does not upgrade the running 8504/8505 portfolio. The original
+three-reader path below stays separate.
+
+1. In the operator view choose an experiment, book, exchange, policy and
+   session. Start a new book on 17 December. Node-RED forwards a manual
+   request to the private API, which saves the run ID before dispatching
+   five simulated specialist branches. No schedule runs.
+2. Use **Refresh status** to inspect the saved stages. Pausing, resuming
+   and cancelling are explicit operations. After an interrupted worker,
+   pause then resume incomplete research; this never resets the deadline.
+3. Read coverage, exclusions, citations, objections and unknowns. Advance
+   the 09:00 plan separately from the 09:16 simulated opening. Start the
+   next session on the same book. Its opening can score the prior forecast.
+   An evaluation and a confirmed tracking export are different events.
+4. The viewer can read saved results but cannot start, advance, control or
+   retry tracking. **Prepare verified Markdown** checks the original source
+   revisions and receipts before offering a references-only local download.
+   Source changes stop the export. Reading never reruns the specialists.
+
+The isolated relay accepts only `GET /market/v2/status` and POST actions
+`start`, `advance`, `pause`, `resume`, `cancel` and `tracking-retry`.
+The API rotates two separate temporary credentials on startup. Each UI
+mounts its own credential read-only; the relay has neither file. A missing
+or expired credential returns 401, a viewer mutation 403, a conflicting
+request 409 and unavailable storage or tracking 503. See the
+[research and portfolio rules](docs/market-data-and-paper-trading.md#running-the-five-branch-research-workflow).
+
+### Offline paper evaluation
+
+On an authorized, **separate fictional trial database**, register the
+comparison before opening either of its books. With `RESEARCH_TRIAL_URL`
+set to its private PostgreSQL socket, use the full worker:
+
+```bash
+agentic-lab paper-trial register < fixtures/research-to-paper/evaluation-plan.json
+# Run the two registered books manually through their 21 December openings.
+agentic-lab paper-trial evaluate fictional-calibration-01
+agentic-lab paper-trial inspect fictional-calibration-01
+```
+
+The example yielded **7 matched outcomes out of 30 required**. Both
+books used the same trading policy. An offline forecast score is not a
+change in book returns. Read [the review rules](docs/market-data-and-paper-trading.md#reviewing-a-fictional-trial)
+before interpreting results or recording feedback. No model is activated.
+
+## Research before a portfolio decision
+
+The [pre-decision build](DEPLOYMENT.md#pre-decision-research) is an opt-in
+version of the portfolio worker, not a new dashboard or a live data feed.
+It changes the **09:00 planning step** for new fictional sessions:
+
+1. Check listings, timestamps, permitted filings and settled price history.
+   No winner has been chosen.
+2. Retrieve earlier cases from PostgreSQL. Give dated filings and Markdown
+   to the researcher, numerical estimates to the analyst, and earlier
+   counterexamples, disagreements and risk objections to the critic.
+3. Require the simulated roles to cite the relevant evidence. Incomplete
+   review blocks a new entry. It does not lock an existing holding in the book.
+4. Only then rank by the existing cost-adjusted rule and apply the book's
+   exposure, holding and cash limits. Disagreement is recorded, not a vote
+   that can override a limit. Only the simulator handles fills at 09:16.
+
+Open **Research used before selection** to see the actual frozen citations
+and stage sequence. **Run offline research** is a separate, retrospective
+comparison. An older book without that audit is never relabelled as having
+been researched beforehand. The [decision rule and evidence](docs/market-data-and-paper-trading.md#pre-decision-rule)
+explain why this is a safety check, not a tested return advantage.
+
+## Research a saved portfolio plan
+
+Open [Portfolio research](http://127.0.0.1:8505/) after starting the
+[read-only view](DEPLOYMENT.md#portfolio-research-view). It reads the
+same fictional books as [the portfolio dashboard](http://127.0.0.1:8504/).
+Use **8504** to advance a book and **8505** to examine it without advancing.
+
+1. Choose the exchange and starting scenario. If the book is empty, save
+   a 09:00 plan on 8504 first, then refresh 8505.
+2. Choose a **Decision cutoff (IST)** and click **Run offline research**.
+   Current cash and holdings describe the latest book. The report uses
+   the selected earlier plan, not the latest balance or a later fill.
+3. Compare the indicators and scores, then inspect **Researcher**,
+   **Analyst** and **Critic** for cited evidence. These are simulated
+   roles. Use **Download research HTML** or **Download research JSON**
+   to keep the report. Switching plans clears the previous report.
+
+For **BOTH / standard / 21 December**, the scanner can shortlist Dawn
+Skies while the book forbids buying it again. The research comparison
+does not override that rule.
+
+## Run a fictional research report
+
+Use the [offline research worker](DEPLOYMENT.md#offline-research-pipeline)
+to compare the scanner with a small logistic regression and inspect cited
+evidence. This standalone command uses the same report engine as the
+portfolio view but needs no account, API key, vault or database.
+Once the image is built, run from WSL Bash:
+
+```bash
+run=(docker run --rm --pull never --network none --read-only --cap-drop ALL
+  --security-opt no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,size=128m
+  -e HOME=/tmp -e LANGSMITH_TRACING=false -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1
+  agentic-trading-lab-worker:research-v1 research-market)
+output=$(mktemp -d ./market-export.XXXXXXXX)
+"${run[@]}" --html - > "$output/research.html" &&
+  "${run[@]}" > "$output/research.json" &&
+  printf 'Open %s/research.html\n' "$output"
+```
+
+Default: 21 December 2026, both exchanges, standard portfolio. Try
+`"${run[@]}" --session 2026-12-17 --portfolio low-cash` to see the earlier
+note revision and a cash veto. A note available at 09:00 and a correction
+at 09:04 cannot inform the 09:00 decision. No private notes are read.
+
+The indicators and scikit-learn model are computed locally. Researcher,
+analyst and critic are **simulated citation selectors**, not live AI.
+The HTML explains the inputs, estimates and objections. The JSON includes
+the unchanged decision, source references and hashes for the Markdown,
+model estimates, and the matched earlier outcomes. Lower Brier scores
+indicate smaller probability errors on that sample. Only three outcomes
+are comparable in the default example; this is not proof of profitability.
+
+## Run the connected market lab
+
+**For one continuous fictional portfolio**, open the [portfolio lab](http://127.0.0.1:8504/)
+after its [separate setup](DEPLOYMENT.md#continuous-portfolio). Select
+**Continuous portfolio**, choose an exchange and starting scenario, then
+click **Advance** once for each 09:00 plan and 09:16 opening. Each of the
+nine combinations has its own saved book. Reopening a completed book
+shows its history; choose an unused combination to start from scratch.
+**Save portfolio JSON** downloads the timeline. The other tabs still
+show independent research exercises, not this book's balances.
+
+In **BOTH / standard**, the 17 December purchase leaves INR 93,991 and
+12 Baywing shares. On the 18th the simulator sells them before buying
+39 Dawn Skies shares. Total cash is INR 90,087; INR 6,051 of it is
+unavailable until the next session. The blocked exit on the 21st leaves
+the shares in the book. The last fictional day has no price, so the
+position stays open and its value is unknown, not zero.
+
+**To compare new scans with earlier outcomes**, use the [recall lab](http://127.0.0.1:8503/)
+and [its separate setup](DEPLOYMENT.md#research-recall). The updated
+[architecture guide](docs/lab-explorer.html#start) distinguishes the
+working connections from the original plan. Use the same dashboard
+throughout; the local projects have independent storage.
+
+In the recall lab, scan **17 Dec / NSE + BSE / Standard** and reveal
+**Next open** before scanning **18 Dec** and **21 Dec**. The first
+outcomes arrive 16 minutes too late for the 18th. On the 21st, find
+Baywing and two counterexamples below the ranking. Each cites a previous
+decision, checkpoint and evidence revision. Look up its short ID under
+**Saved research**. This context is saved on the first scan, even if
+empty. It never changes the numerical forecast or authorizes an order.
+
+**To inspect the whole recall path**, add the [local Grafana dashboard and
+read-only verification](DEPLOYMENT.md#recall-monitoring-and-markdown). The
+check compares saved fictional reviews with MLflow, runs the dashboard's
+Prometheus queries from Grafana and exports an Obsidian-ready Markdown
+note. It does not submit another scan, write to a database or mount a vault.
+
+**To keep and reopen research**, use the [memory dashboard](http://127.0.0.1:8502/)
+with the [isolated PostgreSQL setup](DEPLOYMENT.md#persistent-research-memory).
+Choose **New scan** and follow the steps below. Switch to **Saved research**
+to reopen a decision with its original evidence, even after restarting the
+containers. **Decision only** hides all later prices. Only checkpoints you
+actually requested are offered. Reopening is read-only and does not create
+another experiment. Repeating identical inputs reuses the same record.
+This preserves research, not an ongoing portfolio or an automatically
+learning model.
+
+For the running development app, open **[Market lab](http://127.0.0.1:8501/)**
+on the same PC. If it is stopped, use the [local start and stop steps](DEPLOYMENT.md#connected-offline-market).
+This is a separate application from the portable HTML example below.
+
+1. Keep **2026-12-17 / NSE + BSE / Standard** and click **Run scan**.
+   Check the alternatives and expand **Evidence** for dated notes and exclusions.
+   **Save decision JSON** downloads a receipt compatible with `review-market`.
+2. Click **First open**, **Next session**, then **Next open**. Look for
+   12 shares bought, held, then sold, ending with INR 100,042. The first
+   two views have no score. The last shows the MLflow run and both scores.
+3. Switch to **Issuer Cap** or **Low Cash** and scan again for **NO TRADE**.
+   Changing inputs clears the previous result. Each scenario starts afresh.
+
+Each click requests real computation: Streamlit sends a request through a
+manual Node-RED flow to a private FastAPI service. LangGraph prepares the
+fictional inputs, runs the same scanner as the CLI, and only on review
+checks the decision ID and reveals observations. The footer shows the
+message, request, executed steps and decision ID. Prometheus samples the API.
+No language model is involved: the two estimates use 20 and 5 past fictional
+changes. Scores compare rules; they do not train or promote one.
+
+## Try the offline market scan
+
+On this development branch, choose a **fictional session and market**, not a
+stock or an exit price. The new [decision exercise](openspec/changes/offline-market-decision/specs/market-decision/spec.md)
+uses the existing Python CLI. It needs Python 3.12+ with `Asia/Kolkata`
+timezone data; no Docker, credentials, optional packages or internet.
+From the checkout root in WSL:
+
+```bash
+PYTHONPATH=src python3 -B -m agentic_trading_lab scan-market --html market-demo.html
+```
+
+Open `market-demo.html` in a browser. Choose a new filename to regenerate it;
+the command will not overwrite an existing file. The portable page bundles
+Python-computed scenarios, including their later review stages. It is not
+a live feed, a blind backtest or a persistent portfolio.
+
+1. **Shortlist:** 17 December, NSE + BSE, Standard. Eight venue listings
+   give six companies and three eligible shares. B ranks above A despite
+   fewer rises. Switch to **Baywing at cap** to see **NO TRADE**.
+2. **Evidence:** compare 17 and 18 December. An item at 09:00 and a
+   correction at 09:04 are unavailable at the first cutoff. The later
+   session sees the revision. A dual-published filing counts once.
+3. **Reveal outcome:** the first open can give a partial or missing fill.
+   At 09:00 on the next session there is still no score. After both valid
+   opens, compare the 20- and 5-observation forecasts on the same names,
+   including skips. Try 18 December for a blocked exit and 21 December
+   for a missing next price. No strategy is promoted.
+
+To keep a decision independently of the viewer, use **Save decision JSON**
+or redirect the CLI output. Review that unchanged file later:
+
+```bash
+PYTHONPATH=src python3 -B -m agentic_trading_lab scan-market --market BOTH --session 2026-12-17 --portfolio standard > decision.json
+PYTHONPATH=src python3 -B -m agentic_trading_lab review-market decision.json --as-of 2026-12-18T09:00:00+05:30
+PYTHONPATH=src python3 -B -m agentic_trading_lab review-market decision.json --as-of 2026-12-18T09:16:00+05:30
+PYTHONPATH=src python3 -B -m unittest discover -s tests -p 'test_market_decision.py' -v
+```
+
+`scan-market` emits only the 09:00 decision. `review-market` checks the
+entire receipt against the bundled inputs, rejecting changes, then replays
+only the observations available by the supplied time. It never appends
+to the accounting ledger. The receipts are reproducibility checks, not
+digital signatures. Keep generated files local.
+
+**How to read the example:** first filter venue status, prior liquidity
+and freshness, then choose the highest eligible liquidity score per share
+(ties by exchange code). Require a timely, approved filing and 20 settled
+changes on an equal INR 10,000 notional. Rank by mean change less estimated
+costs, breaking ties by share ID. Consider at most one name above INR 15
+net, subject to cash and issuer limits. The numbers are constructed for
+testing, not estimated from Indian market history. Context and prior-case
+notes are displayed, not silently added to the numerical score.
+
+The [fictional inputs](src/agentic_trading_lab/fictional_market.py),
+[selector](src/agentic_trading_lab/market.py) and
+[simulator](src/agentic_trading_lab/simulator.py) are separate. This does
+not change `/runs`, the original accounting exercise, or the preview
+deployment's outstanding checks.
+
+### Run the same scan in Docker
+
+Use [compose.market.yaml](compose.market.yaml) **alone**. It runs a
+disposable, non-root container with a read-only filesystem, no network,
+no ports, no database and no host mounts. Docker and Compose are required;
+host Python and the full worker's dependencies are not. Use Bash at the
+project root. Build once after source changes, then run offline:
+
+```bash
+market=(docker compose --env-file /dev/null -p lab-market-local -f compose.market.yaml)
+# Requires the pinned Python base in the local cache; see the build guide if missing.
+"${market[@]}" build market
+run=("${market[@]}" run --rm --no-deps --pull never -T market)
+output=$(mktemp -d ./market-export.XXXXXXXX)
+"${run[@]}" scan-market --html - > "$output/market.html"
+"${run[@]}" scan-market --session 2026-12-17 --market BOTH > "$output/decision.json"
+"${run[@]}" review-market - --as-of 2026-12-18T09:16:00+05:30 < "$output/decision.json"
+printf 'Open %s/market.html in your browser\n' "$output"
+```
+
+Run these in the same shell, stopping on errors. `-T` keeps the output
+free of terminal formatting. `-` streams HTML out or reads a saved receipt
+in; the host, not the container, handles files. The HTML is portable and
+works after the container exits. Expect the standard example to consider B
+on BSE, then show a partial buy, hold and exit with INR 100,042 in this
+fictional window. This is separate from the D1 example ending at INR 99,996.
+
+See [development image preparation](DEPLOYMENT.md#development-images-for-the-offline-market)
+for the full worker, five supporting images and isolated tests.
+
 ## Opening this project on another PC
 
 **On `wip/d2-d3-tools` start with [Gateway check 5.1](DEPLOYMENT.md#gateway-check-51).**

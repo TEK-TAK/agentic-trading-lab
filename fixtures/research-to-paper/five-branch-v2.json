@@ -1,0 +1,33 @@
+{
+  "graph_version": "five-branch-v2",
+  "request": {
+    "version": "r2p.v1",
+    "run_id": "candidate-17",
+    "experiment_id": "trial-five-branch-v2",
+    "book_id": "book-five-branch-v2",
+    "market": "BOTH",
+    "session": "2026-12-17",
+    "horizon": "next_session",
+    "batch_id": "candidate-market-17",
+    "policy_version": "fictional-long-only-v1"
+  },
+  "prior_liquidity": {"code": "B", "venue": "BSE", "value": 97},
+  "branches": {
+    "company_ownership": ["F-B-R1", "O-B-R1"],
+    "sector_peers": ["F-A-R1", "F-B-R1", "F-C-R1"],
+    "macro_events": ["M-OIL-R1", "M-FX-R1", "R-B-R1"],
+    "technical_liquidity": ["B-BSE"],
+    "memory_cases": ["K-B-R1"]
+  },
+  "expected": {
+    "snapshot_hash": "1e926456b9af10839208b268fbd2109f5d45629626a31245c00ff10da25a10e5",
+    "decision_id": "c040ed0b0fcc8ca1ced22e69a19267a4945303a4017581bcb1d4c2f26fc41bd0",
+    "checkpoint_id": "ff885d82efaf28a5d0fa163433aae722d11f3eac998f533588a7315a3208c3f6",
+    "cash_after_open_inr": "93991.00",
+    "shares_after_open": 12,
+    "scored": 3,
+    "review_id": "89bc7238e350c12e13b189544b697fb6c4390b5c57769a125918cfb910ea19d2",
+    "export_id": "c52e0fb1d8ac8f613ad2341351d9695f782bfc7ee80005f6acd81e7dc7ed276e",
+    "verdict": "engineering only"
+  }
+}

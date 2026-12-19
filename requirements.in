@@ -2,7 +2,9 @@
 # Regenerate requirements.lock with pip-tools 7.7.0 and --generate-hashes.
 fastapi==0.168.1
 uvicorn[standard]==0.58.0
+pydantic==2.14.4
 psycopg[binary]==3.3.10
+psycopg-pool==3.3.4
 duckdb==2.0.1
 lightgbm==4.7.0
 numpy==2.5.5

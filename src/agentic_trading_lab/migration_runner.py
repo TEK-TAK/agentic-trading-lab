@@ -7,6 +7,7 @@ from importlib.resources import files
 from pathlib import Path
 
 MIGRATION_LOCK_ID = 684039221
+RESEARCH_MIGRATION_LOCK_ID = 684039222
 
 
 class MigrationError(RuntimeError):
@@ -22,6 +23,44 @@ def _migration_files(migration_dir: Path | None = None) -> list[tuple[str, str, 
     if not result:
         raise MigrationError(f"No SQL migrations found under {root}.")
     return result
+
+
+def migrate_research_database(admin_dsn: str, *, migration_dir: Path | None = None) -> list[str]:
+    """Install only the supervised research schema, without D1 role setup."""
+    import psycopg
+
+    if not admin_dsn.strip():
+        raise MigrationError("An explicit research migration connection is required.")
+    root = migration_dir or Path(str(files("agentic_trading_lab").joinpath("research_migrations")))
+    migrations = _migration_files(root)
+    for number, (name, _, _) in enumerate(migrations, 1):
+        if not name.startswith(f"{number:04d}_"):
+            raise MigrationError(f"Expected research migration {number:04d}, found {name}.")
+
+    with psycopg.connect(admin_dsn) as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (RESEARCH_MIGRATION_LOCK_ID,))
+        conn.execute("CREATE SCHEMA IF NOT EXISTS research_v1")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS research_v1.schema_migrations (
+                migration_name text PRIMARY KEY,
+                sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+                applied_at timestamptz NOT NULL DEFAULT now()
+            )
+        """)
+        history = conn.execute(
+            "SELECT migration_name, sha256 FROM research_v1.schema_migrations ORDER BY migration_name"
+        ).fetchall()
+        for index, (name, digest) in enumerate(history):
+            if index >= len(migrations) or migrations[index][:2] != (name, digest):
+                raise MigrationError(f"Research migration history differs at {name}; add a new migration instead.")
+        pending = migrations[len(history):]
+        for name, digest, contents in pending:
+            conn.execute(contents)
+            conn.execute(
+                "INSERT INTO research_v1.schema_migrations (migration_name, sha256) VALUES (%s, %s)",
+                (name, digest),
+            )
+    return [name for name, _, _ in pending]
 
 
 def _ensure_login_role(cur, role_name: str, password: str | None) -> None:

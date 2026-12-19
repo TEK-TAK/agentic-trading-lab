@@ -1,0 +1,152 @@
+# Apply last, after connected-market, market-memory and portfolio-research, in a fresh project only.
+name: lab-r2p-supervised-test
+
+x-auth: &auth
+  driver: local
+  driver_opts:
+    type: tmpfs
+    device: tmpfs
+    o: "size=64k,uid=33,gid=33,mode=0700,nosuid,nodev,noexec"
+
+services:
+  research-db:
+    restart: "no"
+    command:
+      - |
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          initdb --auth-local=peer --auth-host=reject --encoding=UTF8 --no-locale
+        fi
+        exec postgres -c cluster_name=r2p-supervised-test -c listen_addresses='' -k /var/run/postgresql \
+          -c hba_file=/etc/supervised-hba.conf -c ident_file=/etc/supervised-ident.conf
+    configs:
+      - source: supervised_hba
+        target: /etc/supervised-hba.conf
+      - source: supervised_ident
+        target: /etc/supervised-ident.conf
+    volumes: !override
+      - research_data:/var/lib/postgresql/data
+      - research_socket:/var/run/postgresql
+  mlflow:
+    profiles: [tracking]
+    restart: "no"
+    user: "65534:65534"
+    command:
+      - --backend-store-uri=postgresql://r2p_tracking@/postgres?host=/var/run/postgresql
+      - --no-serve-artifacts
+      - --host=0.0.0.0
+      - --port=5000
+      - --workers=1
+      - --allowed-hosts=127.0.0.1:5000,mlflow:5000
+    environment:
+      MLFLOW_ALLOW_FILE_STORE: !reset null
+      PGOPTIONS: "-csearch_path=mlflow_tracking"
+    depends_on:
+      research-db: {condition: service_healthy}
+    volumes: !override ["research_socket:/var/run/postgresql:ro"]
+  api:
+    image: &worker "agentic-trading-lab-worker:${R2P_TAG:-r2p-supervised-v3}"
+    restart: "no"
+    user: "33:33"
+    depends_on: !override
+      research-db: {condition: service_healthy}
+    environment:
+      MARKET_MEMORY: supervised
+      RESEARCH_DB_URL: !reset null
+      RESEARCH_V2_CHECKPOINT_URL: "dbname=postgres user=r2p_checkpoint host=/var/run/postgresql connect_timeout=3"
+      RESEARCH_V2_READER_URL: "dbname=postgres user=r2p_reader host=/var/run/postgresql connect_timeout=3"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    volumes: !override
+      - operator_auth:/run/market/operator
+      - viewer_auth:/run/market/viewer
+      - research_socket:/var/run/postgresql:ro
+  node-red:
+    restart: "no"
+    volumes: !override
+      - ./node-red/supervised-settings.js:/opt/market/settings.js:ro
+      - ./node-red/supervised-flow.json:/opt/market/supervised-flow.json:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:1880/market/v2/status').then(r => process.exit(r.status === 401 ? 0 : 1))"]
+  streamlit:
+    image: *worker
+    restart: "no"
+    user: "33:33"
+    environment:
+      MARKET_MEMORY: supervised
+      MARKET_TOKEN_FILE: /run/market/operator/operator_token
+    volumes: !override ["operator_auth:/run/market/operator:ro"]
+    ports: !override ["127.0.0.1:${R2P_OPERATOR_PORT:-18504}:8501"]
+  insights:
+    image: *worker
+    restart: "no"
+    user: "33:33"
+    environment:
+      MARKET_MEMORY: supervised-viewer
+      MARKET_TOKEN_FILE: /run/market/viewer/viewer_token
+    volumes: !override ["viewer_auth:/run/market/viewer:ro"]
+    ports: !override ["127.0.0.1:${R2P_VIEWER_PORT:-18505}:8501"]
+  prometheus:
+    restart: "no"
+  grafana:
+    profiles: [review]
+    image: grafana/grafana:13.4.0
+    pull_policy: never
+    restart: "no"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    mem_limit: 896m
+    cpus: 1
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["test -s /run/secrets/supervised_grafana_password && exec /run.sh"]
+    environment:
+      GF_SECURITY_ADMIN_USER: operator
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/supervised_grafana_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/supervised.json
+    group_add: ["${R2P_GID:-472}"]
+    secrets: [supervised_grafana_password]
+    volumes:
+      - supervised_grafana:/var/lib/grafana
+      - ./monitoring/grafana/provisioning/datasources/prometheus.yaml:/etc/grafana/provisioning/datasources/prometheus.yaml:ro
+      - ./monitoring/grafana/provisioning/dashboards/provider.yaml:/etc/grafana/provisioning/dashboards/provider.yaml:ro
+      - ./monitoring/supervised.json:/etc/grafana/provisioning/dashboards/supervised.json:ro
+    networks: [monitoring, grafana_loopback]
+    ports: ["127.0.0.1:${R2P_GRAFANA_PORT:-3001}:3000"]
+    depends_on:
+      prometheus: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      start_period: 30s
+      start_interval: 3s
+      timeout: 5s
+      retries: 6
+
+configs:
+  supervised_hba:
+    file: ./scripts/supervised-hba.conf
+  supervised_ident:
+    file: ./scripts/supervised-ident.conf
+
+secrets:
+  supervised_grafana_password:
+    file: ./.secrets/supervised_grafana_password
+
+networks:
+  grafana_loopback:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+
+volumes:
+  operator_auth: *auth
+  viewer_auth: *auth
+  supervised_grafana:

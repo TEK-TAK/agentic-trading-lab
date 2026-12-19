@@ -1,0 +1,13 @@
+services:
+  market:
+    image: agentic-trading-lab-market:offline-v1
+    build:
+      context: .
+      target: market
+      network: none
+    pull_policy: never
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"

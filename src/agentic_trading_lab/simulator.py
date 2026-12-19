@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import re
@@ -27,8 +29,242 @@ class ReconciliationError(RuntimeError):
     """Raised if simulated cash flows fail independent reconciliation."""
 
 
+@dataclass(frozen=True)
+class HoldingBasis:
+    shares: int
+    total_inr: Decimal
+    applied_splits: tuple[tuple[str, int], ...] = ()
+
+    @property
+    def per_share_inr(self) -> Decimal:
+        return self.total_inr / self.shares
+
+    def apply_split(self, event_id: str, factor: int) -> "HoldingBasis":
+        if not event_id or type(factor) is not int or factor < 2 or self.shares <= 0:
+            raise ValidationError("A resolved split on a held position is required.")
+        previous = dict(self.applied_splits).get(event_id)
+        if previous is not None:
+            if previous != factor:
+                raise IdempotencyConflictError("Split factor changed after application.")
+            return self
+        return HoldingBasis(self.shares * factor, self.total_inr, (*self.applied_splits, (event_id, factor)))
+
+
 def _q2(value: Decimal) -> Decimal:
     return value.quantize(PAISE, rounding=ROUND_HALF_UP)
+
+
+@dataclass(frozen=True)
+class Opening:
+    known_at: datetime
+    price: Decimal
+    capacity: int
+    comparable: bool = True
+
+
+@dataclass(frozen=True)
+class PaperStep:
+    at: datetime
+    action: str
+    quantity: int
+    price: Decimal | None
+    charges: Decimal
+    shares: int
+    cash: Decimal
+
+
+@dataclass(frozen=True)
+class WindowResult:
+    net_inr: Decimal
+    double_cost_net_inr: Decimal
+    observed_drawdown_inr: Decimal
+
+
+def closed_window_result(initial_cash: Decimal, steps: tuple[PaperStep, ...]) -> WindowResult | None:
+    """Measure only completed fictional paths, with drawdown at observed fills."""
+    if not steps or steps[-1].shares:
+        return None
+    peak = initial_cash
+    drawdown = charges = Decimal(0)
+    for step in steps:
+        charges += step.charges
+        if step.price is not None:
+            equity = step.cash + step.shares * step.price
+            peak = max(peak, equity)
+            drawdown = max(drawdown, peak - equity)
+    net = steps[-1].cash - initial_cash
+    return WindowResult(net, net - charges, drawdown)
+
+
+def _validate_opening(quote: Opening) -> None:
+    if (not quote.price.is_finite() or quote.price <= 0
+            or type(quote.capacity) is not int or quote.capacity < 0):
+        raise ValidationError("Opening requires a positive price and non-negative whole capacity.")
+
+
+def _buy(cash: Decimal, notional: Decimal, costs: Decimal, entry: Opening) -> PaperStep:
+    wanted = int(notional // entry.price)
+    shares = min(wanted, entry.capacity)
+    if not shares or not entry.comparable or entry.price * shares + costs > cash:
+        return PaperStep(entry.known_at, "NO FILL", 0, None, Decimal(0), 0, cash)
+    fee = _q2(costs / 2)
+    action = "PARTIAL BUY" if shares < wanted else "BUY"
+    return PaperStep(entry.known_at, action, shares, entry.price, fee, shares,
+                     _q2(cash - shares * entry.price - fee))
+
+
+def _sell(cash: Decimal, shares: int, fee_due: Decimal, quote: Opening) -> PaperStep:
+    sell = min(shares, quote.capacity) if quote.comparable else 0
+    fee = fee_due if sell else Decimal(0)
+    remaining = shares - sell
+    action = "EXIT" if not remaining else ("PARTIAL EXIT" if sell else "EXIT BLOCKED")
+    return PaperStep(quote.known_at, action, sell, quote.price if sell else None,
+                     fee, remaining, _q2(cash + sell * quote.price - fee))
+
+
+def simulate_opening_window(
+    *, cash: Decimal, notional: Decimal, costs: Decimal,
+    entry: Opening | None, hold_at: datetime, exit_quote: Opening | None, as_of: datetime,
+) -> tuple[PaperStep, ...]:
+    """Replay a single fictional intent using only observations already revealed.
+
+    The unused entry quantity expires. The exit may leave an open position.
+    This calculation never submits a ledger run.
+    """
+    if cash < 0 or notional <= 0 or costs < 0:
+        raise ValidationError("Invalid virtual cash, notional or cost.")
+    if entry is None or entry.known_at > as_of:
+        return ()
+    if exit_quote is not None and exit_quote.known_at > as_of:
+        exit_quote = None
+    if entry.known_at >= hold_at or (exit_quote and exit_quote.known_at <= hold_at):
+        raise ValidationError("Opening observations are out of sequence.")
+    for quote in (entry, exit_quote):
+        if quote:
+            _validate_opening(quote)
+    buy = _buy(cash, notional, costs, entry)
+    if not buy.shares or as_of < hold_at:
+        return (buy,)
+    steps = [buy, PaperStep(hold_at, "HOLD", 0, None, Decimal(0), buy.shares, buy.cash)]
+    if exit_quote is not None:
+        steps.append(_sell(buy.cash, buy.shares, costs - buy.charges, exit_quote))
+    return tuple(steps)
+
+
+@dataclass(frozen=True)
+class Balance:
+    cash: Decimal
+    unsettled: Decimal = Decimal(0)
+    fees: Decimal = Decimal(0)
+    code: str | None = None
+    venue: str | None = None
+    shares: int = 0
+    exit_fee: Decimal = Decimal(0)
+
+    def __post_init__(self) -> None:
+        if (not self.cash >= self.unsettled >= 0 or self.fees < 0 or self.exit_fee < 0
+                or self.shares < 0 or bool(self.code) != bool(self.shares)
+                or bool(self.venue) != bool(self.shares) or (not self.shares and self.exit_fee)):
+            raise ReconciliationError("Inconsistent fictional portfolio balance.")
+
+
+@dataclass(frozen=True)
+class EntryIntent:
+    code: str
+    venue: str
+    notional: Decimal
+    costs: Decimal
+
+
+@dataclass(frozen=True)
+class PortfolioFill:
+    code: str
+    venue: str
+    step: PaperStep
+
+
+def _reconcile_portfolio(start: Balance, end: Balance, fills: list[PortfolioFill]) -> None:
+    cash, fees, proceeds = start.cash, start.fees, Decimal(0)
+    positions = {(start.code, start.venue): start.shares} if start.shares else {}
+    for event in fills:
+        fill = event.step
+        key = (event.code, event.venue)
+        if fill.quantity:
+            if fill.price is None:
+                raise ReconciliationError("Missing fill price.")
+            selling = fill.action in ("EXIT", "PARTIAL EXIT")
+            change = -fill.quantity if selling else fill.quantity
+            positions[key] = positions.get(key, 0) + change
+            if not positions[key]:
+                del positions[key]
+            delta = _q2(-change * fill.price - fill.charges)
+            cash += delta
+            fees += fill.charges
+            if selling:
+                proceeds += delta
+        if cash != fill.cash or fill.shares != positions.get(key, 0):
+            raise ReconciliationError("Cash or shares do not match the simulated fill.")
+    held = {(end.code, end.venue): end.shares} if end.shares else {}
+    if (cash, fees, proceeds, positions) != (end.cash, end.fees, end.unsettled, held):
+        raise ReconciliationError("Portfolio closing state does not reconcile.")
+
+
+def simulate_portfolio_open(
+    balance: Balance, intent: EntryIntent | None, quotes: dict[tuple[str, str], Opening],
+    cutoff: datetime, as_of: datetime,
+) -> tuple[Balance, list[PortfolioFill], Decimal | None]:
+    """Exit the old holding first. Today's net sale proceeds settle at the next cutoff."""
+    if cutoff.date() != as_of.date() or as_of <= cutoff or balance.unsettled:
+        raise ValidationError("An opening requires a settled start and a later time on the same day.")
+    start = balance
+    budget = balance.cash
+    if intent and (intent.code == balance.code or intent.notional <= 0 or intent.costs < 0
+                   or intent.notional + intent.costs > budget):
+        raise ValidationError("Entry must be different and fully funded at the cutoff.")
+    fills: list[PortfolioFill] = []
+    mark = None
+
+    def observed(code: str, venue: str) -> Opening | None:
+        quote = quotes.get((code, venue))
+        if quote is None or quote.known_at > as_of:
+            return None
+        if quote.known_at <= cutoff:
+            raise ValidationError("Opening must follow the portfolio cutoff.")
+        _validate_opening(quote)
+        return quote
+
+    if balance.code and balance.venue:
+        code, venue = balance.code, balance.venue
+        quote = observed(code, venue)
+        if quote is None:
+            return balance, [], None
+        sell = _sell(budget, balance.shares, balance.exit_fee, quote)
+        fills.append(PortfolioFill(code, venue, sell))
+        balance = Balance(
+            sell.cash, sell.cash - budget, balance.fees + sell.charges,
+            code if sell.shares else None, venue if sell.shares else None, sell.shares,
+            balance.exit_fee - sell.charges,
+        )
+        if sell.shares and quote.comparable:
+            mark = quote.price
+
+    if intent and not balance.shares:
+        quote = observed(intent.code, intent.venue)
+        if quote is not None:
+            buy = _buy(budget, intent.notional, intent.costs, quote)
+            buy = replace(buy, cash=buy.cash + balance.unsettled)
+            fills.append(PortfolioFill(intent.code, intent.venue, buy))
+            if buy.shares:
+                mark = buy.price
+                balance = Balance(
+                    buy.cash, balance.unsettled, balance.fees + buy.charges,
+                    intent.code, intent.venue, buy.shares, intent.costs - buy.charges,
+                )
+    _reconcile_portfolio(start, balance, fills)
+    equity = balance.cash if not balance.shares else (
+        _q2(balance.cash + balance.shares * mark) if mark is not None else None
+    )
+    return balance, fills, equity
 
 
 def validate_run_request(request: RunRequest) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 from dataclasses import asdict
 from datetime import datetime
 import json
@@ -10,8 +11,10 @@ from pathlib import Path
 import sys
 
 from .db_config import connection_dsn, read_secret
+from .fictional_market import PORTFOLIOS, SESSIONS, market_day, opening_observations, render_workbench, verify_receipt
 from .macro import inspect_macro_csv
-from .migration_runner import applied_migrations, migrate_database
+from .market import market_json, review_decision, scan_market
+from .migration_runner import applied_migrations, migrate_database, migrate_research_database
 from .models import RunRequest
 from .retrieval import load_markdown_fixtures, search_evidence, session_cutoff_ist
 from .vault_index import index_vault_notes, search_vault_notes
@@ -38,12 +41,40 @@ def _vector_arg(value: str | None) -> list[float] | None:
         raise ValueError("Vector must be a comma-separated list of numbers.") from exc
 
 
+def _write_html(path: Path, html: str) -> None:
+    if path == Path("-"):
+        sys.stdout.write(html)
+    else:
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(html)
+        print(json.dumps({"html": str(path), "fictional": True}))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agentic-lab",
         description="Agentic Trading Lab paper worker (paper only, no live orders).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    scan = sub.add_parser("scan-market", help="Compare fictional NSE/BSE shares at 09:00 IST, offline.")
+    research = sub.add_parser("research-market", help="Run offline indicators, forecast comparison and simulated readers.")
+    sub.add_parser("supervised-research", help="Run or reopen fictional V2 research from a JSON request on stdin.")
+    trial = sub.add_parser("paper-trial", help="Evaluate isolated fictional books. Never activate a candidate.")
+    actions = trial.add_subparsers(dest="action", required=True)
+    actions.add_parser("register", help="Read a preregistration plan from stdin before opening either book.")
+    actions.add_parser("evaluate", help="Freeze the comparison or reopen the existing result.").add_argument("trial_id")
+    actions.add_parser("inspect", help="Read the registration, result and reviews without fitting.").add_argument("trial_id")
+    actions.add_parser("review", help="Owner only: read an explicit versioned review from stdin.")
+    for command in (scan, research):
+        command.add_argument("--session", choices=SESSIONS, default=SESSIONS[0] if command is scan else SESSIONS[-1])
+        command.add_argument("--market", type=str.upper, choices=("BOTH", "NSE", "BSE"), default="BOTH")
+        command.add_argument("--portfolio", choices=PORTFOLIOS, default="standard")
+        command.add_argument("--html", type=Path, help="Write standalone HTML to a new file or - for stdout.")
+
+    review = sub.add_parser("review-market", help="Verify a saved fictional decision and reveal only known outcomes.")
+    review.add_argument("receipt", type=Path, help="Saved decision JSON file or - for stdin.")
+    review.add_argument("--as-of", type=datetime.fromisoformat, required=True, help="ISO time including timezone.")
 
     run_ex = sub.add_parser("run-example", help="Run the preserved example twice to verify idempotency.")
     run_ex.add_argument("--run-id", default="example-run-001")
@@ -59,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
 
     migrate_cmd = sub.add_parser("migrate", help="Apply ordered PostgreSQL schema migrations.")
     migrate_cmd.add_argument("--database-url", default=None)
+    sub.add_parser("migrate-research", help="Apply only the isolated research_v1 schema via RESEARCH_ADMIN_DB_URL.")
 
     vault_cmd = sub.add_parser("index-vault", help="Index Markdown from an explicit read-only vault path.")
     vault_cmd.add_argument("--vault-path", type=Path, required=True)
@@ -94,6 +126,102 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.command == "paper-trial":
+        try:
+            import psycopg
+            from pydantic import ValidationError as SchemaError
+
+            from .evaluation import evaluate_trial
+            from .research_pool import require_research_socket
+            from .simulator import IdempotencyConflictError, ReconciliationError
+            from .trial_store import TrialReview, record_review, register_trial, trial_receipt
+            from .walk_forward import TrialPlan
+        except ImportError as exc:
+            parser.error(f"Use the full research worker with the pinned dependencies: {exc}")
+        prefix = "RESEARCH_REVIEW" if args.action == "review" else "RESEARCH_TRIAL"
+        dsn = connection_dsn(prefix, required=False)
+        if not dsn:
+            parser.error(f"Set {prefix}_URL for the isolated paper trial.")
+        try:
+            require_research_socket(dsn)
+            if args.action == "register":
+                plan = TrialPlan.model_validate_json(sys.stdin.read())
+                result = {"trial_id": plan.trial_id, "plan_hash": register_trial(dsn, plan)}
+            elif args.action == "review":
+                review = TrialReview.model_validate_json(sys.stdin.read())
+                result = {"trial_id": review.trial_id, "review_id": record_review(dsn, review)}
+            elif args.action == "evaluate":
+                result = evaluate_trial(dsn, args.trial_id)
+            else:
+                result = trial_receipt(dsn, args.trial_id)
+        except SchemaError:
+            parser.error("Invalid plan, review or stored trial record.")
+        except (ValueError, IdempotencyConflictError, ReconciliationError) as exc:
+            parser.error(str(exc))
+        except psycopg.Error:
+            parser.error("Paper trial storage unavailable. Check the isolated socket and privileges.")
+        print(market_json(result))
+        return 0
+
+    if args.command == "supervised-research":
+        import asyncio
+
+        try:
+            import psycopg
+            from pydantic import ValidationError as SchemaError
+
+            from .research_contracts import ResearchRunRequest
+            from .research_runs import research_run
+            from .simulator import IdempotencyConflictError
+        except ImportError as exc:
+            parser.error(f"Use the full research worker with the pinned dependencies: {exc}")
+
+        reader = connection_dsn("RESEARCH_V2_READER", required=False)
+        writer = connection_dsn("RESEARCH_V2_CHECKPOINT", required=False)
+        if not reader or not writer:
+            parser.error("Set RESEARCH_V2_READER_URL and RESEARCH_V2_CHECKPOINT_URL for the isolated worker.")
+        try:
+            request = ResearchRunRequest.model_validate_json(sys.stdin.read())
+            plan = asyncio.run(research_run(request, reader_dsn=reader, checkpoint_dsn=writer))
+        except SchemaError:
+            parser.error("Invalid research contract; check the request or saved checkpoint.")
+        except (ValueError, IdempotencyConflictError) as exc:
+            parser.error(str(exc))
+        except psycopg.Error:
+            parser.error("Research storage unavailable. Verify the isolated schema and connection permissions.")
+        print(market_json(asdict(plan)))
+        return 0
+
+    if args.command in ("scan-market", "review-market", "research-market"):
+        try:
+            if args.command == "research-market":
+                try:
+                    from .offline_research import research_market
+                    from .research_report import render_report
+                except ImportError as exc:
+                    parser.error(f"Use the full research worker with the pinned dependencies: {exc}")
+                report = research_market(args.session, args.market, args.portfolio)
+                if args.html:
+                    _write_html(args.html, render_report(report))
+                else:
+                    print(market_json(report))
+            elif args.command == "review-market":
+                if args.receipt == Path("-"):
+                    saved = json.load(sys.stdin)
+                else:
+                    saved = json.loads(args.receipt.read_text(encoding="utf-8"))
+                decision = verify_receipt(saved)
+                result = review_decision(decision, opening_observations(), args.as_of)
+                print(market_json({"decision": asdict(decision), "review": asdict(result)}))
+            elif args.html:
+                _write_html(args.html, render_workbench(args.session, args.market, args.portfolio))
+            else:
+                decision = scan_market(market_day(args.session), args.market, PORTFOLIOS[args.portfolio])
+                print(market_json({"decision": asdict(decision)}))
+        except (ValueError, OSError, csv.Error) as exc:
+            parser.error(str(exc))
+        return 0
+
     if args.command == "run-example":
         store = _build_store(args.database_url, args.sqlite_test_path)
         service = PaperLedgerService(store)
@@ -111,6 +239,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(output, indent=2))
         if hasattr(store, "close"):
             store.close()
+        return 0
+
+    if args.command == "migrate-research":
+        dsn = connection_dsn("RESEARCH_ADMIN_DB", required=False)
+        if not dsn:
+            parser.error("Set RESEARCH_ADMIN_DB_URL for the isolated research database.")
+        print(json.dumps({"applied": migrate_research_database(dsn)}, indent=2))
         return 0
 
     if args.command == "migrate":

@@ -1,0 +1,15 @@
+name: lab-market-portfolio
+
+services:
+  insights:
+    extends:
+      file: compose.connected-market.yaml
+      service: streamlit
+    image: agentic-trading-lab-worker:portfolio-research-v1
+    user: "33:33"
+    environment:
+      MARKET_MEMORY: portfolio-research
+      LANGSMITH_TRACING: "false"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    ports: !override ["127.0.0.1:8505:8501"]

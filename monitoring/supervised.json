@@ -1,0 +1,85 @@
+{
+  "uid": "supervised-paper",
+  "title": "Supervised paper research",
+  "description": "Fictional books only. Cutoffs and evidence ages use the replay clock. API errors reset on restart.",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "15s",
+  "timezone": "Asia/Kolkata",
+  "time": {"from": "now-1h", "to": "now"},
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "Private API scrape",
+      "description": "1 means reachable, not that research or settlement succeeded.",
+      "gridPos": {"x": 0, "y": 0, "w": 4, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [{"refId": "A", "expr": "up{job=\"agentic-lab-api\"}", "instant": true, "legendFormat": "API"}],
+      "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute", "steps": [
+        {"color": "red", "value": null}, {"color": "green", "value": 1}
+      ]}}, "overrides": []},
+      "options": {"colorMode": "background", "graphMode": "none"}
+    },
+    {
+      "id": 2, "type": "stat", "title": "Last research cutoff (IST)",
+      "gridPos": {"x": 4, "y": 0, "w": 9, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [{"refId": "A", "expr": "1000 * supervised_last_cutoff_timestamp_seconds{job=\"agentic-lab-api\"}", "instant": true}],
+      "fieldConfig": {"defaults": {"unit": "dateTimeAsIso", "noValue": "No saved plan"}, "overrides": []}
+    },
+    {
+      "id": 3, "type": "stat", "title": "Oldest citation at that cutoff",
+      "gridPos": {"x": 13, "y": 0, "w": 6, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [{"refId": "A", "expr": "supervised_max_evidence_age_seconds{job=\"agentic-lab-api\"}", "instant": true}],
+      "fieldConfig": {"defaults": {"unit": "s", "noValue": "No citations"}, "overrides": []}
+    },
+    {
+      "id": 4, "type": "stat", "title": "Research blocks",
+      "description": "New entries withheld, not ordinary skips or exit-only sessions.",
+      "gridPos": {"x": 19, "y": 0, "w": 5, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [{"refId": "A", "expr": "supervised_blocked_runs{job=\"agentic-lab-api\"}", "instant": true}]
+    },
+    {
+      "id": 5, "type": "stat", "title": "Runs reaching each saved stage",
+      "gridPos": {"x": 0, "y": 5, "w": 16, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [{"refId": "A", "expr": "supervised_stage_runs{job=\"agentic-lab-api\"}", "instant": true, "legendFormat": "{{stage}}"}],
+      "options": {"textMode": "value_and_name", "graphMode": "none"}
+    },
+    {
+      "id": 6, "type": "stat", "title": "Stage failures",
+      "gridPos": {"x": 16, "y": 5, "w": 8, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "supervised_failed_packets{job=\"agentic-lab-api\"}", "instant": true, "legendFormat": "Specialist attempts"},
+        {"refId": "B", "expr": "supervised_failed_jobs{job=\"agentic-lab-api\"}", "instant": true, "legendFormat": "Jobs since start"}
+      ],
+      "options": {"textMode": "value_and_name", "graphMode": "none"}
+    },
+    {
+      "id": 7, "type": "stat", "title": "Tracking outbox",
+      "gridPos": {"x": 0, "y": 11, "w": 8, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [{"refId": "A", "expr": "supervised_exports{job=\"agentic-lab-api\"}", "instant": true, "legendFormat": "{{state}}"}],
+      "options": {"textMode": "value_and_name", "graphMode": "none"}
+    },
+    {
+      "id": 8, "type": "stat", "title": "Outstanding holdings after latest openings",
+      "gridPos": {"x": 8, "y": 11, "w": 8, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "supervised_open_positions{job=\"agentic-lab-api\"}", "instant": true, "legendFormat": "Still held"},
+        {"refId": "B", "expr": "supervised_unpriced_positions{job=\"agentic-lab-api\"}", "instant": true, "legendFormat": "Without a mark"}
+      ],
+      "options": {"textMode": "value_and_name", "graphMode": "none"}
+    },
+    {
+      "id": 9, "type": "timeseries", "title": "Failed requests since API start",
+      "gridPos": {"x": 16, "y": 11, "w": 8, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "agentic-prometheus"},
+      "targets": [{"refId": "A", "expr": "sum by (route) (agentic_lab_http_requests_total{job=\"agentic-lab-api\",route=~\"/market/v2/.*\",status=~\"5..\"})", "legendFormat": "{{route}}"}]
+    }
+  ]
+}

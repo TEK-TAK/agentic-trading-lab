@@ -1,0 +1,15 @@
+name: lab-market-recall
+
+services:
+  research-db:
+    volumes:
+      - ./scripts/research-recall.sql:/opt/research-recall.sql:ro
+  api:
+    image: agentic-trading-lab-worker:recall-v1
+    environment:
+      MARKET_MEMORY: recall
+  streamlit:
+    image: agentic-trading-lab-worker:recall-v1
+    environment:
+      MARKET_MEMORY: recall
+    ports: !override ["127.0.0.1:8503:8501"]

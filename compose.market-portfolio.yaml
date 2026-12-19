@@ -1,0 +1,15 @@
+name: lab-market-portfolio
+
+services:
+  research-db:
+    volumes:
+      - ./scripts/research-portfolio.sql:/opt/research-portfolio.sql:ro
+  api:
+    image: agentic-trading-lab-worker:portfolio-v1
+    environment:
+      MARKET_MEMORY: portfolio
+  streamlit:
+    image: agentic-trading-lab-worker:portfolio-v1
+    environment:
+      MARKET_MEMORY: portfolio
+    ports: !override ["127.0.0.1:8504:8501"]

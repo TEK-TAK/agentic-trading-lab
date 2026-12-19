@@ -1,0 +1,307 @@
+"""Manual operator and viewer projections of the private research-to-paper flow."""
+
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import httpx
+import streamlit as st
+
+from . import db_config
+from .fictional_market import CALENDAR, SESSIONS
+from .research_contracts import ResearchRunRequest
+
+
+POLICIES = ("fictional-long-only-v1", "fictional-low-cash-v1", "fictional-issuer-cap-v1", "multi_position_v1")
+# Display the two portfolio.CLOCK checkpoints per book day without importing the worker.
+BOOK_DAYS = CALENDAR[1:]
+
+
+def _relay(action: str = "status", **data) -> dict:
+    url = f"http://node-red:1880/market/v2/{action}"
+    token = db_config.read_secret("MARKET_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"}
+    if action == "status":
+        response = httpx.get(url, params=data, headers=headers, timeout=20, trust_env=False)
+    else:
+        response = httpx.post(url, json=data, headers=headers, timeout=20, trust_env=False)
+    response.raise_for_status()
+    if not response.headers.get("x-market-flow", "").strip() or (action == "start" and response.status_code != 202):
+        raise ValueError("Unconfirmed relay response.")
+    result = response.json()
+    if not isinstance(result, dict):
+        raise ValueError("Unexpected relay response.")
+    return result
+
+
+def _start(runs: list[dict]) -> None:
+    with st.expander("New investigation", expanded=not runs), st.form("new-investigation"):
+        exchange, day, policy = st.columns([1, 1, 2])
+        market = exchange.selectbox("Exchange", ("BOTH", "NSE", "BSE"))
+        session = day.selectbox("Session (IST)", SESSIONS)
+        version = policy.selectbox("Book policy", POLICIES)
+        trial, book = st.columns(2)
+        experiment_id = trial.text_input("Experiment ID", "trial", max_chars=128)
+        book_id = book.text_input("Book ID", "standard", max_chars=128)
+        st.caption("One run per session · 09:00 IST cutoff · Next-session horizon. Start a fresh book on "
+                   "17 Dec. Keep its exchange and policy for later sessions. Use a fresh book for a different policy.")
+        if not st.form_submit_button("Start run", type="primary"):
+            return
+        try:
+            request = ResearchRunRequest(
+                version="r2p.v1", run_id=f"run-{uuid4().hex}", experiment_id=experiment_id.strip(),
+                book_id=book_id.strip(), market=market, session=session, policy_version=version,
+                batch_id=f"candidate-market-{session[-2:]}", horizon="next_session",
+            )
+        except ValueError:
+            st.error("Start each ID with a letter or number. Use only letters, numbers, dots, underscores, : or -.")
+            return
+        accepted = _relay("start", **request.model_dump())
+        if accepted["run_id"] != request.run_id:
+            raise ValueError("Mismatched start receipt.")
+        runs.insert(0, {"run_id": request.run_id, "request": request.model_dump()})
+        st.session_state["saved-run"] = request.run_id
+        st.success(f"Run `{request.run_id}` accepted · {accepted['stage']}. Refresh status to follow it.")
+
+
+def _inspect(runs: list[dict]) -> dict:
+    choices = {row["run_id"]: row["request"] for row in runs}
+
+    def label(key: str) -> str:
+        request = choices[key]
+        return (f"{request['session']} · {request['market']} · {request['experiment_id']} / "
+                f"{request['book_id']} · {key}")
+
+    selected = st.selectbox("Saved run", list(choices), format_func=label, key="saved-run")
+    run = _relay(run_id=selected)
+    request = ResearchRunRequest.model_validate(run["request"])
+    step = run["book"]["next_step"]
+    if (run["run_id"] != selected or request.run_id != selected or run["request"] != choices[selected]
+            or request.session not in SESSIONS or request.policy_version not in POLICIES
+            or (run["data_class"], run["reader"], run["evaluation"]) != ("fictional", "mock", "engineering only")
+            or run["control"] not in ("running", "paused", "cancelled")
+            or type(run["generation"]) is not int or run["generation"] < 0 or type(run["ready"]) is not bool
+            or (step is not None and (type(step) is not int or not 0 <= step < 2 * len(BOOK_DAYS)))):
+        raise ValueError("Unexpected run or control state.")
+    st.markdown(f"**{run['stage'].title()}** · {run['control']} · Generation {run['generation']}")
+    st.caption(f"Run `{selected}` · `{request.policy_version}` · `{request.batch_id}` · Next-session horizon")
+    st.caption("Saved stages · " + " → ".join(run["stages"]))
+    if run["error"]:
+        st.error(f"Run error: {run['error']}")
+    return run
+
+
+def _controls(run: dict, viewer: bool) -> None:
+    request, state, step = run["request"], run["control"], run["book"]["next_step"]
+    if state == "cancelled":
+        st.info("Cancelled. Committed fills and holdings are unchanged.")
+        return
+    if state == "paused":
+        st.info("Paused. No book step can advance until an operator resumes this run.")
+    if step is None:
+        st.info("End of the fictional calendar. Any unresolved holdings remain in this book.")
+        return
+
+    day = BOOK_DAYS[step // 2]
+    required = day if day in SESSIONS else SESSIONS[-1]
+    time, purpose = ("09:16", "Observe opening") if step % 2 else ("09:00", "Freeze plan")
+    when = f"{day} {time} IST"
+    st.caption(f"Next book step · {when} · {purpose}" + (" · Exit only" if day != required else ""))
+    if required != request["session"]:
+        st.info(f"This step needs the {required} run for the same experiment and book.")
+        if run["ready"] and state == "running":
+            return
+    elif not run["ready"] and state == "running":
+        st.info("No completed research verdict yet. Refresh status to inspect progress.")
+    if viewer:
+        return
+
+    # A refresh between display and click must not retarget a click to a newer generation or step.
+    key = f"{run['run_id']}-{run['generation']}-{step}"
+    command = {"request": request, "generation": run["generation"]}
+    advance, toggle, cancel = st.columns([3, 1, 1])
+    if required == request["session"] and state == "running" and run["ready"] and not run["error"]:
+        if advance.button(f"Advance to {when}", type="primary", width="stretch", key=f"advance-{key}"):
+            _relay("advance", **command, step=step)
+            st.rerun()
+    action = "resume" if state == "paused" else "pause"
+    if toggle.button(action.title(), key=f"{action}-{key}", width="stretch"):
+        _relay(action, **command)
+        st.rerun()
+    if cancel.button("Cancel", key=f"cancel-{key}", width="stretch"):
+        _relay("cancel", **command)
+        st.rerun()
+
+
+def _ist(timestamp: str) -> str:
+    at = datetime.fromisoformat(timestamp)
+    if at.tzinfo is None:
+        raise ValueError("Missing observation time zone.")
+    return f"{at.astimezone(ZoneInfo('Asia/Kolkata')):%Y-%m-%d %H:%M}"
+
+
+def _research(run: dict) -> None:
+    st.subheader(f"1 · Discovery · {run['request']['session']} at 09:00 IST")
+    research = run["research"]
+    if research is None:
+        st.info("No saved screen yet.")
+        st.subheader("2 · Original pre-decision evidence")
+        st.info("No original findings saved yet. Inspection never starts a reader.")
+        return
+    coverage = research["coverage"]
+    st.markdown(f"**{coverage['listings']} listings** → {coverage['securities']} securities → "
+                f"{coverage['issuers']} issuers → **{coverage['eligible']} eligible**")
+    if "NSE" in coverage and "BSE" in coverage:
+        st.caption(f"NSE: {coverage['NSE']} listings · BSE: {coverage['BSE']} listings. "
+                   "A dual listing counts as one security.")
+    st.caption("Fixed sample, not exchange-wide coverage · " +
+               " · ".join(f"{name.title()}: {value}" for name, value in research["families"].items()))
+    eligible, excluded = st.columns(2)
+    eligible.markdown("**Candidates · before ranking**")
+    excluded.markdown("**Excluded from new entries**")
+    if research["candidates"]:
+        eligible.table([{"Code": row["code"], "Company": row["issuer"], "Venue": row["venue"]}
+                        for row in research["candidates"]], hide_index=True)
+    else:
+        eligible.caption("No eligible candidates.")
+    if research["exclusions"]:
+        excluded.table([{"Code": row["code"], "Reason": "; ".join(row["reasons"])}
+                        for row in research["exclusions"]], hide_index=True)
+    else:
+        excluded.caption("No exclusions.")
+
+    st.subheader("2 · Original pre-decision evidence")
+    st.caption("Saved attempts only, not a retrospective report. "
+               "Unknowns are not zeros. Disagreement is a warning, not a trading instruction.")
+    st.caption(f"Snapshot `{research['snapshot_hash']}`")
+    if research["reason"]:
+        st.warning(f"New entries blocked: {research['reason']} Existing holdings can still be reviewed for exit.")
+    for warning in research["warnings"]:
+        st.warning(warning)
+    findings = research["findings"]
+    if not findings:
+        st.info("No specialist findings saved.")
+    for subject in dict.fromkeys(row["subject"] for row in findings):
+        rows = [row for row in findings if row["subject"] == subject]
+        with st.expander(f"{subject} · Specialist attempts ({len(rows)})"):
+            st.table([{
+                "Branch": row["role"].replace("_", " / "), "Attempt": row["attempt"], "Status": row["status"],
+                "Citations": ", ".join(c["ref"] for c in row["citations"]) or "—",
+                "Unknowns": "; ".join(row["unknowns"]) or "—", "Objections": "; ".join(row["objections"]) or "—",
+            } for row in rows], hide_index=True)
+            citations = {c["ref"]: c for row in rows for c in row["citations"]}
+            if citations:
+                st.table([{"Source": c["ref"], "Revision": c["revision_id"],
+                           "Available from (IST)": _ist(c["available_from"])}
+                          for c in citations.values()], hide_index=True)
+
+
+def _money(value: str | Decimal | None) -> str:
+    return "Unknown" if value is None else f"₹{Decimal(value):,.2f}"
+
+
+def _book(run: dict) -> None:
+    st.subheader("3 · Paper book · Plans and openings")
+    st.caption("09:00 freezes a plan. At 09:16 only the simulator can fill it. "
+               "Settled cash excludes unsettled proceeds. Missing marks leave equity unknown.")
+    history = run["book"]["history"]
+    if not history:
+        st.info("No committed book steps yet. Research alone does not move cash.")
+        return
+    last = history[-1]
+    st.caption(f"Latest checkpoint for this book · {_ist(last['as_of'])} IST")
+    cash, settled, fees, equity = st.columns(4)
+    cash.metric("Total cash", _money(last["cash"]))
+    settled.metric("Settled cash", _money(Decimal(last["cash"]) - Decimal(last["unsettled"])))
+    fees.metric("Fees paid", _money(last["fees"]))
+    equity.metric("Equity", _money(last["equity"]))
+    if last["positions"]:
+        st.table([{"Holding": p["code"], "Venue": p["venue"], "Shares": p["shares"], "Basis": _money(p["basis_inr"])}
+                  for p in last["positions"]], hide_index=True)
+    else:
+        st.caption("No open positions.")
+    st.table([{
+        "Session (IST)": _ist(row["as_of"]), "Run": "Selected" if row["run_id"] == run["run_id"] else "Other",
+        "Plan or outcome": row["status"], "Cash": _money(row["cash"]), "Unsettled": _money(row["unsettled"]),
+        "Held": ", ".join(f"{p['shares']} {p['code']} · {p['venue']}" for p in row["positions"]) or "Flat",
+        "Fees": _money(row["fees"]), "Equity": _money(row["equity"]),
+    } for row in history], hide_index=True)
+    with st.expander("Simulated fills and checkpoint references"):
+        fills = [{
+            "Opening (IST)": _ist(row["as_of"]), "Code": fill["code"], "Venue": fill["venue"],
+            "Action": fill["action"], "Quantity": fill["quantity"], "Price": _money(fill["price"]),
+            "Charges": _money(fill["charges"]),
+        } for row in history for fill in row["fills"]]
+        if fills:
+            st.table(fills, hide_index=True)
+        else:
+            st.caption("No executions recorded.")
+        for row in history:
+            st.caption(f"Step {row['step']} · Run `{row['run_id']}` · Decision `{row['decision_id'] or '—'}` "
+                       f"· Export `{row['pending_export_id'] or '—'}`")
+
+
+def _tracking(run: dict, viewer: bool) -> None:
+    st.subheader("4 · Forecast outcomes and tracking")
+    st.caption("Comparable next opens include skipped forecasts. Brier error is lower when forecasts are closer "
+               "to outcomes. Scores never change book cash. Fictional results are engineering only.")
+    if not run["tracking"]:
+        st.info("No scored review to track. Missing or incomparable openings are not losses.")
+    scored_at = {row["pending_export_id"]: _ist(row["as_of"]) for row in run["book"]["history"]
+                 if row["pending_export_id"]}
+    for item in run["tracking"]:
+        export = item["export_id"]
+        with st.container(border=True):
+            scores = (f"Baseline Brier: {Decimal(item['baseline_brier']):.4f} · "
+                      f"Recent Brier: {Decimal(item['recent_brier']):.4f}" if item["scored"] else "No matched scores")
+            st.markdown(f"**Tracking: {item['status']}** · {item['scored']} scored · {scores}")
+            if export in scored_at:
+                st.caption(f"Scored at the {scored_at[export]} IST opening.")
+            st.caption(f"Decision `{item['decision_id']}` · Review `{item['review_id']}` · Export `{export}`")
+            if item["status"] == "confirmed" and item.get("tracking_run_id"):
+                st.caption(f"Verified MLflow run `{item['tracking_run_id']}`")
+            if item["status"] == "conflict":
+                st.warning("Conflicting tracking record. Reconcile before retrying.")
+            elif item["status"] == "pending":
+                st.caption("Awaiting confirmation. Retrying this export does not repeat the book step.")
+                if not viewer and st.button("Retry pending export", key=f"retry-{run['run_id']}-{export}"):
+                    _relay("tracking-retry", run_id=run["run_id"], export_id=export)
+                    st.rerun()
+    if st.button("Prepare verified Markdown", key=f"verify-{run['run_id']}"):
+        result = _relay(run_id=run["run_id"], export="true")
+        st.download_button("Download Markdown", result["markdown"], result["filename"],
+                           "text/markdown", on_click="ignore")
+
+
+def show_supervised(*, viewer: bool) -> None:
+    title, refresh = st.columns([4, 1], vertical_alignment="bottom")
+    title.subheader("Supervised research · " + ("Viewer · read-only" if viewer else "Operator"))
+    refresh.button("Refresh status", width="stretch")
+    st.caption("Fixed fictional sample · Five branches · Mock reader · engineering only · Manual updates, no timer")
+    try:
+        runs = _relay()["runs"]
+        if not isinstance(runs, list):
+            raise ValueError("Invalid run list.")
+        if not viewer:
+            _start(runs)
+        if not runs:
+            st.info("No saved investigations. Refresh after the operator starts a run.")
+            return
+        run = _inspect(runs)
+        _controls(run, viewer)
+        _research(run)
+        _book(run)
+        _tracking(run, viewer)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        message = {
+            401: "The service credential is missing or expired.",
+            403: "This view is not authorized for that request.",
+            404: "The selected run is no longer available. Refresh status.",
+            409: "The saved state or receipt does not match. Refresh and inspect it before retrying.",
+            503: "The service is unavailable or busy. Refresh status before retrying.",
+        }.get(status, "Check the private workflow and refresh status.")
+        st.error(f"Request failed (HTTP {status}). {message}")
+    except (httpx.RequestError, OSError, RuntimeError, KeyError, TypeError, ValueError, InvalidOperation):
+        st.error("No valid response from the private workflow. Refresh status before retrying any action.")

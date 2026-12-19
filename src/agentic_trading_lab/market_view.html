@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Market decisions | Agentic Trading Lab</title>
+  <style>
+    * { box-sizing:border-box }
+    :root { --ink:#112e44; --muted:#496177; --line:#d4e1e6; --green:#006950; --mint:#ddf6eb; --amber:#8e4604; --sand:#fff0d3; --blue:#3153a2 }
+    body { margin:0; color:var(--ink); background:#f3f7f8; font:16px/1.5 system-ui,sans-serif; overflow-wrap:anywhere }
+    main { max-width:1160px; padding:24px; margin:auto }
+    h1,h2,h3,p { margin:0 }
+    h1 { font-size:clamp(1.7rem,4vw,2.5rem); line-height:1.12; letter-spacing:-.035em; margin:18px 0 8px }
+    h2 { font-size:1.25rem; line-height:1.25; margin-bottom:9px }
+    h3 { font-size:1rem }
+    p,small { color:var(--muted) }
+    small { font-size:.87rem }
+    header,.between,.controls,nav,.tags { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px }
+    header { border-bottom:1px solid var(--line); padding-bottom:14px }
+    .eyebrow { font-size:.76rem; font-weight:800; color:var(--green); letter-spacing:.11em; text-transform:uppercase }
+    .tag { display:inline-block; padding:4px 10px; border-radius:8px; font-size:.81rem; font-weight:700; background:#e8eff6; color:var(--ink) }
+    .pass { background:var(--mint); color:var(--green) }
+    .watch { background:var(--sand); color:var(--amber) }
+    button,select,a { font:inherit; font-weight:600; color:var(--ink) }
+    button,select { cursor:pointer; background:white; border:1px solid #b3c7d3; border-radius:10px; padding:10px 14px }
+    button:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible { outline:3px solid #1976ce; outline-offset:3px }
+    button:hover,select:hover { border-color:var(--green) }
+    .controls { align-items:end; margin:20px 0 15px }
+    label { display:grid; gap:5px; font-size:.88rem; color:var(--muted); font-weight:650; flex:1 1 180px; min-width:0 }
+    select { font-size:1rem; width:100%; min-width:0 }
+    #verdict { background:var(--ink); color:white; padding:22px 24px; border-radius:18px; display:grid; grid-template-columns:1fr auto; gap:14px; align-items:center }
+    #verdict h2 { font-size:clamp(1.35rem,3vw,1.95rem); margin:7px 0 }
+    #verdict p { color:#d2e3ee; max-width:700px }
+    #verdict .eyebrow { color:#78edc6 }
+    #verdict .caution { color:#ffcd7a }
+    #verdict strong { display:block; font-size:2rem; line-height:1.25 }
+    #verdict small { color:#c6dbea }
+    #counts,.stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin:14px 0 }
+    #counts div,.panel,details { background:white; border:1px solid var(--line); border-radius:15px; padding:18px }
+    #counts div { padding:12px 16px }
+    #counts b { font-size:1.65rem; margin-right:8px }
+    #counts small,.stats small { display:block }
+    nav { justify-content:start; margin:22px 0 14px }
+    nav button { font-size:.96rem }
+    nav button[aria-pressed=true] { background:var(--green); border-color:var(--green); color:white }
+    nav a { color:var(--blue); font-size:.92rem; margin-left:auto }
+    section[hidden] { display:none }
+    .grid { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); gap:14px; align-items:start }
+    .panel + .panel,.panel + details,details + .panel { margin-top:14px }
+    .grid > .panel { margin-top:0 }
+    .choices { display:grid; gap:8px; margin:16px 0 }
+    .choice { display:grid; grid-template-columns:auto 1fr auto; align-items:center; gap:12px; padding:13px; text-align:left; width:100% }
+    .choice[aria-pressed=true] { background:#eefbf6; border-color:var(--green); box-shadow:inset 3px 0 var(--green) }
+    .choice small { display:block; font-weight:500; margin-top:3px }
+    .choice .amount { text-align:right; font-variant-numeric:tabular-nums }
+    .rank { border-radius:9px; padding:7px 10px; background:#e6eef3; font-size:.88rem }
+    .choice[aria-pressed=true] .rank { background:var(--green); color:white }
+    .stats { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
+    .stats div { background:#f1f6fa; border-radius:9px; padding:10px 12px }
+    .stats b { font-size:1.2rem }
+    .rule { border-radius:11px; padding:12px 14px; margin:12px 0 }
+    .reason { border-top:1px solid var(--line); margin-top:12px; padding-top:12px }
+    .reason p,.reason small { display:block; margin-top:5px }
+    .reason small { color:var(--muted) }
+    .link { border:0; padding:5px 0; text-decoration:underline; color:var(--blue); font-size:.92rem }
+    summary { font-weight:700; cursor:pointer }
+    table { width:100%; border-collapse:collapse; font-size:.92rem; margin-top:10px; font-variant-numeric:tabular-nums }
+    th,td { text-align:right; padding:10px 6px; border-bottom:1px solid var(--line) }
+    th:first-child,td:first-child { text-align:left }
+    th { font-size:.82rem; color:var(--muted); vertical-align:bottom }
+    .steps { display:flex; gap:8px; flex-wrap:wrap; margin-top:15px }
+    .steps button { font-size:.92rem; text-align:left; flex:1 1 145px }
+    .steps button[aria-pressed=true] { background:var(--ink); border-color:var(--ink); color:white }
+    .steps button[aria-pressed=true] small { color:#d4e7ef }
+    .steps small { display:block }
+    footer { margin:22px 0; color:var(--muted); font-size:.88rem }
+    .mono { font-family:ui-monospace,monospace; font-size:.82rem }
+    @media(max-width:800px) {
+      .grid { grid-template-columns:1fr }
+      #counts { grid-template-columns:repeat(2,minmax(0,1fr)) }
+      main { padding:16px }
+      nav a { margin-left:0 }
+    }
+    @media(max-width:520px) {
+      body { font-size:15px }
+      main { padding:11px }
+      #verdict { grid-template-columns:1fr; padding:16px }
+      #counts { gap:7px }
+      #counts div { padding:10px 12px }
+      #counts b { display:block }
+      .panel,details { padding:13px }
+      .controls { gap:8px }
+      nav { gap:6px }
+      nav button { flex:auto; font-size:.87rem; padding:9px 6px }
+      .choice { gap:7px; padding:10px; font-size:.96rem }
+      .rank { padding:6px }
+      th,td { padding:7px 3px; font-size:.8rem }
+    }
+    @media(max-width:340px) {
+      #counts,.stats,.choice { grid-template-columns:1fr }
+      .rank { width:max-content }
+      .choice .amount { text-align:left }
+      table { table-layout:fixed }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="eyebrow">Agentic Trading Lab / Market scan</div>
+    <span class="tag watch">Fictional only · No orders</span>
+  </header>
+  <h1>Which share clears the cost and risk checks?</h1>
+  <p>Compare a fictional market at 09:00 IST. Choose the date and scope, not a winner.</p>
+  <div class="controls">
+    <label>Session in India<select id="session"></select></label>
+    <label>Market<select id="market"><option value="BOTH">NSE + BSE</option><option>NSE</option><option>BSE</option></select></label>
+    <label>Portfolio test<select id="portfolio">
+      <option value="standard">Standard</option><option value="issuer-cap">Baywing at cap</option><option value="low-cash">Low cash</option>
+    </select></label>
+  </div>
+  <div id="verdict" role="status"></div>
+  <div id="counts"></div>
+  <nav aria-label="Review a scan">
+    <button data-panel="selection" aria-pressed="true">Shortlist</button>
+    <button data-panel="sources" aria-pressed="false">Evidence</button>
+    <button data-panel="later" aria-pressed="false">Reveal outcome</button>
+    <a id="download">Save decision JSON</a>
+  </nav>
+  <section id="selection">
+    <div class="grid">
+      <div>
+        <div class="panel">
+          <h2>Ranked after costs</h2>
+          <p id="rule"></p>
+          <div id="choices" class="choices"></div>
+          <small>Rise frequency is the fraction of 20 prior fictional moves above zero. A higher frequency need not mean a better return.</small>
+        </div>
+        <div id="excluded" class="panel"></div>
+      </div>
+      <div class="panel" id="detail" aria-live="polite"></div>
+    </div>
+  </section>
+  <section id="sources" hidden></section>
+  <section id="later" hidden>
+    <div class="panel">
+      <h2>What happened after 09:00?</h2>
+      <p>Advance through the example. The original decision stays fixed. Prices are fictional; available quantity can differ by venue.</p>
+      <div id="clock" class="steps"></div>
+    </div>
+    <div id="results" class="panel"></div>
+  </section>
+  <footer>
+    <p id="identity" class="mono"></p>
+    <p>Offline Python results · Independent scenarios, not a continuous portfolio. No live feed, AI service or broker. Not investment advice.</p>
+  </footer>
+  <noscript>This offline viewer needs JavaScript. Run scan-market without --html for the JSON receipt.</noscript>
+</main>
+<script id="data" type="application/json"><!--MARKET_DATA--></script>
+<script>
+  const {examples, initial} = JSON.parse(document.getElementById("data").textContent);
+  const el = id => document.getElementById(id);
+  const money = n => new Intl.NumberFormat("en-IN", {style:"currency",currency:"INR",minimumFractionDigits:0,maximumFractionDigits:2}).format(n);
+  const signed = n => (Number(n)>0 ? "+" : "") + money(n);
+  const pct = n => `${Math.round(100*Number(n))}%`;
+  const when = iso => `${iso.slice(8,10)} Dec ${iso.slice(11,16)}`;
+  const mean = records => records.reduce((sum,m) => sum+Number(m.change_inr),0)/records.length;
+  const escapeText = value => String(value).replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+  const badge = (label, good) => `<span class="tag ${good?"pass":"watch"}">${escapeText(label)}</span>`;
+  const stat = (label, value) => `<div><small>${label}</small><b>${value}</b></div>`;
+  let current, receiptUrl;
+
+  function showPanel(id) {
+    for (const button of document.querySelectorAll("[data-panel]")) {
+      const active=button.dataset.panel===id;
+      button.setAttribute("aria-pressed",String(active));
+      el(button.dataset.panel).hidden=!active;
+    }
+    if(id==="later") reveal(0);
+  }
+
+  function inspectRank(index) {
+    const d=current.decision, r=d.ranked[index];
+    if(!r) { el("detail").textContent="No eligible shares to compare."; return; }
+    const c=r.candidate, s=c.security, f=r.forecast;
+    for (const [n,button] of Array.from(el("choices").children).entries()) {
+      button.setAttribute("aria-pressed",String(n===index));
+    }
+    const reference = name => d.benchmarks[name].length ? signed(mean(d.benchmarks[name])) : "Unavailable";
+    const competing = d.ranked.filter(other=>r.peers.includes(other.candidate.security.issuer));
+    const peers = competing.map(other=>`${escapeText(other.candidate.security.issuer)} ${signed(other.forecast.expected_net_inr)}`);
+    el("detail").innerHTML=`
+      <div class="between"><h2>${escapeText(s.issuer)}</h2>${badge(r.action,r.action==="CONSIDER")}</div>
+      <p>${escapeText(s.industry)} · ${c.chosen_venue} selected</p>
+      <div class="stats">${stat("Prior rises",`${f.rises} / ${f.samples}`)}${stat("Average gross",signed(mean(c.history)))}
+        ${stat("Estimated costs",money(s.cost_inr))}${stat("Expected net",signed(f.expected_net_inr))}</div>
+      <p>Average gain on rises: ${f.mean_gain_inr===null?"n/a":money(f.mean_gain_inr)}.
+         Average loss otherwise: ${f.mean_loss_inr===null?"n/a":money(f.mean_loss_inr)}.</p>
+      <div class="rule ${r.reasons.length?"watch":"pass"}">${escapeText(r.reasons.join(". ") || "Highest net estimate among shares that passed the risk checks. No fill yet.")}</div>
+      <h3>Why this venue?</h3>
+      <p>${c.venues.map(v=>`${v.venue}: ${v.liquidity}`).join(" · ")}. Highest eligible prior liquidity score wins. Ties use exchange code.</p>
+      <div class="reason"><h3>${r.peers.length} comparable ${r.peers.length===1?"peer":"peers"}</h3>
+        <p>${peers.join(" · ") || "Not comparable"}</p>
+        <small>Prior mean before costs: sector ${reference("sector")} · market ${reference("market")}</small>
+      </div>
+      <button class="link" id="readFacts">Read the dated evidence →</button>`;
+    el("readFacts").onclick=()=>{showPanel("sources"); el(`evidence-${index}`).scrollIntoView({block:"start"});};
+  }
+
+  function facts(records) {
+    return records.map(f=>`<div class="reason">
+      <div class="between"><b>${escapeText(f.document)} · v${f.revision}</b>${badge(f.kind,f.kind!=="challenge")}</div>
+      <p>${escapeText(f.text)}</p><small>${escapeText(f.source)} · Published ${when(f.published_at)} · Received ${when(f.received_at)} · Available ${when(f.available_at)} IST</small>
+      ${f.settled_at?`<small>Settled ${when(f.settled_at)} IST</small>`:""}
+      ${f.other_publications.map(([source,time])=>`<small>Same filing on ${escapeText(source)}, ${when(time)} IST · counted once</small>`).join("")}</div>`).join("");
+  }
+
+  function reveal(i) {
+    const review=current.reviews[i], steps=review.paper_steps;
+    for(const [j,b] of Array.from(el("clock").children).entries()) b.setAttribute("aria-pressed",String(i===j));
+    const last=steps.at(-1), closed=review.closed_window;
+    const summary=!last ? (current.decision.selected?"Waiting for an opening observation.":"No trade. No cash moved.") :
+      last.shares ? `${last.shares} shares still held. Cash is not total portfolio value.` :
+      `Flat position. Cash change: ${signed(closed.net_inr)}.`;
+    const price=x=>x===null?"—":money(x);
+    el("results").innerHTML=`
+      <div class="between"><h2>Paper path</h2>${badge(when(review.as_of)+" IST",true)}</div>
+      <p>Try to enter at the first observed open and exit at the next. Unfilled entry quantity expires. Fees are split between filled legs.</p>
+      ${steps.map(s=>`<div class="reason"><b>${s.action}</b> · ${when(s.at)} IST
+          <p>${s.quantity?`${s.quantity} × ${price(s.price)} · `:""}Charges ${money(s.charges)} · ${s.shares} held · ${money(s.cash)} cash</p></div>`).join("")}
+      <div class="rule ${last?.shares?"watch":"pass"}">${summary}</div>
+      ${closed?`<div class="stats">${stat("Net if the same charges doubled",signed(closed.double_cost_net_inr))}${stat("Largest drop at recorded fills only",money(closed.observed_drawdown_inr))}</div>`:""}
+      <h2>Did the next open exceed the first?</h2>
+      <p>All comparable forecasts count, even when no trade was placed. Missing observations are not losses.</p>
+      <table><thead><tr><th>Share</th><th>First</th><th>Next</th><th>Result</th></tr></thead><tbody>
+      ${review.outcomes.map(r=>`<tr><td>${escapeText(r.code)}</td><td>${price(r.entry_open)}</td><td>${price(r.following_open)}</td><td>${r.rose===null?r.status:r.rose?"Up":"Not up"}</td></tr>`).join("")}
+      </tbody></table>
+      <div class="reason"><h3>${review.scored} of ${review.outcomes.length} outcomes scored</h3>
+      ${review.scored?`<p>${pct(review.observed_rise_rate)} rose. The average estimate was ${pct(review.baseline_mean_probability)} for the baseline and ${pct(review.recent_mean_probability)} for the short window.</p>
+        <p>Average squared probability error (Brier score, lower is better) on the same names:</p>
+        <div class="stats">${stat("20-move baseline",Number(review.baseline_brier).toFixed(4))}${stat("5-move comparison",Number(review.recent_brier).toFixed(4))}</div>
+        <p>This tiny exercise cannot establish predictive skill. Neither rule is promoted.</p>`:
+        "<p>No score until both comparable opens arrive. The sample has no 22 December price.</p>"}</div>`;
+  }
+
+  function scan() {
+    current=examples.find(e=>e.session===el("session").value && e.market===el("market").value && e.portfolio===el("portfolio").value);
+    const d=current.decision,c=d.coverage,p=d.policy;
+    const pick=d.ranked.find(r=>r.action==="CONSIDER");
+    el("verdict").innerHTML=`<div><span class="eyebrow ${pick?"":"caution"}">${d.action} · ${when(d.cutoff)} IST</span>
+      <h2>${pick?`${escapeText(pick.candidate.security.issuer)} · ${pick.candidate.chosen_venue}`:"Keep the cash"}</h2>
+      <p>${pick?"Highest expected net after the cost and risk checks. This is a candidate, not a purchase.":"No eligible share cleared both the buffer and portfolio rules. No fallback trade."}</p></div>
+      <div><small>${pick?"Expected net":"Available cash"}</small><strong>${pick?signed(pick.forecast.expected_net_inr):money(p.cash_inr)}</strong></div>`;
+    el("counts").innerHTML=`
+      <div><b>${c.listings}</b> Listings<small>${c.NSE} NSE · ${c.BSE} BSE</small></div>
+      <div><b>${c.securities}</b> Shares<small>${c.dual_listed} on both venues</small></div>
+      <div><b>${c.issuers}</b> Companies<small>Fictional sample only</small></div>
+      <div><b>${c.eligible}</b> Ranked<small>${c.excluded} screened out</small></div>`;
+    el("rule").textContent=`Compare ${money(p.notional_inr)} per company. Net must exceed ${money(p.buffer_inr)}. At most one new position. Cash: ${money(p.cash_inr)}.`;
+    el("choices").innerHTML=d.ranked.map(r=>`<button class="choice" aria-pressed="false">
+      <span class="rank">${r.rank}</span>
+      <span>${escapeText(r.candidate.security.code)} · ${escapeText(r.candidate.security.issuer)}
+      <small>${r.candidate.chosen_venue} · ${pct(r.forecast.probability)} rises</small></span>
+      <span class="amount">${signed(r.forecast.expected_net_inr)}<small>${r.action}</small></span></button>`).join("");
+    Array.from(el("choices").children).forEach((button,i)=>button.onclick=()=>inspectRank(i));
+    el("excluded").innerHTML=`<h2>Screened out before ranking</h2>`+
+      d.excluded.map(r=>`<div class="reason"><b>${escapeText(r.candidate.security.code)} · ${escapeText(r.candidate.security.issuer)}</b><p>${escapeText(r.reasons.join(". "))}</p></div>`).join("");
+    el("sources").innerHTML=`<div class="panel"><h2>What was known before 09:00 IST</h2>
+      <p>Only eligible revisions are shown. A filing is required to qualify. Ownership, challenges and past cases are context, not extra weights in the price model.</p>
+      ${facts(d.context)}</div>`+d.ranked.map((r,i)=>`
+        <div class="panel" id="evidence-${i}"><h2>${escapeText(r.candidate.security.issuer)}</h2>
+        ${facts(r.candidate.evidence)}
+        <details><summary>Inspect the ${r.forecast.samples} settled changes</summary>
+        <table><thead><tr><th>Known at (IST)</th><th>Gross change</th></tr></thead><tbody>
+        ${r.candidate.history.map(m=>`<tr><td>${m.end_session} · ${m.known_at.slice(11,16)}</td><td>${signed(m.change_inr)}</td></tr>`).join("")}
+        </tbody></table></details><button class="link" data-rank="${i}">← Back to this share</button></div>`).join("");
+    el("sources").querySelectorAll("[data-rank]").forEach(button=>button.onclick=()=>{
+      showPanel("selection");
+      inspectRank(Number(button.dataset.rank));
+      el("choices").children[Number(button.dataset.rank)].focus();
+    });
+    el("clock").innerHTML=current.reviews.map((r,i)=>`<button>${["First open","Next morning","Next open"][i]}<small>${when(r.as_of)} IST</small></button>`).join("");
+    Array.from(el("clock").children).forEach((button,i)=>button.onclick=()=>reveal(i));
+    el("results").replaceChildren();
+    el("identity").textContent=`Decision ${d.decision_id.slice(0,16)} · ${d.model} · ${p.version}`;
+    if(receiptUrl) URL.revokeObjectURL(receiptUrl);
+    receiptUrl=URL.createObjectURL(new Blob([JSON.stringify({decision:d},null,2)],{type:"application/json"}));
+    el("download").href=receiptUrl;
+    el("download").download=`decision-${d.decision_id.slice(0,16)}.json`;
+    inspectRank(0);
+    showPanel("selection");
+  }
+
+  for(const day of new Set(examples.map(e=>e.session))) el("session").add(new Option(day,day));
+  ["session","market","portfolio"].forEach((field,i)=>{el(field).value=initial[i]; el(field).onchange=scan;});
+  for(const button of document.querySelectorAll("[data-panel]"))button.onclick=()=>showPanel(button.dataset.panel);
+  scan();
+</script>
+</body>
+</html>
