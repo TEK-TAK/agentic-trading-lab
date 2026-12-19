@@ -74,7 +74,16 @@ class ResearchMigrationTests(unittest.TestCase):
         self.assertIn("review", prior_review)
 
         applied = migrate_research_database(self.dsn)
-        self.assertEqual(applied, ["0001_runs.sql", "0002_evidence.sql", "0003_portfolio.sql", "0004_evaluation.sql"])
+        self.assertEqual(
+            applied,
+            [
+                "0001_runs.sql",
+                "0002_evidence.sql",
+                "0003_portfolio.sql",
+                "0004_evaluation.sql",
+                "0005_historical_and_embeddings.sql",
+            ],
+        )
         self.assertEqual(migrate_research_database(self.dsn), [])
         self.assertEqual(api.get("/runs/original").json(), original.json())
         self.assertEqual(service.count_events("original"), 2)
@@ -209,3 +218,150 @@ class ResearchMigrationTests(unittest.TestCase):
             with self.assertRaises(psycopg.errors.ForeignKeyViolation), conn.transaction():
                 conn.execute(insert, ("b", "main", *params[2:-1], Jsonb(sibling)))
             self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.portfolio_steps").fetchone(), (3,))
+
+    def test_historical_authorizations_embeddings_and_restricted_roles_fail_closed(self):
+        migrate_research_database(self.dsn)
+        day = market_day("2026-12-17")
+        screen = screen_market(day)
+        hist_manifest = MarketManifest(
+            version="r2p.v1", batch_id="hist-17", source_id="upstox", data_class="historical",
+            authorization_id="auth-local", calendar_version="v1", content_hash="b" * 64,
+            retrieved_at=screen.cutoff, permitted_uses=("paper", "replay"), expires_at=None,
+            retention_scope="local", backup_scope="local", universe="fixed sample: six issuers",
+            coverage=FamilyCoverage(
+                market="complete", company="complete", participants="partial", macro="complete",
+            ),
+        )
+        fict_manifest = hist_manifest.model_copy(update={"data_class": "fictional", "authorization_id": None})
+        req = ResearchRunRequest(
+            version="r2p.v1", experiment_id="hist-exp", book_id="hist-book", run_id="hist-run-17",
+            market="BOTH", session="2026-12-17", horizon="next_session", batch_id="hist-17",
+            policy_version=screen.policy.version,
+        )
+        hist_run = FrozenRun.from_screen(req, hist_manifest, screen, "five-branch-v2")
+        fict_run = FrozenRun.from_screen(req.model_copy(update={"run_id": "fict-run-17"}), fict_manifest, screen, "five-branch-v2")
+
+        with psycopg.connect(self.dsn) as conn:
+            with self.assertRaises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute("""
+                    INSERT INTO research_v1.source_authorizations
+                        (authorization_id, source_id, data_class, permitted_uses, prohibited_uses, terms_sha256)
+                    VALUES ('bad-fyers', 'fyers', 'historical', ARRAY['paper'], ARRAY['virtual_trading_prohibited'], repeat('c', 64))
+                """)
+            conn.execute("""
+                INSERT INTO research_v1.source_authorizations
+                    (authorization_id, source_id, data_class, permitted_uses, terms_sha256)
+                VALUES ('auth-local', 'upstox', 'historical', ARRAY['paper', 'replay'], repeat('d', 64)),
+                       ('auth-ext', 'nse-public', 'historical', ARRAY['paper', 'external_model'], repeat('e', 64))
+            """)
+            conn.execute("INSERT INTO research_v1.books VALUES ('hist-exp', 'hist-book', %s, 'single_exit_first')",
+                         (req.policy_version,))
+            conn.execute("INSERT INTO research_v1.runs VALUES ('hist-exp','hist-book',%s,%s,%s,%s)",
+                         (req.run_id, req.policy_version, req.digest(), Jsonb(req.model_dump(mode="json"))))
+            with self.assertRaises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute("INSERT INTO research_v1.frozen_runs VALUES ('hist-exp','hist-book',%s,%s,%s,%s,%s)",
+                             (req.run_id, hist_run.screen_id, hist_run.snapshot_hash, hist_run.digest(),
+                              Jsonb(hist_run.model_dump(mode="json"))))
+            conn.execute("INSERT INTO research_v1.book_classes VALUES ('hist-exp','hist-book','historical','auth-local')")
+            conn.execute("INSERT INTO research_v1.frozen_runs VALUES ('hist-exp','hist-book',%s,%s,%s,%s,%s)",
+                         (req.run_id, hist_run.screen_id, hist_run.snapshot_hash, hist_run.digest(),
+                          Jsonb(hist_run.model_dump(mode="json"))))
+            conn.execute("INSERT INTO research_v1.runs VALUES ('hist-exp','hist-book','fict-run-17',%s,%s,%s)",
+                         (req.policy_version, fict_run.request.digest(), Jsonb(fict_run.request.model_dump(mode="json"))))
+            with self.assertRaises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute("INSERT INTO research_v1.frozen_runs VALUES ('hist-exp','hist-book','fict-run-17',%s,%s,%s,%s)",
+                             (fict_run.screen_id, fict_run.snapshot_hash, fict_run.digest(),
+                              Jsonb(fict_run.model_dump(mode="json"))))
+
+            doc_local, = conn.execute("""
+                INSERT INTO research_v1.evidence_documents (
+                    batch_id, scope, experiment_id, book_id, data_class, authorization_id, evidence_id, revision_id,
+                    evidence_type, issuer_id, trading_horizon, scope_level, granularity, source_path,
+                    title, document_sha256, publication_status, access_roles, published_at, received_at,
+                    available_from, requires_settlement
+                ) VALUES ('hist-17', 'book', 'hist-exp', 'hist-book', 'historical', 'auth-local', 'e-h1', 'r-h1',
+                          'note', 'B', 'next_session', 'issuer', 'filing', 'filing.xml', 'Q2', repeat('1', 64),
+                          'approved', ARRAY['paper_analyst'], now(), now(), now(), false)
+                RETURNING document_id
+            """).fetchone()
+            doc_ext, = conn.execute("""
+                INSERT INTO research_v1.evidence_documents (
+                    batch_id, scope, experiment_id, book_id, data_class, authorization_id, evidence_id, revision_id,
+                    evidence_type, issuer_id, trading_horizon, scope_level, granularity, source_path,
+                    title, document_sha256, publication_status, access_roles, published_at, received_at,
+                    available_from, requires_settlement
+                ) VALUES ('hist-17', 'book', 'hist-exp', 'hist-book', 'historical', 'auth-ext', 'e-h2', 'r-h2',
+                          'note', 'B', 'next_session', 'issuer', 'filing', 'filing2.xml', 'Q3', repeat('2', 64),
+                          'approved', ARRAY['paper_analyst'], now(), now(), now(), false)
+                RETURNING document_id
+            """).fetchone()
+            for doc_id in (doc_local, doc_ext):
+                conn.execute("INSERT INTO research_v1.evidence_passages (document_id, passage_id, heading, passage) VALUES (%s, 'p1', 'H', 'Text')", (doc_id,))
+
+            conn.execute("""
+                INSERT INTO research_v1.vector_models (vector_version, dimensions, provider_mode, model_id)
+                VALUES ('ext-embed-8d', 8, 'external_model', 'approved-embed-v1')
+            """)
+            with self.assertRaises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute("""
+                    INSERT INTO research_v1.passage_embeddings (document_id, passage_id, vector_version, embedding)
+                    VALUES (%s, 'p1', 'ext-embed-8d', '[1,0,0]'::public.vector)
+                """, (doc_ext,))
+            with self.assertRaises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute("""
+                    INSERT INTO research_v1.passage_embeddings (document_id, passage_id, vector_version, embedding)
+                    VALUES (%s, 'p1', 'ext-embed-8d', '[1,0,0,0,0,0,0,0]'::public.vector)
+                """, (doc_local,))
+            conn.execute("""
+                INSERT INTO research_v1.passage_embeddings (document_id, passage_id, vector_version, embedding)
+                VALUES (%s, 'p1', 'ext-embed-8d', '[1,0,0,0,0,0,0,0]'::public.vector)
+            """, (doc_ext,))
+            for table in ("source_authorizations", "book_classes", "vector_models", "passage_embeddings"):
+                with self.subTest(table=table), self.assertRaisesRegex(
+                    psycopg.errors.ObjectNotInPrerequisiteState, "append-only"
+                ), conn.transaction():
+                    conn.execute(sql.SQL("DELETE FROM research_v1.{}").format(sql.Identifier(table)))
+
+        role_db = f"role_probe_{uuid4().hex}"
+        with psycopg.connect("host=/run/r2p-test connect_timeout=3 dbname=postgres", autocommit=True) as owner:
+            owner.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(role_db)))
+            for role in ("r2p_reader", "r2p_checkpoint", "r2p_tracking", "r2p_ingest", "r2p_trial", "r2p_review"):
+                owner.execute(sql.SQL("DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = {}) THEN CREATE ROLE {} LOGIN NOINHERIT; END IF; END $$").format(
+                    sql.Literal(role), sql.Identifier(role),
+                ))
+        role_dsn = f"host=/run/r2p-test connect_timeout=3 dbname={role_db}"
+        migrate_research_database(role_dsn)
+        access_sql = Path("scripts/supervised-access.sql").read_text()
+        # Strip psql meta-command and adapt database/cluster guard for disposable role_db
+        sql_body = access_sql.replace("\\set ON_ERROR_STOP on\n", "").replace(
+            "current_setting('cluster_name') <> 'r2p-supervised-test'",
+            "current_setting('cluster_name') <> 'r2p-migration-test'",
+        ).replace(
+            "current_database() <> 'postgres'", f"current_database() <> '{role_db}'"
+        ).replace(
+            "current_user <> 'postgres'", "current_user <> 'www-data'"
+        ).replace(
+            "ON DATABASE postgres", f"ON DATABASE {role_db}"
+        ).replace(
+            "IN DATABASE postgres", f"IN DATABASE {role_db}"
+        )
+        with psycopg.connect(role_dsn) as conn:
+            conn.execute(sql_body)
+            with conn.transaction():
+                conn.execute("SET LOCAL ROLE r2p_ingest")
+                conn.execute("""
+                    INSERT INTO research_v1.source_authorizations
+                        (authorization_id, source_id, data_class, permitted_uses, terms_sha256)
+                    VALUES ('ingest-auth', 'upstox', 'historical', ARRAY['paper'], repeat('f', 64))
+                """)
+            for role, forbidden in (
+                ("r2p_ingest", "INSERT INTO research_v1.books VALUES ('x','y','v1','single_exit_first')"),
+                ("r2p_ingest", "UPDATE research_v1.source_authorizations SET source_id='other'"),
+                ("r2p_checkpoint", "INSERT INTO research_v1.source_authorizations (authorization_id, source_id, data_class, permitted_uses, terms_sha256) VALUES ('a2','s','historical',ARRAY['paper'],repeat('1',64))"),
+                ("r2p_trial", "INSERT INTO research_v1.trial_reviews (trial_id, review_id, review) VALUES ('t','r','{}')"),
+                ("r2p_review", "INSERT INTO research_v1.trials (trial_id, plan_hash, plan) VALUES ('t',repeat('1',64),'{}')"),
+            ):
+                with self.subTest(role=role, forbidden=forbidden), \
+                        self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                    conn.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(role)))
+                    conn.execute(forbidden)

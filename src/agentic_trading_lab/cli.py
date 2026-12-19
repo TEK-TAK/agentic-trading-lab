@@ -120,11 +120,153 @@ def main(argv: list[str] | None = None) -> int:
     check_macro = sub.add_parser("check-macro", help="Validate data/macro/2016-2025/macro.csv.")
     check_macro.add_argument("--path", type=Path, default=Path("data/macro/2016-2025/macro.csv"))
 
+    ingest = sub.add_parser("ingest-market", help="Deterministic Indian market, filing, flow and macro ingestion.")
+    ingest_actions = ingest.add_subparsers(dest="ingest_action", required=True)
+    ingest_bars = ingest_actions.add_parser("bars", help="Collect read-only Upstox bars into data/market/<batch_id>/.")
+    ingest_bars.add_argument("--batch-dir", type=Path, required=True, help="Target batch directory for Parquet files.")
+    ingest_bars.add_argument("--token-path", type=Path, default=None, help="Mounted read-only Upstox token file.")
+    ingest_ev = ingest_actions.add_parser(
+        "evidence", help="Write authorized disclosures, flows and macro releases from stdin JSON via RESEARCH_INGEST_URL."
+    )
+    ingest_ev.add_argument("--batch-dir", type=Path, default=None, help="Optional Parquet batch dir for notices/releases.")
+    ingest_ver = ingest_actions.add_parser("verify", help="Verify a local Parquet market batch at < 09:00 IST.")
+    ingest_ver.add_argument("--batch-dir", type=Path, required=True)
+    ingest_ver.add_argument("--session", required=True, help="Session date YYYY-MM-DD.")
+
     serve = sub.add_parser("serve", help="Start the optional FastAPI worker (not exposed by D1 Compose).")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
 
     args = parser.parse_args(argv)
+
+    if args.command == "ingest-market":
+        try:
+            import psycopg
+            from .historical_market import HistoricalMarket, UpstoxAnalyticsCollector, _policy_from_manifest
+            from .indian_ingestion import (
+                ExchangeDisclosureCollector,
+                MacroReleaseCollector,
+                ParticipantFlowCollector,
+                ResearchEvidenceWriter,
+            )
+            from .market_snapshot import read_snapshot
+            from .research_pool import require_research_socket
+            from .simulator import IdempotencyConflictError, ValidationError
+        except ImportError as exc:
+            parser.error(f"Use the full research worker with the pinned dependencies: {exc}")
+
+        try:
+            if args.ingest_action == "verify":
+                from .research_contracts import ResearchRunRequest
+                port = HistoricalMarket(args.batch_dir)
+                src = port.source
+                req = ResearchRunRequest(
+                    version="r2p.v1",
+                    run_id=f"verify-{args.session}",
+                    experiment_id="verify",
+                    book_id="verify",
+                    market="BOTH",
+                    session=args.session,
+                    horizon="next_session",
+                    batch_id=src.batch_id,
+                    policy_version="fictional-long-only-v1",
+                )
+                snap = read_snapshot(
+                    req, port, at=req.cutoff, allow_historical=(src.data_class == "historical")
+                )
+                print(market_json({
+                    "manifest": snap.manifest.model_dump(mode="json"),
+                    "session": args.session,
+                    "listings": len(snap.membership.listings),
+                    "ranked": len(snap.screen.ranked),
+                    "excluded": len(snap.screen.excluded),
+                }))
+                return 0
+
+            spec = json.loads(sys.stdin.read())
+            policy = _policy_from_manifest(spec["source_policy"])
+
+            if args.ingest_action == "bars":
+                collector = UpstoxAnalyticsCollector(
+                    policy,
+                    token_path=args.token_path,
+                    base_url=spec.get("base_url", "https://api.upstox.com"),
+                    scopes=tuple(spec.get("scopes", ("read_only_analytics",))),
+                )
+                manifest_out = collector.collect_batch(
+                    args.batch_dir,
+                    start_date=spec["start_date"],
+                    end_date=spec["end_date"],
+                    sessions=spec["sessions"],
+                    intervals=tuple(spec.get("intervals", ("1d",))),
+                    segments=tuple(spec.get("segments", ("NSE_EQ", "BSE_EQ"))),
+                    calendar_version=spec.get("calendar_version", "nse-bse-v1"),
+                    expected_listings=spec.get("expected_listings"),
+                    include_corporate_actions=bool(spec.get("include_corporate_actions", True)),
+                    opening_sessions=tuple(spec.get("opening_sessions", ())),
+                )
+                print(market_json(manifest_out))
+                return 0
+
+            dsn = connection_dsn("RESEARCH_INGEST", required=False)
+            if not dsn:
+                parser.error("Set RESEARCH_INGEST_URL for isolated evidence ingestion.")
+            require_research_socket(dsn)
+            docs = []
+            if any(spec.get(k) for k in (
+                "corporate_announcements", "xbrl_financials", "shareholding_disclosures",
+                "deal_disclosures", "surveillance_circulars",
+            )):
+                exch = ExchangeDisclosureCollector(
+                    policy,
+                    scope=spec.get("scope", "shared_fixture"),
+                    experiment_id=spec.get("experiment_id"),
+                    book_id=spec.get("book_id"),
+                    trading_horizon=spec.get("trading_horizon", "next_session"),
+                )
+                if spec.get("corporate_announcements"):
+                    docs.extend(exch.collect_corporate_announcements(spec["corporate_announcements"]))
+                if spec.get("xbrl_financials"):
+                    docs.extend(exch.collect_xbrl_financials(spec["xbrl_financials"]))
+                if spec.get("shareholding_disclosures"):
+                    docs.extend(exch.collect_shareholding_disclosures(spec["shareholding_disclosures"]))
+                if spec.get("deal_disclosures"):
+                    docs.extend(exch.collect_deal_disclosures(spec["deal_disclosures"]))
+                if spec.get("surveillance_circulars"):
+                    surv = exch.collect_surveillance_circulars(
+                        spec["surveillance_circulars"], batch_dir=args.batch_dir
+                    )
+                    docs.extend(surv.documents)
+            if spec.get("participant_flows"):
+                part = ParticipantFlowCollector(
+                    policy,
+                    scope=spec.get("scope", "shared_fixture"),
+                    experiment_id=spec.get("experiment_id"),
+                    book_id=spec.get("book_id"),
+                    trading_horizon=spec.get("trading_horizon", "next_session"),
+                )
+                docs.extend(part.collect_flows(spec["participant_flows"]))
+            if spec.get("macro_releases"):
+                mac = MacroReleaseCollector(
+                    policy,
+                    scope=spec.get("scope", "shared_fixture"),
+                    experiment_id=spec.get("experiment_id"),
+                    book_id=spec.get("book_id"),
+                    trading_horizon=spec.get("trading_horizon", "next_session"),
+                )
+                mac_res = mac.collect_releases(spec["macro_releases"], batch_dir=args.batch_dir)
+                docs.extend(mac_res.documents)
+            receipt = ResearchEvidenceWriter(dsn).write(
+                source_policy=policy,
+                terms_sha256=spec["terms_sha256"],
+                documents=docs,
+            )
+            print(market_json(asdict(receipt)))
+            return 0
+        except (KeyError, ValueError, ValidationError, IdempotencyConflictError) as exc:
+            parser.error(str(exc))
+        except psycopg.Error:
+            parser.error("Ingestion storage unavailable. Check RESEARCH_INGEST_URL and privileges.")
 
     if args.command == "paper-trial":
         try:

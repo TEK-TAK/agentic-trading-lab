@@ -57,6 +57,38 @@ books used the same trading policy. An offline forecast score is not a
 change in book returns. Read [the review rules](docs/market-data-and-paper-trading.md#reviewing-a-fictional-trial)
 before interpreting results or recording feedback. No model is activated.
 
+For an authorized historical paper trial (`data_class: "historical"`),
+supply a matching `authorization_id` recorded in
+`research_v1.source_authorizations` and register before either historical
+book runs. Walk-forward plans may compare `scaled-logistic-sigmoid-v1` or
+deterministic single-thread `lightgbm-sigmoid-v1`, and may declare
+`reader_mode: "live_llm"` with `incumbent_prompt` and `challenger_prompt`
+to attribute Champion–Challenger specialist prompt revisions on identical
+frozen snapshots and portfolio policies (`verdict: "historical paper"`).
+
+### Deterministic Indian market & filing ingestion (`ingest-market`)
+
+Before `09:00 IST`, authorized read-only collectors run offline via the full
+worker (never inside an LLM tool call and never with order/portfolio tokens):
+
+```bash
+# Collect read-only Upstox Analytics candles/instruments into data/market/<batch_id>/
+agentic-lab ingest-market bars --batch-dir data/market/pilot-2025-11 \
+  --token-path /run/secrets/upstox_readonly_token < batch-spec.json
+
+# Ingest corporate/XBRL/shareholding/Bulk-Block-SAST/ASM-GSM, FII/DII flows & RBI/Fed/EIA macro
+RESEARCH_INGEST_URL="postgresql://r2p_ingest@/research?host=/run/r2p-pg" \
+  agentic-lab ingest-market evidence --batch-dir data/market/pilot-2025-11 < evidence-spec.json
+
+# Verify < 09:00 IST DuckDB/Parquet snapshot integrity offline
+agentic-lab ingest-market verify --batch-dir data/market/pilot-2025-11 --session 2025-11-18
+```
+
+Feeds carrying `virtual_trading_prohibited` (such as restricted retail APIs),
+expired authorizations, or order/portfolio scopes fail closed before reading
+secrets or opening network sockets. See
+[collector rules and layout](docs/market-data-and-paper-trading.md#deterministic-indian-market-and-filing-ingestion).
+
 ## Research before a portfolio decision
 
 The [pre-decision build](DEPLOYMENT.md#pre-decision-research) is an opt-in

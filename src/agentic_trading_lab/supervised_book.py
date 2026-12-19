@@ -1,5 +1,6 @@
 """Append only simulated, scoped V2 book transitions. Never perform reader or tracking I/O here."""
 
+from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -18,25 +19,42 @@ from .research_contracts import ForecastScore, FrozenRun, PendingExport, Researc
 from .research_memory import _verified_decision
 from .research_pool import Database, transaction
 from .research_runs import ResearchLog, book_mode, book_policy, lock_run, read_control, require_running
-from .simulator import Balance, IdempotencyConflictError, ReconciliationError
+from .retrieval import session_cutoff_ist
+from .simulator import Balance, IdempotencyConflictError, ReconciliationError, ValidationError
 from .specialists import join_research
 from .supervised_research import ResearchStep
 
 
 class AdvanceRequest(_Record):
     request: ResearchRunRequest
-    step: int = Field(ge=0, lt=len(CLOCK))
+    step: int = Field(ge=0)
     generation: int = Field(ge=0)
 
 
-def _history(conn: psycopg.Connection, scope: tuple[str, str]) -> list[dict]:
+def _history(
+    conn: psycopg.Connection, scope: tuple[str, str], *, clock: tuple[datetime, ...] | None = None,
+) -> list[dict]:
+    is_historical = False
+    if clock is None:
+        cls_row = conn.execute(
+            "SELECT data_class FROM research_v1.book_classes WHERE experiment_id=%s AND book_id=%s",
+            scope,
+        ).fetchone()
+        is_historical = bool(cls_row and cls_row[0] == "historical")
     rows = conn.execute("""
         SELECT step, run_id, as_of, decision_id, cash, unsettled, snapshot
         FROM research_v1.portfolio_steps WHERE experiment_id=%s AND book_id=%s ORDER BY step
     """, scope).fetchall()
     history = []
     for i, (step, run_id, at, decision_id, cash, unsettled, saved) in enumerate(rows):
-        if (i >= len(CLOCK) or step != i or at != CLOCK[i] or saved["step"] != i
+        if clock is not None:
+            valid_time = i < len(clock) and at == clock[i]
+        elif is_historical:
+            day_str = at.astimezone(session_cutoff_ist("2026-01-02", "09:00").tzinfo).date().isoformat()
+            valid_time = at == session_cutoff_ist(day_str, "09:16" if i % 2 else "09:00")
+        else:
+            valid_time = i < len(CLOCK) and at == CLOCK[i]
+        if (not valid_time or step != i or saved["step"] != i
                 or saved["run_id"] != run_id or saved["decision_id"] != decision_id
                 or Decimal(saved["cash"]) != cash or Decimal(saved["unsettled"]) != unsettled
                 or (saved["experiment_id"], saved["book_id"]) != scope):
@@ -96,18 +114,21 @@ def _single_step(
 
 def _multi_step(
     step: int, history: list[dict], research: ResearchStep, tradable: frozenset[tuple[str, str]],
+    *, clock: tuple[datetime, ...] = CLOCK, active_sessions: Sequence[str] = SESSIONS,
+    observations: dict | None = None,
 ) -> tuple[dict, Decision | None]:
-    at = CLOCK[step]
+    at = clock[step]
     previous = history[-1] if history else None
     decision = decision_id = reason = audit = None
     quotes = {}
+    obs = observations if observations is not None else opening_observations()
     if step % 2:
         if not previous:
             raise ReconciliationError("Missing multi-position plan.")
         decision_id = previous["decision_id"]
-        quotes = {(code, venue): q for (day, code, venue), q in opening_observations().items()
+        quotes = {(code, venue): q for (day, code, venue), q in obs.items()
                   if day == at.date() and (code, venue) in tradable}
-    elif at.date().isoformat() in SESSIONS:
+    elif at.date().isoformat() in active_sessions:
         verdict = _verified_plan(research)
         decision = verdict.decision
         decision_id = decision.decision_id if decision else None
@@ -161,7 +182,10 @@ def _review_input(
     return row
 
 
-def _review_due(row: tuple | None, step: int, history: list[dict]) -> tuple[ForecastScore, str] | None:
+def _review_due(
+    row: tuple | None, step: int, history: list[dict],
+    *, clock: tuple[datetime, ...] = CLOCK, observations: dict | None = None,
+) -> tuple[ForecastScore, str] | None:
     if row is None:
         return None
     prior = history[step - 3]
@@ -169,7 +193,8 @@ def _review_due(row: tuple | None, step: int, history: list[dict]) -> tuple[Fore
     if frozen.digest() != row[2] or frozen.request.digest() != prior["request_hash"]:
         raise ReconciliationError("The prior review scope has changed.")
     decision = _verified_decision(frozen, row[0])
-    review = review_decision(decision, opening_observations(), CLOCK[step])
+    obs = observations if observations is not None else opening_observations()
+    review = review_decision(decision, obs, clock[step])
     return ForecastScore.from_review(frozen, review), market_json(asdict(review))
 
 
@@ -216,17 +241,30 @@ def _saved_step(history: list[dict], command: AdvanceRequest) -> dict:
     return saved
 
 
-def advance_book(dsn: Database, command: AdvanceRequest, *, reader_dsn: Database | None = None) -> dict:
+def advance_book(
+    dsn: Database, command: AdvanceRequest, *, reader_dsn: Database | None = None,
+    sessions_override: Sequence[str] | None = None, observations_override: dict | None = None,
+) -> dict:
     """Return the exact committed step on retry, not a recomputation against current data."""
     request, step = command.request, command.step
     log = ResearchLog(dsn, request)
     scope = request.experiment_id, request.book_id
-    at = CLOCK[step]
-    required_session = SESSIONS[min(step // 2, len(SESSIONS) - 1)]
+    if sessions_override is not None:
+        if len(sessions_override) < 2:
+            raise ValidationError("sessions_override requires at least one trading session and its next open.")
+        clock = tuple(session_cutoff_ist(s, t) for s in sessions_override for t in ("09:00", "09:16"))
+        active_sessions = tuple(sessions_override[:-1])
+    else:
+        clock = CLOCK
+        active_sessions = SESSIONS
+    if step >= len(clock):
+        raise ValidationError("Book step exceeds declared session clock.")
+    at = clock[step]
+    required_session = active_sessions[min(step // 2, len(active_sessions) - 1)]
     if required_session != request.session:
         raise IdempotencyConflictError("Step does not match the requested session.")
     with transaction(dsn if reader_dsn is None else reader_dsn, read_only=True) as conn:
-        history = _history(conn, scope)
+        history = _history(conn, scope) if sessions_override is None else _history(conn, scope, clock=clock)
         if step < len(history):
             return _saved_step(history, command)
         if step != len(history):
@@ -257,8 +295,13 @@ def advance_book(dsn: Database, command: AdvanceRequest, *, reader_dsn: Database
     tradable = frozenset((v.security.code, v.venue) for row in (*screen.ranked, *screen.excluded)
                          for v in row.candidate.venues if not v.suspended)
     mode = book_mode(request)
-    simulate = _multi_step if mode == "multi_position_v1" else _single_step
-    snapshot, decision = simulate(step, history, research, tradable)
+    if mode == "multi_position_v1":
+        snapshot, decision = _multi_step(
+            step, history, research, tradable,
+            clock=clock, active_sessions=active_sessions, observations=observations_override,
+        )
+    else:
+        snapshot, decision = _single_step(step, history, research, tradable)
     snapshot.update(experiment_id=scope[0], book_id=scope[1], book_mode=mode, run_id=request.run_id,
                     market=request.market, policy_version=request.policy_version,
                     request_hash=request.digest(), research_id=research.digest())
@@ -267,12 +310,12 @@ def advance_book(dsn: Database, command: AdvanceRequest, *, reader_dsn: Database
         if execution["quantity"]:
             fill["event_id"] = market_digest((*scope, at, fill["code"], fill["venue"],
                                               execution["action"], sequence))
-    review = _review_due(prior, step, history)
+    review = _review_due(prior, step, history, clock=clock, observations=observations_override)
 
     # Recheck the materialized inputs and generation under the original locks.
     with transaction(dsn) as conn:
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", scope)
-        current = _history(conn, scope)
+        current = _history(conn, scope) if sessions_override is None else _history(conn, scope, clock=clock)
         if step < len(current):
             return _saved_step(current, command)
         lock_run(conn, request.run_id)

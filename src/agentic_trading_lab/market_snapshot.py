@@ -21,6 +21,8 @@ class SourcePolicy:
     permitted_uses: tuple[str, ...]
     expires_at: datetime | None
     universe: str
+    authorization_id: str | None = None
+    prohibited_uses: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -28,7 +30,7 @@ class Readiness:
     source: SourcePolicy
     purpose: str
     reasons: tuple[str, ...]
-    historical_ready: Literal[False] = False
+    historical_ready: bool = False
 
     @property
     def allowed(self) -> bool:
@@ -155,21 +157,36 @@ class MarketSnapshotPort(Protocol):
     def read(self, session: str) -> MarketBatch: ...
 
 
-def preflight(source: SourcePolicy, *, purpose: str, at: datetime) -> Readiness:
+def preflight(
+    source: SourcePolicy, *, purpose: str, at: datetime,
+    allow_historical: bool = False, require_external_model: bool = False,
+) -> Readiness:
     if at.utcoffset() is None:
         raise ValidationError("Permission checks require an aware clock.")
     reasons = []
+    if "virtual_trading_prohibited" in source.prohibited_uses or (purpose and purpose in source.prohibited_uses):
+        reasons.append(f"Prohibited use: {purpose or 'virtual_trading_prohibited'}")
+    if require_external_model and "external_model" in source.prohibited_uses:
+        reasons.append("Prohibited use: external_model")
     if not purpose or purpose not in source.permitted_uses:
         reasons.append(f"Missing permission: {purpose}")
+    if require_external_model and "external_model" not in source.permitted_uses:
+        reasons.append("Missing permission: external_model")
     if source.expires_at is not None:
         if source.expires_at.utcoffset() is None or source.expires_at <= at:
             reasons.append("Permission expired or expiry unknown")
     if source.data_class != "fictional":
-        reasons.append("Historical processing is disabled")
+        if not allow_historical:
+            reasons.append("Historical processing is disabled")
+        if not (source.authorization_id or "").strip():
+            reasons.append("Missing historical authorization_id")
+    elif source.authorization_id is not None:
+        reasons.append("Fictional sources must not carry a historical authorization_id")
     for family in ("market", "company", "macro"):
         if getattr(source.coverage, family) == "missing":
             reasons.append(f"Missing required coverage: {family}")
-    return Readiness(source, purpose, tuple(reasons))
+    ready = source.data_class == "historical" and not reasons
+    return Readiness(source, purpose, tuple(reasons), historical_ready=ready)
 
 
 @dataclass(frozen=True)
@@ -213,9 +230,13 @@ class MarketSnapshot:
 
 def read_snapshot(
     request: ResearchRunRequest, port: MarketSnapshotPort, *, at: datetime, policy: Policy = Policy(),
+    allow_historical: bool = False, require_external_model: bool = False,
 ) -> MarketSnapshot:
     source = port.source
-    report = preflight(source, purpose="paper", at=at)
+    report = preflight(
+        source, purpose="paper", at=at,
+        allow_historical=allow_historical, require_external_model=require_external_model,
+    )
     if not report.allowed:
         raise ValidationError("; ".join(report.reasons))
     if request.batch_id != source.batch_id or policy.version != request.policy_version:
@@ -251,7 +272,7 @@ def read_snapshot(
         universe = f"fixed sample: {denominator}"
     manifest = MarketManifest(
         version=request.version, batch_id=source.batch_id, source_id=source.source_id,
-        data_class="fictional", calendar_version=batch.universe.calendar_version,
+        data_class=source.data_class, calendar_version=batch.universe.calendar_version,
         content_hash=market_digest({"screen": screen.snapshot_hash, "membership": asdict(membership),
                                     "calendar": batch.universe.calendar_version,
                                     "sessions": batch.universe.sessions}),
@@ -262,5 +283,7 @@ def read_snapshot(
                          if value != "complete") + tuple(
             f"{q.code}:{q.venue}:{q.session}:{q.source}: {q.reason}" for s in series for q in s.issues
         ),
+        authorization_id=source.authorization_id if source.data_class == "historical" else None,
+        batch_digest=digest if source.data_class == "historical" else None,
     )
     return MarketSnapshot(manifest, screen, report, membership, series)

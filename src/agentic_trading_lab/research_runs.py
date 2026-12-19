@@ -10,7 +10,7 @@ from pydantic import Field
 
 from .fictional_market import PORTFOLIOS
 from .market import Policy, market_json
-from .market_snapshot import FictionalMarket, preflight, read_snapshot
+from .market_snapshot import FictionalMarket, MarketSnapshotPort, preflight, read_snapshot
 from .pre_decision import PlanReview
 from .research_context import freeze_research
 from .research_contracts import ControlState, ResearchRunRequest, RunCheckpoint, _Record
@@ -100,12 +100,22 @@ class ResearchLog:
         self.saved: ResearchStep | None = None
         self.requested: RunCheckpoint | None = None
 
-    def reserve(self) -> bool:
+    def reserve(
+        self, *, port: MarketSnapshotPort | None = None,
+        allow_historical: bool = False, require_external_model: bool = False,
+    ) -> bool:
         """Commit the request before returning to the UI; only its creator dispatches."""
         with transaction(self.dsn) as conn:
-            return self.reserve_in(conn)
+            return self.reserve_in(
+                conn, port=port,
+                allow_historical=allow_historical,
+                require_external_model=require_external_model,
+            )
 
-    def reserve_in(self, conn: psycopg.Connection) -> bool:
+    def reserve_in(
+        self, conn: psycopg.Connection, *, port: MarketSnapshotPort | None = None,
+        allow_historical: bool = False, require_external_model: bool = False,
+    ) -> bool:
         at = datetime.now(UTC)
         lock_run(conn, self.request.run_id)
         existing = conn.execute(
@@ -115,11 +125,15 @@ class ResearchLog:
             if existing[0] != self.request.digest():
                 raise IdempotencyConflictError("The run ID is bound to a different request.")
             return False
-        source = FictionalMarket(self.request.session).source
+        source = port.source if port is not None else FictionalMarket(self.request.session).source
         book_policy(self.request.policy_version)
-        if self.request.batch_id != source.batch_id or not preflight(source, purpose="paper", at=at).allowed:
-            raise ValidationError("An eligible fictional batch is required.")
-        self._register(conn, at)
+        if self.request.batch_id != source.batch_id or not preflight(
+            source, purpose="paper", at=at,
+            allow_historical=allow_historical,
+            require_external_model=require_external_model,
+        ).allowed:
+            raise ValidationError("An eligible market batch is required.")
+        self._register(conn, at, data_class=source.data_class, authorization_id=source.authorization_id)
         requested = RunCheckpoint(
             version=self.request.version, run=self.request, generation=0, stage="requested",
             recorded_at=at, deadline=at + timedelta(minutes=1), rechecks=0,
@@ -165,7 +179,10 @@ class ResearchLog:
         self.sequence, self.saved = row[2], step
         return step
 
-    def _register(self, conn: psycopg.Connection, at: datetime) -> None:
+    def _register(
+        self, conn: psycopg.Connection, at: datetime,
+        *, data_class: str = "fictional", authorization_id: str | None = None,
+    ) -> None:
         request = self.request
         conn.execute("""
             INSERT INTO research_v1.books (experiment_id, book_id, policy_version, book_mode)
@@ -176,6 +193,23 @@ class ResearchLog:
         """, self.key[:2]).fetchone()
         if book != (request.policy_version, book_mode(request)):
             raise IdempotencyConflictError("The existing book has a different policy.")
+        if data_class == "historical":
+            conn.execute("""
+                INSERT INTO research_v1.book_classes (experiment_id, book_id, data_class, authorization_id)
+                VALUES (%s, %s, 'historical', %s) ON CONFLICT DO NOTHING
+            """, (*self.key[:2], authorization_id))
+            cls_row = conn.execute("""
+                SELECT data_class, authorization_id FROM research_v1.book_classes
+                WHERE experiment_id=%s AND book_id=%s
+            """, self.key[:2]).fetchone()
+            if cls_row != ("historical", authorization_id):
+                raise IdempotencyConflictError("The existing book has a different data_class or authorization_id.")
+        else:
+            cls_row = conn.execute("""
+                SELECT data_class FROM research_v1.book_classes WHERE experiment_id=%s AND book_id=%s
+            """, self.key[:2]).fetchone()
+            if cls_row is not None and cls_row[0] != "fictional":
+                raise IdempotencyConflictError("Cannot register a fictional run in a historical book.")
         conn.execute("""
             INSERT INTO research_v1.runs (experiment_id, book_id, run_id, policy_version, request_hash, request)
             VALUES (%s, %s, %s, %s, %s, %s)
@@ -206,7 +240,12 @@ class ResearchLog:
                 lock_run(conn, self.request.run_id)
                 if previous is None:
                     if self.requested is None:
-                        self._register(conn, step.recorded_at)
+                        manifest = step.context.run.manifest
+                        self._register(
+                            conn, step.recorded_at,
+                            data_class=manifest.data_class,
+                            authorization_id=manifest.authorization_id,
+                        )
                     run = step.context.run
                     conn.execute("""
                         INSERT INTO research_v1.frozen_runs
@@ -237,19 +276,31 @@ class ResearchLog:
 async def research_run(
     request: ResearchRunRequest, *, reader_dsn: Database, checkpoint_dsn: Database,
     reader: ReaderPort | None = None, expected_generation: int | None = None,
+    port: MarketSnapshotPort | None = None, allow_historical: bool = False,
+    require_external_model: bool = False, query: str = "fuel currency exchange flow",
+    vector: tuple[float, ...] | None = (1.0, 0.0, 0.0),
+    vector_version: str = "d1-synthetic-v1", at: datetime | None = None,
 ) -> PlanReview:
     log = ResearchLog(checkpoint_dsn, request)
     step = log.load(reader_dsn)
     if step is None:
-        at = datetime.now(UTC)
+        now_at = at if at is not None else datetime.now(UTC)
         if log.requested:
             with transaction(reader_dsn, read_only=True) as conn:
                 generation = require_running(conn, request, expected_generation)
-        snapshot = read_snapshot(request, FictionalMarket(request.session), at=at,
-                                 policy=book_policy(request.policy_version))
-        context = freeze_research(request, snapshot, reader_dsn, query="fuel currency exchange flow",
-                                  vector=(1.0, 0.0, 0.0))
-        step = ResearchStep.start(context, at, timedelta(minutes=1))
+        active_port = port if port is not None else FictionalMarket(request.session)
+        snapshot = read_snapshot(
+            request, active_port, at=now_at,
+            policy=book_policy(request.policy_version),
+            allow_historical=allow_historical,
+            require_external_model=require_external_model,
+        )
+        context = freeze_research(
+            request, snapshot, reader_dsn, query=query,
+            vector=vector, vector_version=vector_version,
+            allow_historical=allow_historical,
+        )
+        step = ResearchStep.start(context, now_at, timedelta(minutes=1))
         if log.requested:
             step = step.model_copy(update={"generation": generation, "deadline": log.requested.deadline})
         log.save(step)

@@ -219,3 +219,54 @@ class TrialStoreTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "engineering only")
         with self.assertRaisesRegex(IdempotencyConflictError, "already been evaluated"):
             save_result(self.dsn, self.plan, {"folds": []})
+
+    def test_lightgbm_walk_forward_is_deterministic_and_single_threaded(self):
+        lgbm_plan = self.plan.model_copy(update={
+            "trial_id": "lgbm-trial-01",
+            "candidate": "lightgbm-sigmoid-v1",
+        })
+        screens = {d: screen_market(market_day(d.isoformat())) for d in lgbm_plan.test_sessions}
+        rows = training_sample(lgbm_plan)
+        folds_a = walk_forward(lgbm_plan, rows, screens)
+        folds_b = walk_forward(lgbm_plan, rows, screens)
+        self.assertEqual(folds_a, folds_b)
+        self.assertEqual(folds_a[0]["fit"]["model_version"], "lightgbm-sigmoid-v1")
+        self.assertEqual(len(folds_a[0]["fit"]["booster_sha256"]), 64)
+
+    def test_historical_trial_verdict_prompt_attribution_and_mixed_class_rejection(self):
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("""
+                INSERT INTO research_v1.source_authorizations (
+                    authorization_id, source_id, data_class, permitted_uses, terms_sha256
+                ) VALUES ('auth-upstox-eval-01', 'upstox-bars-v1', 'historical',
+                          ARRAY['paper_trading', 'external_model'], repeat('e', 64))
+            """)
+            conn.execute(
+                "INSERT INTO research_v1.books VALUES ('exp-fict-1', 'book-fict-1', 'multi-position-v1', 'multi_position_v1')"
+            )
+        hist_plan = self.plan.model_copy(update={
+            "trial_id": "hist-prompt-trial-01",
+            "data_class": "historical",
+            "authorization_id": "auth-upstox-eval-01",
+            "candidate": "lightgbm-sigmoid-v1",
+            "reader_mode": "live_llm",
+            "incumbent_prompt": "specialist-v1",
+            "challenger_prompt": "specialist-v2",
+        })
+        mixed = hist_plan.model_copy(update={
+            "incumbent": self.plan.incumbent.model_copy(update={"experiment_id": "exp-fict-1", "book_id": "book-fict-1"}),
+        })
+        with self.assertRaisesRegex(IdempotencyConflictError, "conflicts with an existing book"):
+            register_trial(self.dsn, mixed)
+
+        register_trial(self.dsn, hist_plan)
+        result = save_result(self.dsn, hist_plan, {"judgement": "review required"})
+        self.assertEqual(result["verdict"], "historical paper")
+        self.assertEqual(result["data_class"], "historical")
+        meta = dict(version=hist_plan.version, trial_id=hist_plan.trial_id, result_hash=market_digest(result))
+        approve = TrialReview(**meta, action="approve_paper", reason="Historical prompt review")
+        key = record_review(self.dsn, approve)
+        saved = trial_receipt(self.dsn, hist_plan.trial_id)
+        self.assertEqual(saved["reviews"][key]["previous_prompt_version"], "specialist-v1")
+        self.assertEqual(saved["reviews"][key]["candidate_prompt_version"], "specialist-v2")
+

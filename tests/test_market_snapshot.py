@@ -33,16 +33,41 @@ class MarketSnapshotTests(unittest.TestCase):
         port = Mock(spec=MarketSnapshotPort)
         with patch("socket.socket.connect", side_effect=AssertionError), \
                 patch("agentic_trading_lab.market_snapshot.market_day", side_effect=AssertionError):
-            for changes, reason in (
-                ({"data_class": "historical", "permitted_uses": ("paper", "training", "retention")}, "disabled"),
-                ({"permitted_uses": ("view",)}, "Missing permission"),
-                ({"expires_at": self.at}, "expired"),
-                ({"batch_id": "another-batch"}, "substitution"),
+            for changes, kwargs, reason in (
+                ({"data_class": "historical", "authorization_id": "auth-1",
+                  "permitted_uses": ("paper", "training", "retention")}, {}, "disabled"),
+                ({"data_class": "historical", "permitted_uses": ("paper",)},
+                 {"allow_historical": True}, "authorization_id"),
+                ({"data_class": "historical", "authorization_id": "fyers-1",
+                  "permitted_uses": ("paper",), "prohibited_uses": ("virtual_trading_prohibited",)},
+                 {"allow_historical": True}, "Prohibited use"),
+                ({"data_class": "historical", "authorization_id": "upstox-1",
+                  "permitted_uses": ("paper", "replay")},
+                 {"allow_historical": True, "require_external_model": True}, "external_model"),
+                ({"permitted_uses": ("view",)}, {}, "Missing permission"),
+                ({"expires_at": self.at}, {}, "expired"),
+                ({"batch_id": "another-batch"}, {}, "substitution"),
             ):
                 port.source = replace(self.port.source, **changes)
                 with self.subTest(changes=changes), self.assertRaisesRegex(ValidationError, reason):
-                    read_snapshot(self.request, port, at=self.at)
+                    read_snapshot(self.request, port, at=self.at, **kwargs)
         port.read.assert_not_called()
+
+    def test_authorized_historical_snapshot_is_admitted_only_when_explicitly_enabled(self):
+        batch = self.port.read(self.request.session)
+        hist_source = replace(
+            self.port.source, data_class="historical", authorization_id="upstox-analytics-v1",
+            permitted_uses=("paper", "replay", "external_model"),
+            expires_at=self.at + timedelta(days=30),
+        )
+        port = Mock(spec=MarketSnapshotPort, source=hist_source)
+        port.read.return_value = batch
+        snapshot = read_snapshot(
+            self.request, port, at=self.at, allow_historical=True, require_external_model=True,
+        )
+        self.assertTrue(snapshot.readiness.historical_ready)
+        self.assertEqual(snapshot.manifest.data_class, "historical")
+        self.assertEqual(snapshot.manifest.authorization_id, "upstox-analytics-v1")
 
     def test_readiness_exposes_limits_and_both_versions_match_their_frozen_screens(self):
         for graph, name in (("predecision-v1", "original"), ("five-branch-v2", "candidate")):

@@ -5,7 +5,9 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator,
+)
 
 from .market import MarketScreen, Review, market_digest
 from .retrieval import session_cutoff_ist
@@ -66,7 +68,7 @@ class FamilyCoverage(_Record):
 class MarketManifest(_Contract):
     batch_id: Identifier
     source_id: Identifier
-    data_class: Literal["fictional"]
+    data_class: Literal["fictional", "historical"]
     content_hash: Digest
     calendar_version: Identifier
     retrieved_at: Instant
@@ -77,6 +79,23 @@ class MarketManifest(_Contract):
     universe: Text
     coverage: FamilyCoverage
     exceptions: tuple[Text, ...] = ()
+    authorization_id: Identifier | None = None
+    batch_digest: Digest | None = None
+
+    @model_validator(mode="after")
+    def validate_authorization(self) -> Self:
+        if (self.data_class == "historical") != (self.authorization_id is not None):
+            raise ValueError("Historical manifests require authorization_id; fictional manifests must omit it.")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.authorization_id is None:
+            data.pop("authorization_id", None)
+        if self.batch_digest is None:
+            data.pop("batch_digest", None)
+        return data
 
 
 class FrozenRun(_Contract):
@@ -140,6 +159,17 @@ class Observation(_Record):
     citation: Identifier
 
 
+class ModelAudit(_Record):
+    reader_mode: Literal["mock", "live_llm"]
+    route_class: Literal["in_process", "direct_api", "litellm", "omniroute"]
+    model_id: Identifier
+    prompt_version: Identifier
+    temperature: Decimal = Field(ge=0, le=2)
+    latency_ms: int = Field(ge=0)
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+
+
 class ResearchPacket(_Contract):
     run: FrozenRun
     role: Role
@@ -152,11 +182,19 @@ class ResearchPacket(_Contract):
     objections: tuple[Text, ...] = ()
     unknowns: tuple[Text, ...] = ()
     blocked_reason: Text | None = None
+    model_audit: ModelAudit | None = None
 
     @model_validator(mode="after")
     def validate_sources(self) -> Self:
         if (self.status == "blocked") != (self.blocked_reason is not None):
             raise ValueError("Only a blocked packet must carry a reason.")
+        if (
+            self.model_audit is not None
+            and self.model_audit.reader_mode == "live_llm"
+            and self.model_audit.route_class != "in_process"
+            and "external_model" not in self.run.manifest.permitted_uses
+        ):
+            raise ValueError("External model packets require external_model permission on the frozen manifest.")
         cutoff = self.run.request.cutoff
         refs: set[str] = set()
         for item in self.evidence:
@@ -168,6 +206,13 @@ class ResearchPacket(_Contract):
         if any(item.citation not in refs for item in self.observations):
             raise ValueError("Each observation needs a citation in this packet.")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.model_audit is None:
+            data.pop("model_audit", None)
+        return data
 
 
 class ControlState(_Contract):

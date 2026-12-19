@@ -50,6 +50,7 @@ def score_evidence(step: ResearchStep) -> dict:
         if not finding or finding.status == "blocked" or not finding.claims:
             abstentions += 1
         else:
+            mode = finding.model_audit.reader_mode if finding.model_audit is not None else "mock"
             returned = {ref.ref: ref for ref in finding.evidence}
             for claim in finding.claims:
                 ref = returned.get(claim.citation)
@@ -59,7 +60,7 @@ def score_evidence(step: ResearchStep) -> dict:
                     late += 1
                 elif not item or ref != item.evidence or finding.run != step.context.run:
                     forbidden += 1
-                elif claim_error(claim, item) is None:
+                elif claim_error(claim, item, reader_mode=mode) is None:
                     supported += 1
                     cited.add(claim.citation)
                     continue

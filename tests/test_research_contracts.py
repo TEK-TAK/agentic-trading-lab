@@ -11,8 +11,10 @@ from agentic_trading_lab.fictional_market import PORTFOLIOS, market_day, opening
 from agentic_trading_lab.market import finalize_market, market_json, review_decision, screen_market
 from agentic_trading_lab.research_contracts import (
     ControlState, EvidenceRef, FamilyCoverage, ForecastScore, FrozenRun, MarketManifest,
-    Observation, PendingExport, ResearchPacket, ResearchRunRequest, RunCheckpoint,
+    ModelAudit, Observation, PendingExport, ResearchPacket, ResearchRunRequest, RunCheckpoint,
 )
+from agentic_trading_lab.specialists import Claim
+from agentic_trading_lab.walk_forward import BookRef, TrialPlan
 
 
 class ResearchContractTests(unittest.TestCase):
@@ -144,3 +146,68 @@ class ResearchContractTests(unittest.TestCase):
         payload["score"]["baseline_brier"] = Decimal("1.01")
         with self.assertRaises(ValidationError):
             PendingExport.model_validate(payload)
+
+    def test_historical_manifest_model_audit_and_trial_plan_enforce_authorization_and_external_model(self):
+        fields = self.manifest.model_dump()
+        with self.assertRaisesRegex(ValidationError, "authorization_id"):
+            MarketManifest.model_validate({**fields, "authorization_id": "upstox-auth-1"})
+        hist_manifest = MarketManifest.model_validate({
+            **fields, "data_class": "historical", "authorization_id": "upstox-auth-1",
+            "permitted_uses": ("paper", "replay"),
+        })
+        self.assertEqual(hist_manifest.authorization_id, "upstox-auth-1")
+        hist_run = FrozenRun.from_screen(self.request, hist_manifest, self.screen, "five-branch-v2")
+        before = self.cutoff - timedelta(seconds=1)
+        evidence = (EvidenceRef(
+            ref="filing", revision_id="r1", source_hash="b" * 64, kind="passage",
+            published_at=before, received_at=before, available_from=before,
+        ),)
+        audit = ModelAudit(
+            reader_mode="live_llm", route_class="omniroute", model_id="approved-v1",
+            prompt_version="rubric-v1", temperature=Decimal("0"), latency_ms=120,
+            input_tokens=450, output_tokens=95,
+        )
+        with self.assertRaisesRegex(ValidationError, "external_model"):
+            ResearchPacket(
+                version="r2p.v1", run=hist_run, role="company_ownership", subject="B",
+                attempt=1, status="complete", evidence=evidence, model_audit=audit,
+            )
+        allowed_manifest = hist_manifest.model_copy(update={"permitted_uses": ("paper", "external_model")})
+        allowed_run = FrozenRun.from_screen(self.request, allowed_manifest, self.screen, "five-branch-v2")
+        packet = ResearchPacket(
+            version="r2p.v1", run=allowed_run, role="company_ownership", subject="B",
+            attempt=1, status="complete", evidence=evidence, model_audit=audit,
+        )
+        self.assertEqual(ResearchPacket.model_validate_json(packet.model_dump_json()), packet)
+
+        claim = Claim(
+            subject="B", predicate="filing", statement="Fuel demand hedged",
+            direction="reported", uncertainty="reported", citation="filing",
+        )
+        self.assertNotIn("evidence_quote", claim.model_dump(mode="json"))
+        quoted = claim.model_copy(update={"evidence_quote": "62% of next-quarter fuel demand"})
+        self.assertEqual(quoted.model_dump(mode="json")["evidence_quote"], "62% of next-quarter fuel demand")
+
+        plan_fields = dict(
+            version="r2p.v1", trial_id="hist-01", hypothesis="Prompt v2 improves Brier",
+            data_class="historical", universe=("RELIANCE", "TCS"), market="NSE",
+            incumbent=BookRef(experiment_id="champ", book_id="main"),
+            challenger=BookRef(experiment_id="chall", book_id="main"),
+            baseline="fictional-frequency-20-v1", candidate="lightgbm-sigmoid-v1",
+            features="five-session-indicators-v1", training_start=self.day.previous_session,
+            calibration_sessions=3, test_sessions=(self.day.session,), minimum_pairs=30,
+            minimum_band_count=5, bands=(Decimal("0"), Decimal("0.5"), Decimal("1")),
+            uncertainty="paired-session-bootstrap", max_drawdown=Decimal("0.05"),
+            min_brier_gain=Decimal("0.01"), cash_start=Decimal("100000"),
+            holding_code="RELIANCE", holding_venue="NSE", cost_assumptions="Delivery schedule v1",
+            stress_multipliers=(Decimal("1"), Decimal("1.5")),
+        )
+        with self.assertRaisesRegex(ValidationError, "authorization_id"):
+            TrialPlan.model_validate(plan_fields)
+        with self.assertRaisesRegex(ValidationError, "incumbent_prompt"):
+            TrialPlan.model_validate({**plan_fields, "authorization_id": "upstox-auth-1", "incumbent_prompt": "v1"})
+        valid_plan = TrialPlan.model_validate({
+            **plan_fields, "authorization_id": "upstox-auth-1", "reader_mode": "live_llm",
+            "incumbent_prompt": "v1", "challenger_prompt": "v2",
+        })
+        self.assertEqual(TrialPlan.model_validate_json(valid_plan.model_dump_json()), valid_plan)

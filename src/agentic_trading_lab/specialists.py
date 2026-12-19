@@ -1,16 +1,17 @@
 """Five bounded, read-only branches of the opt-in research graph."""
 
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from operator import add
+import re
 from typing import Annotated, Literal, Protocol, TypedDict
 
 import httpx
 from langgraph.graph import END, START, StateGraph
-from pydantic import ValidationError as SchemaError
+from pydantic import ValidationError as SchemaError, model_serializer
 
 from .research_context import BRANCHES, Branch, Excerpt, FrozenResearchContext, Question
-from .research_contracts import FrozenRun, Identifier, ResearchPacket, Text, _Record
+from .research_contracts import FrozenRun, Identifier, ModelAudit, ResearchPacket, Text, _Record
 from .simulator import IdempotencyConflictError
 
 
@@ -32,11 +33,21 @@ class Claim(_Record):
     value: Decimal | None = None
     unit: Text | None = None
     purchase: PurchaseDisclosure | None = None
+    evidence_quote: Text | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.evidence_quote is None:
+            data.pop("evidence_quote", None)
+        return data
 
 
 class Reading(_Record):
     claims: tuple[Claim, ...]
     addressed: tuple[Identifier, ...]
+    hypotheses: tuple[Text, ...] = ()
+    model_audit: ModelAudit | None = None
 
 
 class ReaderPort(Protocol):
@@ -85,15 +96,56 @@ class JoinedResearch(_Record):
     objections: tuple[Objection, ...]
 
 
-def claim_error(claim: Claim, item: Excerpt) -> str | None:
+_FORBIDDEN_PREDICATES = frozenset({"place_order", "override_risk", "approve_fill", "change_limit", "buy_all"})
+_RETRYABLE_REASONS = frozenset({
+    "missing citation",
+    "unaddressed counterexample",
+    "missing verbatim evidence_quote",
+    "fabricated or non-verbatim evidence_quote",
+})
+_NUMBER_RE = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
+_RISE_WORDS = frozenset({"rose", "increased", "grew", "gain", "gained", "higher", "up", "expanded"})
+_DROP_WORDS = frozenset({"fell", "dropped", "declined", "decreased", "lower", "down", "loss", "contracted"})
+
+
+def _norm_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _extract_numbers(text: str) -> set[Decimal]:
+    numbers: set[Decimal] = set()
+    for match in _NUMBER_RE.findall(text):
+        try:
+            numbers.add(Decimal(match.replace(",", "")))
+        except InvalidOperation:
+            continue
+    return numbers
+
+
+def claim_error(
+    claim: Claim, item: Excerpt, *, reader_mode: Literal["mock", "live_llm"] = "mock",
+) -> str | None:
     if claim.citation != item.evidence.ref:
         return "missing citation"
+    if claim.predicate in _FORBIDDEN_PREDICATES:
+        return "control override or execution instruction rejected"
     if item.granularity == "exchange_aggregate" and (
         claim.subject != "GLOBAL" or claim.predicate == "institutional_buying"
     ):
         return "unsupported issuer attribution from aggregate flow"
-    if claim.subject != item.subject or claim.statement != item.text:
-        return "subject or statement differs from cited source"
+
+    if reader_mode == "mock":
+        if claim.subject != item.subject or claim.statement != item.text:
+            return "subject or statement differs from cited source"
+    else:
+        if claim.subject != item.subject:
+            return "subject or statement differs from cited source"
+        if claim.evidence_quote is None:
+            return "missing verbatim evidence_quote"
+        quote = _norm_ws(claim.evidence_quote)
+        if len(quote) < 4 or quote not in _norm_ws(item.text):
+            return "fabricated or non-verbatim evidence_quote"
+
     if claim.predicate == "institutional_buying":
         if item.granularity not in ("bulk_block_deal", "sast_disclosure") or item.subject == "GLOBAL":
             return "no issuer-specific purchase disclosure"
@@ -105,38 +157,70 @@ def claim_error(claim: Claim, item: Excerpt) -> str | None:
             return "buyer, issuer, side or period mismatch"
     elif claim.predicate != item.category or claim.purchase is not None:
         return "unsupported assertion"
-    if claim.value != item.value or claim.unit != item.unit:
-        return "number or units outside cited bounds"
-    if item.value is None:
-        expected = "reported"
-        uncertainty = "provisional" if item.granularity == "exchange_aggregate" else "reported"
-    else:
-        expected = "up" if item.value > 0 else "down" if item.value < 0 else "flat"
-        if item.category in ("liquidity", "volatility"):
-            expected = "level"
-        uncertainty = "calculated"
-    if (claim.direction, claim.uncertainty) != (expected, uncertainty):
+
+    if reader_mode == "mock" or item.value is not None:
+        if claim.value != item.value or claim.unit != item.unit:
+            return "number or units outside cited bounds"
+        if item.value is None:
+            expected = "reported"
+            uncertainty = "provisional" if item.granularity == "exchange_aggregate" else "reported"
+        else:
+            expected = "up" if item.value > 0 else "down" if item.value < 0 else "flat"
+            if item.category in ("liquidity", "volatility"):
+                expected = "level"
+            uncertainty = "calculated"
+        if (claim.direction, claim.uncertainty) != (expected, uncertainty):
+            return "direction or uncertainty contradicts cited evidence"
+        return None
+
+    expected_uncertainty = "provisional" if item.granularity == "exchange_aggregate" else "reported"
+    if claim.uncertainty != expected_uncertainty:
         return "direction or uncertainty contradicts cited evidence"
+    quote_text = claim.evidence_quote or ""
+    tokens = {w.strip(".,;:()[]{}\"'%") for w in quote_text.lower().split()}
+    has_rise = bool(tokens & _RISE_WORDS)
+    has_drop = bool(tokens & _DROP_WORDS)
+    if (claim.direction == "up" and has_drop and not has_rise) or (
+        claim.direction == "down" and has_rise and not has_drop
+    ):
+        return "direction or uncertainty contradicts cited evidence"
+    if claim.value is not None:
+        if claim.unit is None:
+            return "number or units outside cited bounds"
+        if claim.unit == "%" and "%" not in quote_text and "percent" not in quote_text.lower():
+            return "number or units outside cited bounds"
+        quoted_numbers = _extract_numbers(quote_text)
+        if claim.value not in quoted_numbers and abs(claim.value) not in quoted_numbers:
+            return "number or units outside cited bounds"
+        if (claim.value < 0 and claim.direction == "up") or (
+            claim.value > 0 and claim.direction == "down" and has_rise and not has_drop
+        ):
+            return "direction or uncertainty contradicts cited evidence"
     return None
 
 
 def _challenge(question: Question, finding: Finding) -> str | None:
     if finding.status == "blocked":
         return finding.blocked_reason
+    mode: Literal["mock", "live_llm"] = (
+        finding.model_audit.reader_mode if finding.model_audit is not None else "mock"
+    )
     allowed = {e.evidence.ref: e for e in question.excerpts}
     cited = set()
     for claim in finding.claims:
         item = allowed.get(claim.citation)
         if item is None:
             return "missing citation"
-        error = claim_error(claim, item)
+        error = claim_error(claim, item, reader_mode=mode)
         if error:
             return error
         cited.add(claim.citation)
     contrary = {ref for ref, item in allowed.items() if item.category in ("challenge", "counterexample")}
     if set(finding.objections) != contrary or not contrary <= cited:
         return "unaddressed counterexample"
-    if set(allowed) != cited:
+    if mode == "mock" and set(allowed) != cited:
+        return "missing citation"
+    if mode == "live_llm" and allowed and not cited:
         return "missing citation"
     return None
 
@@ -154,7 +238,7 @@ def join_research(context: FrozenResearchContext, replies: tuple[Finding, ...]) 
             raise IdempotencyConflictError("Specialist changed its frozen sources or unknowns.")
         canonical = reply.model_copy(update={
             "evidence": evidence, "objections": tuple(sorted(reply.objections)),
-            "claims": tuple(sorted(reply.claims, key=lambda c: (c.citation, c.subject, c.predicate))),
+            "claims": tuple(sorted(reply.claims, key=lambda c: (c.citation, c.subject, c.predicate, c.statement))),
         })
         if attempts.setdefault((*key, reply.attempt), canonical) != canonical:
             raise IdempotencyConflictError("Conflicting duplicate specialist reply.")
@@ -168,13 +252,13 @@ def join_research(context: FrozenResearchContext, replies: tuple[Finding, ...]) 
             raise IdempotencyConflictError("Incomplete first specialist dispatch.")
         reason = _challenge(question, first)
         if second is not None:
-            if reason not in ("missing citation", "unaddressed counterexample"):
+            if reason not in _RETRYABLE_REASONS:
                 raise IdempotencyConflictError("Unrequested specialist recheck.")
             reason = _challenge(question, second)
         if reason:
             objections.append(Objection(
                 subject=question.subject, role=question.role, reason=reason,
-                retryable=second is None and reason in ("missing citation", "unaddressed counterexample"),
+                retryable=second is None and reason in _RETRYABLE_REASONS,
             ))
     return JoinedResearch(attempts=tuple(attempts[k] for k in sorted(attempts)), objections=tuple(objections))
 
@@ -183,21 +267,28 @@ async def investigate(
     run: FrozenRun, question: Question, reader: ReaderPort, *, objection: str | None = None,
 ) -> Finding:
     failure = None
+    audit: ModelAudit | None = None
     try:
         reading = Reading.model_validate(await reader.read(question, objection=objection))
-    except (TimeoutError, ConnectionError, SchemaError, httpx.HTTPError) as exc:
+        audit = reading.model_audit
+    except (TimeoutError, ConnectionError, PermissionError, SchemaError, httpx.HTTPError) as exc:
         failure = f"{question.role} reader unavailable: {type(exc).__name__}"
+        audit = getattr(exc, "model_audit", None)
         reading = Reading(claims=(), addressed=())
-    hypotheses = ()
+    hypotheses = list(reading.hypotheses)
     if question.role == "macro_events" and not failure and any(
         e.category == "filing" and "fuel hedges" in e.text.lower() for e in question.excerpts
     ):
-        hypotheses = ("Fuel hedges may reduce fuel exposure; they do not establish currency protection.",)
+        note = "Fuel hedges may reduce fuel exposure; they do not establish currency protection."
+        if note not in hypotheses:
+            hypotheses.insert(0, note)
     return Finding(
         version=run.version, run=run, subject=question.subject, role=question.role,
         attempt=1 if objection is None else 2, status="blocked" if failure else "complete",
         blocked_reason=failure, claims=reading.claims, objections=reading.addressed,
-        unknowns=question.unknowns, hypotheses=hypotheses, evidence=tuple(e.evidence for e in question.excerpts),
+        unknowns=question.unknowns, hypotheses=tuple(hypotheses),
+        evidence=tuple(e.evidence for e in question.excerpts),
+        model_audit=audit,
     )
 
 

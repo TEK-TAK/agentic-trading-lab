@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Literal, Self, Sequence
 
 from pydantic import TypeAdapter, model_validator
 
@@ -45,6 +45,8 @@ class Question(_Record):
     unknowns: tuple[Text, ...]
     reviewed_lessons: tuple[Excerpt, ...] = ()
     open_questions: tuple[Excerpt, ...] = ()
+    permitted_uses: tuple[Identifier, ...] = ("paper",)
+    data_class: Literal["fictional", "historical"] = "fictional"
 
 
 class FrozenResearchContext(_Record):
@@ -104,6 +106,8 @@ class FrozenResearchContext(_Record):
                 subject=stock.code, role=role, excerpts=tuple(selected), unknowns=tuple(unknowns),
                 reviewed_lessons=tuple(e for e in own if e.category == "lesson"),
                 open_questions=tuple(e for e in own if e.category == "review_question"),
+                permitted_uses=self.run.manifest.permitted_uses,
+                data_class=self.run.manifest.data_class,
             ))
         return tuple(result)
 
@@ -147,13 +151,17 @@ def _market_excerpts(screen: MarketScreen) -> list[Excerpt]:
 
 def freeze_research(
     request: ResearchRunRequest, snapshot: MarketSnapshot, reader_dsn: "Database", *,
-    query: str = "fuel currency", vector: tuple[float, float, float] | None = None,
+    query: str = "fuel currency", vector: Sequence[float] | None = None,
+    vector_version: str = "d1-synthetic-v1", allow_historical: bool = False,
 ) -> FrozenResearchContext:
     from .research_memory import read_research_memory
 
     screen = snapshot.screen
     run = FrozenRun.from_screen(request, snapshot.manifest, screen, "five-branch-v2")
-    passages, cases = read_research_memory(reader_dsn, run, screen, query=query, vector=vector)
+    passages, cases = read_research_memory(
+        reader_dsn, run, screen, query=query, vector=vector,
+        vector_version=vector_version, allow_historical=allow_historical,
+    )
     excerpts = _market_excerpts(screen)
     for item in passages:
         subject = item["issuer_id"]

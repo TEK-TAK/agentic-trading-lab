@@ -15,6 +15,14 @@ BEGIN
           AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = pg_roles.oid)) <> 3 THEN
         RAISE EXCEPTION 'Expected three restricted peer roles with no memberships';
     END IF;
+    IF EXISTS (
+        SELECT FROM pg_roles
+        WHERE rolname IN ('r2p_ingest', 'r2p_trial', 'r2p_review')
+          AND (NOT rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls
+               OR EXISTS (SELECT FROM pg_auth_members WHERE member = pg_roles.oid))
+    ) THEN
+        RAISE EXCEPTION 'Optional Phase 2 roles must be restricted login roles with no memberships';
+    END IF;
 END
 $$;
 
@@ -23,19 +31,66 @@ GRANT CONNECT ON DATABASE postgres TO r2p_checkpoint, r2p_reader, r2p_tracking;
 REVOKE ALL ON SCHEMA public, research_v1 FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO r2p_reader;
 GRANT USAGE ON SCHEMA research_v1 TO r2p_reader, r2p_checkpoint;
-GRANT SELECT ON research_v1.evidence_documents, research_v1.evidence_passages TO r2p_reader;
 GRANT SELECT ON
+    research_v1.evidence_documents, research_v1.evidence_passages,
+    research_v1.source_authorizations, research_v1.book_classes,
+    research_v1.vector_models, research_v1.passage_embeddings
+TO r2p_reader;
+GRANT SELECT ON
+    research_v1.source_authorizations, research_v1.book_classes, research_v1.vector_models,
     research_v1.books, research_v1.runs, research_v1.frozen_runs,
     research_v1.run_controls, research_v1.run_checkpoints, research_v1.research_packets,
     research_v1.decisions, research_v1.reviews, research_v1.portfolio_steps,
     research_v1.positions, research_v1.pending_exports, research_v1.export_receipts
 TO r2p_reader, r2p_checkpoint;
 GRANT INSERT ON
-    research_v1.books, research_v1.runs, research_v1.frozen_runs,
+    research_v1.books, research_v1.book_classes, research_v1.runs, research_v1.frozen_runs,
     research_v1.run_controls, research_v1.run_checkpoints, research_v1.research_packets,
     research_v1.decisions, research_v1.reviews, research_v1.portfolio_steps,
     research_v1.positions, research_v1.pending_exports, research_v1.export_receipts
 TO r2p_checkpoint;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'r2p_ingest') THEN
+        GRANT CONNECT ON DATABASE postgres TO r2p_ingest;
+        GRANT USAGE ON SCHEMA public, research_v1 TO r2p_ingest;
+        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA research_v1 TO r2p_ingest;
+        GRANT SELECT, INSERT ON
+            research_v1.source_authorizations, research_v1.evidence_documents,
+            research_v1.evidence_passages, research_v1.vector_models, research_v1.passage_embeddings
+        TO r2p_ingest;
+    END IF;
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'r2p_trial') THEN
+        GRANT CONNECT ON DATABASE postgres TO r2p_trial;
+        GRANT USAGE ON SCHEMA public, research_v1 TO r2p_trial;
+        GRANT SELECT ON
+            research_v1.source_authorizations, research_v1.book_classes,
+            research_v1.evidence_documents, research_v1.evidence_passages,
+            research_v1.vector_models, research_v1.passage_embeddings,
+            research_v1.books, research_v1.runs, research_v1.frozen_runs,
+            research_v1.run_controls, research_v1.run_checkpoints, research_v1.research_packets,
+            research_v1.decisions, research_v1.reviews, research_v1.portfolio_steps,
+            research_v1.positions, research_v1.pending_exports, research_v1.export_receipts,
+            research_v1.trials, research_v1.holdouts, research_v1.trial_results, research_v1.trial_reviews
+        TO r2p_trial;
+        GRANT INSERT ON research_v1.trials, research_v1.holdouts, research_v1.trial_results TO r2p_trial;
+    END IF;
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'r2p_review') THEN
+        GRANT CONNECT ON DATABASE postgres TO r2p_review;
+        GRANT USAGE ON SCHEMA public, research_v1 TO r2p_review;
+        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA research_v1 TO r2p_review;
+        GRANT SELECT ON
+            research_v1.source_authorizations, research_v1.book_classes,
+            research_v1.trials, research_v1.holdouts, research_v1.trial_results, research_v1.trial_reviews,
+            research_v1.reviews, research_v1.evidence_documents, research_v1.evidence_passages
+        TO r2p_review;
+        GRANT INSERT ON
+            research_v1.trial_reviews, research_v1.evidence_documents, research_v1.evidence_passages
+        TO r2p_review;
+    END IF;
+END
+$$;
 
 CREATE SCHEMA mlflow_tracking AUTHORIZATION r2p_tracking;
 ALTER ROLE r2p_tracking IN DATABASE postgres SET search_path TO mlflow_tracking;

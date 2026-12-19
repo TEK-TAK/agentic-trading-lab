@@ -11,7 +11,7 @@ from .market import Review, market_digest, market_json
 from .research_contracts import ResearchRunRequest
 from .research_memory import _verified_decision
 from .research_runs import ResearchLog
-from .simulator import ReconciliationError, ValidationError
+from .simulator import IdempotencyConflictError, ReconciliationError, ValidationError
 from .skill_scores import score_evidence, score_forecasts
 from .supervised_book import _history
 from .trial_store import inspect_trial, save_result
@@ -21,13 +21,15 @@ from .walk_forward import BookRef, TrialPlan, training_sample, walk_forward
 _REVIEW = TypeAdapter(Review)
 
 
-def _read_book(conn: psycopg.Connection, dsn: str, plan: TrialPlan, ref: BookRef):
+def _read_book(
+    conn: psycopg.Connection, dsn: str, plan: TrialPlan, ref: BookRef, *, expected_prompt: str | None = None,
+):
     scope = ref.experiment_id, ref.book_id
     history = _history(conn, scope)
     origins = {date.fromisoformat(row["as_of"][:10]): row for row in history[::2] if row["pre_decision"]}
     if tuple(origins) != plan.test_sessions:
         raise ValidationError("Inconclusive: committed plans must cover exactly the registered test sessions.")
-    screens, evidence, reviews, blocked = {}, {}, [], []
+    screens, evidence, reviews, blocked, prompts_seen, modes_seen = {}, {}, [], [], set(), set()
     for day, saved in origins.items():
         request = ResearchRunRequest.model_validate(saved["pre_decision"]["request"])
         if ((request.experiment_id, request.book_id) != scope or request.run_id != saved["run_id"]
@@ -37,6 +39,21 @@ def _read_book(conn: psycopg.Connection, dsn: str, plan: TrialPlan, ref: BookRef
         step = ResearchLog(dsn, request).load_in(conn)
         if not step or step.digest() != saved["research_id"]:
             raise ReconciliationError("The original pre-decision research is missing or changed.")
+        if step.context.run.manifest.data_class != plan.data_class:
+            raise IdempotencyConflictError("Mixed fictional and historical data classes in trial.")
+        run_mode = (
+            "live_llm"
+            if any(f.model_audit is not None and f.model_audit.reader_mode == "live_llm" for f in step.attempts)
+            else "mock"
+        )
+        modes_seen.add(run_mode)
+        if plan.reader_mode is not None and run_mode != plan.reader_mode:
+            raise ReconciliationError(f"Expected reader_mode {plan.reader_mode}, found {run_mode}.")
+        for f in step.attempts:
+            if f.model_audit is not None:
+                prompts_seen.add(f.model_audit.prompt_version)
+        if expected_prompt is not None and prompts_seen and prompts_seen != {expected_prompt}:
+            raise ReconciliationError(f"Expected prompt version {expected_prompt}, found {sorted(prompts_seen)}.")
         screens[day] = step.context.screen()
         started, = conn.execute("""
             SELECT min((checkpoint->>'recorded_at')::timestamptz)
@@ -49,6 +66,8 @@ def _read_book(conn: psycopg.Connection, dsn: str, plan: TrialPlan, ref: BookRef
             "duration_seconds": (step.recorded_at - started).total_seconds(),
             "attempts": len(step.attempts), "failed_attempts": sum(f.status == "blocked" for f in step.attempts),
         }
+        if prompts_seen:
+            source["prompt_versions"] = sorted(prompts_seen)
         evidence[day.isoformat()] = source
         if step.stage == "blocked":
             blocked.append(day.isoformat())
@@ -70,7 +89,7 @@ def _read_book(conn: psycopg.Connection, dsn: str, plan: TrialPlan, ref: BookRef
             review = _REVIEW.validate_json(market_json(outcome), strict=True)
             source["review_id"] = review_id
         reviews.append((decision, review))
-    return history, screens, evidence, reviews, blocked
+    return history, screens, evidence, reviews, blocked, modes_seen
 
 
 def assess_trial(plan: TrialPlan, books: dict, forecasts: dict, evidence: dict, blocked: dict) -> dict:
@@ -121,28 +140,54 @@ def assess_trial(plan: TrialPlan, books: dict, forecasts: dict, evidence: dict, 
     }
 
 
-def evaluate_trial(dsn: str, trial_id: str) -> dict:
+def evaluate_trial(
+    dsn: str, trial_id: str, *, observations_override: dict | None = None,
+) -> dict:
     plan, existing = inspect_trial(dsn, trial_id)
     if existing is not None:
         return existing
     with psycopg.connect(dsn) as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        left, _, baseline_evidence, _, baseline_blocks = _read_book(conn, dsn, plan, plan.incumbent)
-        right, screens, candidate_evidence, reviews, candidate_blocks = _read_book(conn, dsn, plan, plan.challenger)
+        left, _, baseline_evidence, _, baseline_blocks, left_modes = _read_book(
+            conn, dsn, plan, plan.incumbent, expected_prompt=plan.incumbent_prompt,
+        )
+        right, screens, candidate_evidence, reviews, candidate_blocks, right_modes = _read_book(
+            conn, dsn, plan, plan.challenger, expected_prompt=plan.challenger_prompt,
+        )
+    listings_override = None
+    if plan.data_class == "historical":
+        first_screen = screens[plan.test_sessions[0]]
+        listings_override = {
+            (v.security.code, v.venue): v
+            for row in (*first_screen.ranked, *first_screen.excluded)
+            for v in row.candidate.venues
+        }
     books = compare_books(
         left, right, cash_start=plan.cash_start, holding_code=plan.holding_code, holding_venue=plan.holding_venue,
         stress_multipliers=plan.stress_multipliers, max_drawdown=plan.max_drawdown,
+        data_class=plan.data_class, listings_override=listings_override,
+        observations_override=observations_override,
     )
-    folds = walk_forward(plan, training_sample(plan), screens)
+    rows = training_sample(plan, screens=screens if plan.data_class == "historical" else None)
+    folds = walk_forward(plan, rows, screens)
     as_of = max(datetime.fromisoformat(book[-1]["as_of"]) for book in (left, right)) + timedelta(seconds=1)
     forecasts = score_forecasts(plan, folds, reviews, as_of=as_of)
     evidence = {"incumbent": baseline_evidence, "challenger": candidate_evidence}
     blocked = {"incumbent": baseline_blocks, "challenger": candidate_blocks}
-    return save_result(dsn, plan, {
-        "data_class": plan.data_class, "reader": "mock", "purpose": "paper only", "horizon": "next_session",
+    modes = left_modes | right_modes
+    reader_label = "live_llm" if modes == {"live_llm"} else ("mock" if modes == {"mock"} else "mixed")
+    attribution = (
+        f"Champion prompt {plan.incumbent_prompt} vs challenger prompt {plan.challenger_prompt}; "
+        "calibrated forecast scored offline."
+        if plan.incumbent_prompt and plan.challenger_prompt
+        else "The calibrated forecast is scored offline. It did not select either book's fills."
+    )
+    payload = {
+        "data_class": plan.data_class, "reader": reader_label, "purpose": "paper only", "horizon": "next_session",
         "as_of": as_of,
         "plan": plan.model_dump(mode="json"), "folds": folds, "forecasts": forecasts,
         "evidence": evidence, "blocked": blocked, "books": books,
         **assess_trial(plan, books, forecasts, evidence, blocked),
-        "attribution": "The calibrated forecast is scored offline. It did not select either book's fills.",
-    })
+        "attribution": attribution,
+    }
+    return save_result(dsn, plan, payload)

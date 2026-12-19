@@ -331,3 +331,42 @@ class ScopedRetrievalTests(unittest.TestCase):
                 self.recall(21, **scope)
         with self.assertRaises(IdempotencyConflictError):
             self.lookup(query="fuel")
+
+    def test_multi_dimension_passage_embeddings_never_mix_with_synthetic_vectors_and_reject_mismatches(self):
+        cutoff = self.screen.cutoff
+        with psycopg.connect(self.dsn) as conn:
+            conn.execute("""
+                INSERT INTO research_v1.vector_models (vector_version, dimensions, provider_mode, model_id)
+                VALUES ('local-embed-8d', 8, 'local_approved', 'approved-8d-v1')
+            """)
+            self.document(conn, "synthetic-only", passage="synthetic reserve", vector="[1.0,0.0,0.0]")
+            for rev, passage, vec, extra in (
+                ("eligible-8d", "hedged aviation fuel", "[0.8,0.6,0,0,0,0,0,0]", {}),
+                ("late-8d", "hedged aviation fuel", "[1,0,0,0,0,0,0,0]", {"available_from": cutoff + timedelta(minutes=4)}),
+                ("draft-8d", "hedged aviation fuel", "[1,0,0,0,0,0,0,0]", {"publication_status": "draft"}),
+                ("sibling-8d", "hedged aviation fuel", "[1,0,0,0,0,0,0,0]", {"experiment_id": "sibling"}),
+            ):
+                self.document(conn, rev, passage=passage, vector=None, version=None, **extra)
+                doc_id, = conn.execute(
+                    "SELECT document_id FROM research_v1.evidence_documents WHERE revision_id = %s AND experiment_id = %s",
+                    (rev, extra.get("experiment_id", "trial")),
+                ).fetchone()
+                conn.execute(
+                    "INSERT INTO research_v1.passage_embeddings (document_id, passage_id, vector_version, embedding) VALUES (%s, 'p1', 'local-embed-8d', %s::public.vector)",
+                    (doc_id, vec),
+                )
+
+        query_8d = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        row, = self.lookup(query="unrelated", vector=query_8d, vector_version="local-embed-8d", limit=1)
+        self.assertEqual((row["revision_id"], row["text_rank"], row["vector_rank"]), ("eligible-8d", None, 1))
+
+        fused, = self.lookup(query="aviation", vector=query_8d, vector_version="local-embed-8d", limit=5)
+        self.assertEqual((fused["revision_id"], fused["text_rank"], fused["vector_rank"]), ("eligible-8d", 1, 1))
+
+        syn, = self.lookup(query="unrelated", vector=[1.0, 0.0, 0.0], limit=5)
+        self.assertEqual(syn["revision_id"], "synthetic-only")
+
+        with self.assertRaisesRegex(ValueError, "8 dimensions"):
+            self.lookup(query="aviation", vector=[1.0, 0.0, 0.0], vector_version="local-embed-8d")
+        with self.assertRaisesRegex(ValueError, "Unknown vector_version"):
+            self.lookup(query="aviation", vector=query_8d, vector_version="missing-version")

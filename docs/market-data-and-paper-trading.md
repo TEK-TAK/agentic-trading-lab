@@ -209,6 +209,43 @@ does not grant the worker access to models.
    can score a previously timestamped forecast later; they cannot demonstrate
    a timely executable quote. No order adapter is needed.
 
+#### Deterministic Indian market and filing ingestion
+
+The Phase 2 collectors ([historical_market.py](../src/agentic_trading_lab/historical_market.py)
+and [indian_ingestion.py](../src/agentic_trading_lab/indian_ingestion.py))
+gather and stamp four source families before `09:00 IST` without LLM involvement:
+
+1. **Local Parquet layout (`data/market/<batch_id>/`):** `UpstoxAnalyticsCollector`
+   enforces Upstox sliding-window limits (`50/s`, `500/min`, `2,000/30 min`),
+   splits candle windows (`<= 30` days for `1m`–`15m`, `<= 90` days for `30m`/`60m`,
+   `<= 3,650` days for `1d`), rejects any order/portfolio scope or URL segment
+   before opening a socket, and writes atomic Parquet files (`instruments.parquet`,
+   `bars.parquet`, `splits.parquet`, `notices.parquet`, `releases.parquet`,
+   `openings.parquet`) plus a SHA-256 `manifest.json` read by DuckDB-backed
+   `HistoricalMarket` (`MarketSnapshotPort`).
+2. **Licensing & prohibited-feed gate:** `SourcePolicy` requires
+   `data_class="historical"` with a matching `authorization_id` in
+   `research_v1.source_authorizations` and explicit `"paper"` permission. Any
+   `prohibited_uses` containing `"virtual_trading_prohibited"` (e.g. retail
+   feeds whose terms forbid virtual/paper trading) or expired `expires_at`
+   halts before reading token files.
+3. **Corporate, ownership, deal & surveillance disclosures:**
+   `ExchangeDisclosureCollector` normalizes NSE/BSE corporate announcements,
+   safe-parsed XBRL financials, shareholding & promoter-pledge disclosures
+   (`granularity="ownership_disclosure"`), Bulk/Block/SAST deals
+   (`granularity="bulk_block_deal"` / `"sast_disclosure"` with structured
+   `PurchaseDisclosure` JSON), and ASM/GSM circulars
+   (`granularity="surveillance_circular"`), stamping `available_from = max(published_at + delay, received_at)`
+   so a `09:05 IST` filing is saved for subsequent sessions while remaining
+   strictly excluded at `09:00 IST` on the same morning.
+4. **Participant flows & macro releases:** `ParticipantFlowCollector` writes
+   NSDL/exchange FII/FPI & DII provisional/final aggregates strictly under
+   `issuer_id="GLOBAL"` and `granularity="exchange_aggregate"` (preventing
+   single-stock attribution). `MacroReleaseCollector` separates `observation_date`
+   from `published_at`/`available_from` across RBI DBIE, FBIL, direct Federal
+   Reserve, and US EIA feeds, leaves holiday values `null` (never forward-filled),
+   and rejects intermediary FRED series when model training rights are required.
+
 ### 2. Define a forecast, not a trading instruction
 
 At 09:00 IST on regular session **D**, predict the probability that the next
@@ -557,6 +594,22 @@ Use `version: r2p.v1`, `trial_id`, the `result_hash` returned by `inspect`,
 The last two actions record decisions, not activation. No automatic
 promotion, reward update, risk change, reinforcement learning, provider
 activation or real capital follows from any score or approval.
+
+**Authorized historical paper trials (`data_class: "historical"`).** When an
+owner-recorded `authorization_id` in `research_v1.source_authorizations`
+permits `paper_trading` (and `external_model` when `reader_mode` is
+`"live_llm"`), register the `TrialPlan` with `data_class: "historical"` and
+that `authorization_id` via `RESEARCH_TRIAL_URL` before running either book.
+Mixed fictional/historical books or runs are rejected with HTTP/CLI conflict.
+Historical walk-forward plans support deterministic single-threaded
+`lightgbm-sigmoid-v1` (`n_jobs=1`, `deterministic=True`, pre-cutoff sigmoid
+calibration) alongside `scaled-logistic-sigmoid-v1`, and emit
+`verdict: "historical paper"` (never live readiness). To evaluate a
+specialist prompt revision, preregister `incumbent_prompt` (e.g.
+`"specialist-v1"`) and `challenger_prompt` (e.g. `"specialist-v2"`) with
+identical `policy_version` and frozen snapshots; `approve_paper` and
+`rollback` via `RESEARCH_REVIEW_URL` record both `previous_prompt_version`
+and `candidate_prompt_version` without retroactive edits or auto-activation.
 
 #### Evidence and limits of the pre-decision rule
 

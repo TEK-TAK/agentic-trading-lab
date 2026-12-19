@@ -32,6 +32,14 @@ def register_trial(dsn: str, plan: TrialPlan) -> str:
                   AND (request->>'session')::date = ANY(%s) LIMIT 1
             """, (ref.experiment_id, ref.book_id, list(plan.test_sessions))).fetchone():
                 raise IdempotencyConflictError("Register comparisons before running either test book.")
+            class_row = conn.execute("""
+                SELECT coalesce(bc.data_class, 'fictional')
+                FROM research_v1.books b
+                LEFT JOIN research_v1.book_classes bc USING (experiment_id, book_id)
+                WHERE b.experiment_id=%s AND b.book_id=%s
+            """, (ref.experiment_id, ref.book_id)).fetchone()
+            if class_row is not None and class_row[0] != plan.data_class:
+                raise IdempotencyConflictError("Trial data_class conflicts with an existing book.")
         conn.execute("INSERT INTO research_v1.trials (trial_id,plan_hash,plan) VALUES (%s,%s,%s)",
                      (plan.trial_id, plan.digest(), Jsonb(plan.model_dump(mode="json"))))
         for session in plan.test_sessions:
@@ -67,8 +75,10 @@ def save_result(dsn: str, plan: TrialPlan, result: dict) -> dict:
     registered, previous = inspect_trial(dsn, plan.trial_id)
     if registered != plan:
         raise IdempotencyConflictError("Use the original registered plan.")
+    verdict = "historical paper" if plan.data_class == "historical" else "engineering only"
+    extra = {"data_class": "historical"} if plan.data_class == "historical" else {}
     frozen = json.loads(market_json({
-        **result, "trial_id": plan.trial_id, "plan_hash": plan.digest(), "verdict": "engineering only",
+        **result, **extra, "trial_id": plan.trial_id, "plan_hash": plan.digest(), "verdict": verdict,
     }))
     digest = market_digest(frozen)
     if previous != frozen:
@@ -142,14 +152,15 @@ def _publish_lesson(
     available = max(approved_at, settled, datetime.fromisoformat(result["as_of"]))
     document, = conn.execute("""
         INSERT INTO research_v1.evidence_documents (
-            batch_id, scope, experiment_id, book_id, data_class, evidence_id, revision_id,
+            batch_id, scope, experiment_id, book_id, data_class, authorization_id, evidence_id, revision_id,
             evidence_type, issuer_id, trading_horizon, scope_level, granularity, source_path,
             title, document_sha256, publication_status, access_roles, published_at, received_at,
             available_from, requires_settlement, settlement_status, settled_at
-        ) VALUES (%s,'book',%s,%s,'fictional',%s,%s,'lesson',%s,'next_session','issuer',
+        ) VALUES (%s,'book',%s,%s,%s,%s,%s,%s,'lesson',%s,'next_session','issuer',
                   'reviewed_context',%s,'Reviewed paper lesson',%s,'approved',ARRAY['paper_analyst'],
                   %s,%s,%s,true,'settled',%s) RETURNING document_id
-    """, (draft.target_batch, scope.experiment_id, scope.book_id, key, key, draft.issuer,
+    """, (draft.target_batch, scope.experiment_id, scope.book_id, plan.data_class, plan.authorization_id,
+          key, key, draft.issuer,
           f"trial:{plan.trial_id}/{draft.supporting_review}", market_digest(draft.model_dump(mode="json")),
           approved_at, approved_at, available, settled)).fetchone()
     passages = [("lesson", "Reviewed context", draft.lesson)]
@@ -168,6 +179,9 @@ def record_review(dsn: str, command: TrialReview) -> str:
         raise IdempotencyConflictError("Review the exact saved result first.")
     payload = {**command.model_dump(mode="json"), "previous_version": plan.baseline,
                "candidate_version": plan.candidate, "paper_only": True}
+    if plan.incumbent_prompt is not None and plan.challenger_prompt is not None:
+        payload["previous_prompt_version"] = plan.incumbent_prompt
+        payload["candidate_prompt_version"] = plan.challenger_prompt
     key = market_digest(payload)
     with psycopg.connect(dsn) as conn:
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (plan.trial_id,))

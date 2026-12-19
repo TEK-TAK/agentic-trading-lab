@@ -1280,8 +1280,8 @@ agentic-lab migrate-research
 agentic-lab migrate-research
 ```
 
-Expect `0001_runs.sql`, `0002_evidence.sql`, `0003_portfolio.sql` and
-`0004_evaluation.sql`, then `{"applied": []}`. A transaction-scoped lock serializes upgrades. The
+Expect `0001_runs.sql`, `0002_evidence.sql`, `0003_portfolio.sql`,
+`0004_evaluation.sql` and `0005_historical_and_embeddings.sql`, then `{"applied": []}`. A transaction-scoped lock serializes upgrades. The
 runner checks the entire applied prefix in `research_v1.schema_migrations`
 before committing the pending files together. Stop on missing, reordered
 or changed history. Restore the matching package; add a new numbered file
@@ -1363,27 +1363,31 @@ migrate=(docker run --rm --pull never --network none --read-only --user 999:999 
 "${migrate[@]}" && "${migrate[@]}"
 ```
 
-**Owner only, once**, after the four checksums match and before any book
-exists: create the three passwordless, non-owner logins and apply
-[restricted grants](scripts/supervised-access.sql) in one transaction.
-Stop on error. Never repeat this on restart, enable trust authentication
-or substitute an owner connection for a failed role.
+**Owner only, once**, after the five checksums match and before any book
+exists: create the passwordless, non-owner logins (three runtime service
+roles plus optional offline `r2p_ingest`, `r2p_trial`, and `r2p_review`
+roles) and apply [restricted grants](scripts/supervised-access.sql) in one
+transaction. Stop on error. Never repeat this on restart, enable trust
+authentication or substitute an owner connection for a failed role.
 
 ```bash
 "${stack[@]}" exec -T -u postgres research-db psql -X -1 -v ON_ERROR_STOP=1 -d postgres \
-  -c 'CREATE ROLE r2p_reader LOGIN NOINHERIT; CREATE ROLE r2p_checkpoint LOGIN NOINHERIT; CREATE ROLE r2p_tracking LOGIN NOINHERIT' \
+  -c 'CREATE ROLE r2p_reader LOGIN NOINHERIT; CREATE ROLE r2p_checkpoint LOGIN NOINHERIT; CREATE ROLE r2p_tracking LOGIN NOINHERIT; CREATE ROLE r2p_ingest LOGIN NOINHERIT; CREATE ROLE r2p_trial LOGIN NOINHERIT; CREATE ROLE r2p_review LOGIN NOINHERIT' \
   -f - < scripts/supervised-access.sql
 ```
 
-Verify through **all three** peers, not as the owner. Expect `DO` and
+Verify through **all configured** peers, not as the owner. Expect `DO` and
 `ROLLBACK` each time. [The probes](scripts/check-supervised-access.sql)
 require actual permission denials, not just a trigger rejecting a change.
-The reader can select evidence and run history. The checkpoint role can
-append simulator results, not modify evidence or approve trials. Only
-the tracking role owns `mlflow_tracking`; it cannot access the book.
+The reader can select evidence, embeddings and run history. The checkpoint
+role can append simulator results, not authorize sources, modify evidence
+or approve trials. Offline `r2p_ingest`, `r2p_trial` and `r2p_review`
+roles isolate batch ingestion, trial evaluation and human review from
+book execution. Only the tracking role owns `mlflow_tracking`; it cannot
+access the book.
 
 ```bash
-for pair in 33:r2p_reader 33:r2p_checkpoint 65534:r2p_tracking; do
+for pair in 33:r2p_reader 33:r2p_checkpoint 33:r2p_ingest 33:r2p_trial 33:r2p_review 65534:r2p_tracking; do
   "${stack[@]}" exec -T -u "${pair%:*}" research-db psql -X -v ON_ERROR_STOP=1 \
     -U "${pair#*:}" -h /var/run/postgresql -d postgres -f - < scripts/check-supervised-access.sql || exit 1
 done
@@ -1407,7 +1411,16 @@ done
 ```
 
 Use the [manual timeline](README.md#supervised-investigation-isolated-development-workflow)
-and a new fictional book. Start the optional private tracker separately:
+and a new fictional book. `MARKET_READER` defaults to `mock` (zero
+network or model keys). To opt into `LiveLLMReader` in a separately
+authorized test project, set `MARKET_READER=live_llm`, `READER_API_BASE`
+(approved OmniRoute, LiteLLM, or direct OpenAI-compatible URL; Hugging
+Face URLs are rejected), `READER_MODEL`, `READER_ROUTE_CLASS`
+(`omniroute`, `litellm`, or `direct_api`), `READER_PROMPT_VERSION`, and
+mount `READER_API_KEY_FILE` read-only from `.secrets/`. Every excerpt in
+the frozen context must carry `external_model` in `permitted_uses` before
+any outbound call is made; saved runs replay, advance, and export with
+the gateway stopped. Start the optional private tracker separately:
 `"${stack[@]}" --profile tracking up --no-recreate --no-build --pull never --wait --wait-timeout 150 mlflow`.
 Only retry a pending export for its original run. Do not replay a fill.
 For shutdown use `"${stack[@]}" --profile tracking --profile review stop`

@@ -58,13 +58,21 @@ class ResearchStep(RunCheckpoint):
                 stages.extend(("focused_recheck", "join", "claim_check"))
         if decision is not None:
             stages.extend(("forecast", "critic", "coverage", "rank"))
+        manifest = self.context.run.manifest
+        reader_mode = (
+            "live_llm"
+            if any(row.model_audit is not None and row.model_audit.reader_mode == "live_llm" for row in self.attempts)
+            else "mock"
+        )
+        data_class = manifest.data_class
+        evaluation = "historical paper" if data_class == "historical" else "engineering only"
         return PlanReview(decision, {
-            "version": self.context.run.graph_version, "reader": "mock", "simulated": True,
-            "data_class": "fictional", "evaluation": "engineering only", "stages": stages,
+            "version": self.context.run.graph_version, "reader": reader_mode, "simulated": reader_mode == "mock",
+            "data_class": data_class, "evaluation": evaluation, "stages": stages,
             "status": "BLOCKED" if decision is None else "COMPLETE", "reason": self.blocked_reason,
             "request": self.context.run.request.model_dump(mode="json"),
-            "manifest": self.context.run.manifest.model_dump(mode="json"),
-            "purpose": "paper", "historical_ready": False,
+            "manifest": manifest.model_dump(mode="json"),
+            "purpose": "paper", "historical_ready": data_class == "historical",
             "snapshot_hash": self.context.run.snapshot_hash, "checkpoint_id": self.digest(),
             "packet_ids": list(self.packet_ids), "attempts": [r.model_dump(mode="json", exclude={"run"})
                                                              for r in self.attempts],

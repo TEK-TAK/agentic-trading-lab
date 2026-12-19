@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timezone
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
 from zoneinfo import ZoneInfo
@@ -170,11 +171,11 @@ _RESEARCH_FILTERS = """
 WITH eligible_documents AS MATERIALIZED (
     SELECT d.*
     FROM research_v1.evidence_documents AS d
-    WHERE d.batch_id = %s AND d.data_class = 'fictional'
+    WHERE d.batch_id = %s AND d.data_class = %s
       AND (
           (d.scope = 'shared_fixture' AND d.experiment_id IS NULL AND d.book_id IS NULL)
           OR (d.scope = 'experiment' AND d.experiment_id = %s AND d.book_id IS NULL)
-          OR (d.scope = 'book' AND d.experiment_id = %s AND d.book_id = %s)
+          OR (d.scope = 'book' AND d.experiment_id = %s AND d.book_id IS NULL IS FALSE AND d.book_id = %s)
       )
       AND (d.evidence_type = 'note' OR d.scope = 'book')
       AND d.publication_status = 'approved'
@@ -206,7 +207,7 @@ active_documents AS MATERIALIZED (
     )
 ),
 eligible_passages AS MATERIALIZED (
-    SELECT d.scope, d.issuer_id, d.evidence_id, d.revision_id, p.passage_id,
+    SELECT d.document_id, d.scope, d.issuer_id, d.evidence_id, d.revision_id, p.passage_id,
            d.granularity, d.scope_level, p.heading, p.passage, d.document_sha256, d.evidence_type,
            d.published_at, d.received_at, d.available_from, d.settled_at,
            p.vector_version, p.search_vector, p.synthetic_embedding
@@ -234,26 +235,31 @@ def _timestamp(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _vector_literal(vector: Sequence[float] | None) -> str | None:
+def _vector_literal(vector: Sequence[float] | None, *, expected_dims: int = 3) -> str | None:
     if vector is None:
         return None
-    if len(vector) != 3:
-        raise ValueError("D1 synthetic vectors must have exactly three values.")
+    if len(vector) != expected_dims:
+        if expected_dims == 3:
+            raise ValueError("D1 synthetic vectors must have exactly three values.")
+        raise ValueError(f"Vector length {len(vector)} does not match expected {expected_dims} dimensions.")
     values = [float(value) for value in vector]
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("Vector values must be finite numbers.")
     return "[" + ",".join(f"{value:.8f}" for value in values) + "]"
 
 
-def _validate_search(query: str, vector: Sequence[float] | None, limit: int) -> str | None:
+def _validate_search(query: str, vector: Sequence[float] | None, limit: int, *, expected_dims: int = 3) -> str | None:
     if not query.strip():
         raise ValueError("Search query cannot be empty.")
     if not 1 <= limit <= 100:
         raise ValueError("Result limit must be between 1 and 100.")
-    return _vector_literal(vector)
+    return _vector_literal(vector, expected_dims=expected_dims)
 
 
 def _rank_passages(
     conn: psycopg.Connection, filters: str, params: tuple, columns: str, key: tuple[str, ...],
     query: str, vector_value: str | None, limit: int,
+    *, vector_version: str = SYNTHETIC_VECTOR_VERSION, use_passage_embeddings: bool = False,
 ) -> list[dict]:
     """Both stores rank the same materialized candidates in each search mode."""
     from psycopg.rows import dict_row
@@ -273,17 +279,51 @@ def _rank_passages(
         )
         rows = {"text_rank": cur.fetchall()}
         if vector_value is not None:
-            cur.execute(
-                filters + f""",
-                eligible_vectors AS MATERIALIZED (
-                    SELECT * FROM eligible_passages WHERE vector_version = %s
+            if use_passage_embeddings and vector_version != SYNTHETIC_VECTOR_VERSION:
+                cur.execute(
+                    filters + f""",
+                    eligible_vectors AS MATERIALIZED (
+                        SELECT ep.*, pe.embedding AS active_embedding
+                        FROM eligible_passages AS ep
+                        JOIN research_v1.passage_embeddings AS pe USING (document_id, passage_id)
+                        WHERE pe.vector_version = %s
+                    )
+                    SELECT {columns} FROM eligible_vectors
+                    ORDER BY active_embedding <=> %s::public.vector, {tie_break}
+                    LIMIT %s
+                    """,
+                    (*params, vector_version, vector_value, limit),
                 )
-                SELECT {columns} FROM eligible_vectors
-                ORDER BY synthetic_embedding <=> %s::vector, {tie_break}
-                LIMIT %s
-                """,
-                (*params, SYNTHETIC_VECTOR_VERSION, vector_value, limit),
-            )
+            elif use_passage_embeddings:
+                cur.execute(
+                    filters + f""",
+                    eligible_vectors AS MATERIALIZED (
+                        SELECT ep.*, COALESCE(pe.embedding, ep.synthetic_embedding) AS active_embedding
+                        FROM eligible_passages AS ep
+                        LEFT JOIN research_v1.passage_embeddings AS pe
+                          ON pe.document_id = ep.document_id
+                         AND pe.passage_id = ep.passage_id
+                         AND pe.vector_version = %s
+                        WHERE pe.embedding IS NOT NULL OR ep.vector_version = %s
+                    )
+                    SELECT {columns} FROM eligible_vectors
+                    ORDER BY active_embedding <=> %s::public.vector, {tie_break}
+                    LIMIT %s
+                    """,
+                    (*params, vector_version, vector_version, vector_value, limit),
+                )
+            else:
+                cur.execute(
+                    filters + f""",
+                    eligible_vectors AS MATERIALIZED (
+                        SELECT * FROM eligible_passages WHERE vector_version = %s
+                    )
+                    SELECT {columns} FROM eligible_vectors
+                    ORDER BY synthetic_embedding <=> %s::vector, {tie_break}
+                    LIMIT %s
+                    """,
+                    (*params, SYNTHETIC_VECTOR_VERSION, vector_value, limit),
+                )
             rows["vector_rank"] = cur.fetchall()
 
     # Reciprocal-rank fusion keeps scores from the two engines comparable.
@@ -306,10 +346,23 @@ def _rank_passages(
 def _research_passages(
     conn: psycopg.Connection, request: ResearchRunRequest, issuer_ids: list[str],
     query: str, vector: Sequence[float] | None, limit: int,
+    *, data_class: str = "fictional", vector_version: str = SYNTHETIC_VECTOR_VERSION,
 ) -> list[dict]:
+    if data_class not in ("fictional", "historical"):
+        raise ValueError("Unsupported evidence data_class.")
+    expected_dims = 3
+    if vector is not None and vector_version != SYNTHETIC_VECTOR_VERSION:
+        model_row = conn.execute(
+            "SELECT dimensions FROM research_v1.vector_models WHERE vector_version = %s",
+            (vector_version,),
+        ).fetchone()
+        if model_row is None:
+            raise ValueError(f"Unknown vector_version: {vector_version}.")
+        expected_dims = int(model_row[0])
+    vector_value = _validate_search(query, vector, limit, expected_dims=expected_dims)
     cutoff = _timestamp(request.cutoff)
     params = (
-        request.batch_id, request.experiment_id, request.experiment_id, request.book_id,
+        request.batch_id, data_class, request.experiment_id, request.experiment_id, request.book_id,
         request.horizon, issuer_ids, cutoff, cutoff, cutoff, cutoff,
     )
     columns = """
@@ -319,7 +372,8 @@ def _research_passages(
     # Within this batch there is at most one eligible owner of each scope.
     return _rank_passages(
         conn, _RESEARCH_FILTERS, params, columns, ("passage_id", "scope", "revision_id"),
-        query, _validate_search(query, vector, limit), limit,
+        query, vector_value, limit,
+        vector_version=vector_version, use_passage_embeddings=True,
     )
 
 

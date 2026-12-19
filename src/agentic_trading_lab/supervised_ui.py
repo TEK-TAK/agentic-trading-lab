@@ -77,15 +77,24 @@ def _inspect(runs: list[dict]) -> dict:
     run = _relay(run_id=selected)
     request = ResearchRunRequest.model_validate(run["request"])
     step = run["book"]["next_step"]
+    data_class = run.get("data_class")
+    reader_mode = run.get("reader")
+    expected_eval = "historical paper" if data_class == "historical" else "engineering only"
     if (run["run_id"] != selected or request.run_id != selected or run["request"] != choices[selected]
-            or request.session not in SESSIONS or request.policy_version not in POLICIES
-            or (run["data_class"], run["reader"], run["evaluation"]) != ("fictional", "mock", "engineering only")
+            or (data_class == "fictional" and request.session not in SESSIONS)
+            or request.policy_version not in POLICIES
+            or data_class not in ("fictional", "historical")
+            or reader_mode not in ("mock", "live_llm")
+            or run.get("evaluation") != expected_eval
             or run["control"] not in ("running", "paused", "cancelled")
             or type(run["generation"]) is not int or run["generation"] < 0 or type(run["ready"]) is not bool
             or (step is not None and (type(step) is not int or not 0 <= step < 2 * len(BOOK_DAYS)))):
         raise ValueError("Unexpected run or control state.")
     st.markdown(f"**{run['stage'].title()}** · {run['control']} · Generation {run['generation']}")
-    st.caption(f"Run `{selected}` · `{request.policy_version}` · `{request.batch_id}` · Next-session horizon")
+    st.caption(
+        f"Run `{selected}` · `{data_class}` · reader `{reader_mode}` · `{run['evaluation']}` · "
+        f"`{request.policy_version}` · `{request.batch_id}` · Next-session horizon"
+    )
     st.caption("Saved stages · " + " → ".join(run["stages"]))
     if run["error"]:
         st.error(f"Run error: {run['error']}")
@@ -187,6 +196,10 @@ def _research(run: dict) -> None:
         with st.expander(f"{subject} · Specialist attempts ({len(rows)})"):
             st.table([{
                 "Branch": row["role"].replace("_", " / "), "Attempt": row["attempt"], "Status": row["status"],
+                "Reader": (
+                    f"{row['model_audit']['model_id']} ({row['model_audit']['prompt_version']})"
+                    if row.get("model_audit") else "mock"
+                ),
                 "Citations": ", ".join(c["ref"] for c in row["citations"]) or "—",
                 "Unknowns": "; ".join(row["unknowns"]) or "—", "Objections": "; ".join(row["objections"]) or "—",
             } for row in rows], hide_index=True)

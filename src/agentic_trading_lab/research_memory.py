@@ -17,7 +17,7 @@ from .market import (
 )
 from .research_contracts import FrozenRun
 from .research_pool import Database, transaction
-from .retrieval import _research_passages, session_cutoff_ist
+from .retrieval import SYNTHETIC_VECTOR_VERSION, _research_passages, session_cutoff_ist
 from .simulator import IdempotencyConflictError
 
 
@@ -86,7 +86,7 @@ def _verified_decision(run: FrozenRun, receipt: dict) -> Decision:
         history=tuple(m for c in candidates for m in c.history)
         + tuple(m for series in prior.benchmarks.values() for m in series),
     )
-    screen = screen_market(day, prior.market, prior.policy)
+    screen = screen_market(day, prior.market, prior.policy, batch_digest=run.manifest.batch_digest)
     if (FrozenRun.from_screen(run.request, run.manifest, screen, run.graph_version) != run
             or market_json(asdict(finalize_market(screen))) != market_json(receipt)):
         raise IdempotencyConflictError("Stored decision differs from its frozen screen.")
@@ -110,13 +110,15 @@ def _case_rows(conn: psycopg.Connection, run: FrozenRun) -> list[tuple]:
                  AND a.request->>'horizon' = %s AND a.policy_version = %s
                  AND f.frozen->>'graph_version' = %s AND f.frozen->>'model_version' = %s
                  AND f.frozen#>>'{manifest,source_id}' = %s
+                 AND f.frozen#>>'{manifest,data_class}' = %s
            )
            SELECT receipt, result, review_id, frozen, input_hash, snapshot_hash, request, request_hash
            FROM scoped
            WHERE (result->>'as_of')::timestamptz < %s AND (result->>'scored')::int > 0
            ORDER BY (result->>'as_of')::timestamptz DESC, decision_id, review_id""",
         (request.experiment_id, request.book_id, request.session, request.market, request.horizon,
-         request.policy_version, run.graph_version, run.model_version, run.manifest.source_id, request.cutoff),
+         request.policy_version, run.graph_version, run.model_version, run.manifest.source_id,
+         run.manifest.data_class, request.cutoff),
     ).fetchall()
 
 
@@ -141,12 +143,16 @@ def _research_cases(rows: list[tuple], screen: MarketScreen) -> list[dict]:
 def read_research_memory(
     reader_dsn: Database, run: FrozenRun, screen: MarketScreen, *,
     query: str, vector: Sequence[float] | None = None, limit: int = 10,
+    vector_version: str = SYNTHETIC_VECTOR_VERSION, allow_historical: bool = False,
 ) -> tuple[list[dict], list[dict]]:
     """Read dated passages and comparable settled cases in one research-only snapshot."""
     if isinstance(reader_dsn, str) and not reader_dsn.strip():
         raise ValueError("An explicit research reader connection is required.")
+    data_class = run.manifest.data_class
     if (FrozenRun.from_screen(run.request, run.manifest, screen, run.graph_version) != run
-            or run.manifest.data_class != "fictional" or "paper" not in run.manifest.permitted_uses
+            or data_class not in ("fictional", "historical")
+            or (data_class == "historical" and (not allow_historical or not run.manifest.authorization_id))
+            or "paper" not in run.manifest.permitted_uses
             or (run.manifest.expires_at is not None and run.manifest.expires_at <= run.manifest.retrieved_at)):
         raise IdempotencyConflictError("Research screen does not match the authorized frozen run.")
     issuers = sorted({row.candidate.security.code for row in screen.ranked})
@@ -163,7 +169,13 @@ def read_research_memory(
         ).fetchone()
         if conflict:
             raise IdempotencyConflictError("Stored request or frozen run conflicts with this lookup.")
-        passages = _research_passages(conn, run.request, issuers, query, vector, limit)
+        if data_class == "fictional" and vector_version == SYNTHETIC_VECTOR_VERSION:
+            passages = _research_passages(conn, run.request, issuers, query, vector, limit)
+        else:
+            passages = _research_passages(
+                conn, run.request, issuers, query, vector, limit,
+                data_class=data_class, vector_version=vector_version,
+            )
         rows = _case_rows(conn, run)
     return passages, _research_cases(rows, screen)
 

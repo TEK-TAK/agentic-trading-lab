@@ -345,10 +345,18 @@ def start_private_api() -> FastAPI:
         viewer_dir = Path("/run/market/viewer")
         if operator_dir.samefile(viewer_dir):
             raise RuntimeError("The operator and viewer require separate credential mounts.")
+        reader_mode = os.getenv("MARKET_READER", "mock").strip()
+        live_reader: ReaderPort | None = None
+        if reader_mode == "live_llm":
+            from .llm_reader import LiveLLMReader
+
+            live_reader = LiveLLMReader.from_env()
+        elif reader_mode != "mock":
+            raise RuntimeError("Unsupported MARKET_READER mode; expected mock or live_llm.")
         return create_market_app(
             token=_rotate_token(operator_dir / "operator_token"),
             viewer_token=_rotate_token(viewer_dir / "viewer_token"),
-            supervised_dsn=writer, reader_dsn=reader,
+            supervised_dsn=writer, reader_dsn=reader, reader=live_reader,
         )
     token = _rotate_token(Path("/run/market/token"))
     if mode is None:

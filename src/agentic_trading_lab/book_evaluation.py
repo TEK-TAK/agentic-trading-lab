@@ -210,11 +210,11 @@ class _Account:
         }
 
 
-def _information(row: dict, limitations: list[str]) -> str:
+def _information(row: dict, limitations: list[str], *, expected_class: str = "fictional") -> str:
     audit = row.get("pre_decision") or {}
     request, manifest = audit.get("request", {}), audit.get("manifest", {})
-    if audit.get("data_class", "fictional") != "fictional" or manifest.get("data_class", "fictional") != "fictional":
-        raise ValidationError("Only fictional book evaluations are supported.")
+    if audit.get("data_class", "fictional") != expected_class or manifest.get("data_class", "fictional") != expected_class:
+        raise ValidationError(f"Expected {expected_class} book evaluation records.")
     if (not audit.get("snapshot_hash") or not manifest.get("content_hash") or not request.get("batch_id")
             or request["batch_id"] != manifest.get("batch_id") or request.get("session") != row["as_of"][:10]
             or request.get("market") != row["market"] or "paper" not in manifest.get("permitted_uses", ())):
@@ -230,7 +230,9 @@ def _information(row: dict, limitations: list[str]) -> str:
                           sorted(evidence)))
 
 
-def _measure(rows: list[dict], listings: dict[_Key, Listing], limitations: list[str]) -> tuple[_Account, dict]:
+def _measure(
+    rows: list[dict], listings: dict[_Key, Listing], limitations: list[str], *, data_class: str = "fictional",
+) -> tuple[_Account, dict]:
     first = rows[0]
     scope = first["experiment_id"], first["book_id"]
     mode, policy, market = first["book_mode"], first["policy_version"], first["market"]
@@ -240,19 +242,29 @@ def _measure(rows: list[dict], listings: dict[_Key, Listing], limitations: list[
     information = []
     for step, row in enumerate(rows):
         at = row["as_of"]
-        if step != row["step"] or step >= 2 * (len(CALENDAR) - 1) or (row["experiment_id"], row["book_id"]) != scope:
+        if (step != row["step"]
+                or (data_class == "fictional" and step >= 2 * (len(CALENDAR) - 1))
+                or (row["experiment_id"], row["book_id"]) != scope):
             raise ReconciliationError("Expected one consecutive committed book prefix.")
-        day = CALENDAR[1 + step // 2]
-        if datetime.fromisoformat(at) != session_cutoff_ist(day, "09:16" if step % 2 else "09:00"):
-            limitations.append("Checkpoint dates differ from the fictional sessions.")
+        if data_class == "fictional":
+            day = CALENDAR[1 + step // 2]
+            if datetime.fromisoformat(at) != session_cutoff_ist(day, "09:16" if step % 2 else "09:00"):
+                limitations.append("Checkpoint dates differ from the fictional sessions.")
+        else:
+            day = at[:10]
+            if datetime.fromisoformat(at) != session_cutoff_ist(day, "09:16" if step % 2 else "09:00"):
+                limitations.append("Checkpoint timestamps differ from 09:00/09:16 IST cutoffs.")
         if (row["book_mode"], row["policy_version"], row["market"]) != (mode, policy, market):
             limitations.append("Market or portfolio policy changed within a book.")
         if step % 2 == 0:
             if row["fills"]:
                 raise ReconciliationError("A plan cannot contain executions.")
             account.unsettled = _ZERO
-            if day in SESSIONS:
-                information.append(_information(row, limitations))
+            if data_class == "historical":
+                if row.get("pre_decision"):
+                    information.append(_information(row, limitations, expected_class="historical"))
+            elif day in SESSIONS:
+                information.append(_information(row, limitations, expected_class="fictional"))
             if intent := row.get("intent"):
                 listing = listings.get(_key(intent))
                 if not listing or Decimal(intent["costs"]) != listing.security.cost_inr:
@@ -319,16 +331,22 @@ def _holding_entry(cash: Decimal, listing: Listing, mode: str, at: datetime, quo
     return [asdict(f) for f in fills]
 
 
-def _benchmarks(cash_start: Decimal, book: dict, key: _Key, listing: Listing | None) -> tuple[_Account, _Account]:
+def _benchmarks(
+    cash_start: Decimal, book: dict, key: _Key, listing: Listing | None,
+    *, data_class: str = "fictional", observations_override: dict | None = None,
+) -> tuple[_Account, _Account]:
     cash, holding = _Account(cash_start), _Account(cash_start)
-    observations = opening_observations()
+    observations = observations_override if observations_override is not None else (
+        opening_observations() if data_class == "fictional" else {}
+    )
     for i, stamp in enumerate(book["sessions"]):
         cash.observe(stamp, cash_start, [])
-        at = session_cutoff_ist(CALENDAR[1 + i], "09:16")
+        day_str = CALENDAR[1 + i] if data_class == "fictional" else stamp[:10]
+        at = session_cutoff_ist(day_str, "09:16")
         if datetime.fromisoformat(stamp) != at:
             continue
         quote = observations.get((at.date(), *key))
-        if quote and not session_cutoff_ist(CALENDAR[1 + i], "09:00") < quote.known_at <= at:
+        if quote and not session_cutoff_ist(day_str, "09:00") < quote.known_at <= at:
             quote = None
         if not i and listing and book["market"] in ("BOTH", key[1]):
             fills = _holding_entry(cash_start, listing, book["book_mode"], at, {key: quote} if quote else {})
@@ -344,16 +362,22 @@ def _benchmarks(cash_start: Decimal, book: dict, key: _Key, listing: Listing | N
 def compare_books(
     incumbent: list[dict], challenger: list[dict], *, cash_start: Decimal, holding_code: str, holding_venue: str,
     stress_multipliers: tuple[Decimal, ...], max_drawdown: Decimal,
+    data_class: str = "fictional", listings_override: dict[_Key, Listing] | None = None,
+    observations_override: dict | None = None,
 ) -> dict:
     """Compare committed V2 prefixes; returns and peak-to-trough drawdowns are fractions."""
     if (not incumbent or not challenger or not cash_start.is_finite() or cash_start <= 0
             or not max_drawdown.is_finite() or not 0 <= max_drawdown <= 1
+            or data_class not in ("fictional", "historical")
             or any(not m.is_finite() or m < 0 for m in stress_multipliers)):
         raise ValidationError("Require two book prefixes, positive cash, a drawdown fraction and valid costs.")
-    listings = {(r.security.code, r.venue): r for r in market_day(SESSIONS[0]).listings}
+    listings = listings_override if listings_override is not None else (
+        {(r.security.code, r.venue): r for r in market_day(SESSIONS[0]).listings}
+        if data_class == "fictional" else {}
+    )
     limitations = []
-    old, baseline = _measure(incumbent, listings, limitations)
-    new, candidate = _measure(challenger, listings, limitations)
+    old, baseline = _measure(incumbent, listings, limitations, data_class=data_class)
+    new, candidate = _measure(challenger, listings, limitations, data_class=data_class)
     if ((baseline["experiment_id"], baseline["book_id"]) == (candidate["experiment_id"], candidate["book_id"])
             or old.events & new.events):
         limitations.append("Separate book scopes and economic fills are required.")
@@ -371,13 +395,21 @@ def compare_books(
         limitations.append("Different execution and cost assumptions.")
 
     key = holding_code, holding_venue
-    cash, holding = _benchmarks(cash_start, baseline, key, listings.get(key))
+    cash, holding = _benchmarks(
+        cash_start, baseline, key, listings.get(key),
+        data_class=data_class, observations_override=observations_override,
+    )
     if not holding.lots:
         limitations.append("Declared holding benchmark was not investable at the first opening.")
     if old.unpriced or new.unpriced or holding.unpriced:
         limitations.append("Missing required holding marks; incomplete equity path.")
+    scope_desc = (
+        "paper only; authorized historical sample"
+        if data_class == "historical" else "paper only; fixed fictional sample"
+    )
+    verdict = "historical paper" if data_class == "historical" else "engineering only"
     return json.loads(market_json({
-        "data_class": "fictional", "scope": "paper only; fixed fictional sample", "verdict": "engineering only",
+        "data_class": data_class, "scope": scope_desc, "verdict": verdict,
         "comparable": not limitations, "limitations": list(dict.fromkeys(limitations)),
         "pnl_method": "Realized + unrealized at execution prices minus fees. Slippage is embedded in prices.",
         "stress_method": "Fixed executions, multiplying fees and slippage together; no repricing or resizing.",

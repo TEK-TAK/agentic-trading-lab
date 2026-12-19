@@ -15,6 +15,15 @@ def research_metrics(reader: Database, failed_jobs: int) -> bytes:
         failed_packets, = conn.execute("""
             SELECT count(*) FROM research_v1.research_packets WHERE packet->>'status' = 'blocked'
         """).fetchone()
+        reader_modes = dict(conn.execute("""
+            SELECT coalesce(packet#>>'{model_audit,reader_mode}', 'mock'), count(*)
+            FROM research_v1.research_packets GROUP BY 1
+        """).fetchall())
+        in_tokens, out_tokens = conn.execute("""
+            SELECT coalesce(sum((packet#>>'{model_audit,input_tokens}')::bigint), 0),
+                   coalesce(sum((packet#>>'{model_audit,output_tokens}')::bigint), 0)
+            FROM research_v1.research_packets WHERE packet ? 'model_audit'
+        """).fetchone()
         exports = dict(conn.execute("""
             SELECT coalesce(r.status, 'pending'), count(*) FROM research_v1.pending_exports p
             LEFT JOIN research_v1.export_receipts r USING (experiment_id, book_id, export_id)
@@ -51,6 +60,17 @@ def research_metrics(reader: Database, failed_jobs: int) -> bytes:
     outbox = Gauge("supervised_exports", "Eligible reviews by receipt state.", ["state"], registry=registry)
     for state in ("pending", "confirmed", "conflict"):
         outbox.labels(state).set(exports.get(state, 0))
+    packets_by_reader = Gauge(
+        "supervised_reader_packets", "Specialist packets grouped by reader mode.", ["reader_mode"], registry=registry,
+    )
+    for r_mode in ("mock", "live_llm"):
+        packets_by_reader.labels(r_mode).set(reader_modes.get(r_mode, 0))
+    llm_tokens = Gauge(
+        "supervised_llm_tokens", "Cumulative recorded live_llm tokens across saved packets.", ["direction"],
+        registry=registry,
+    )
+    llm_tokens.labels("input").set(in_tokens)
+    llm_tokens.labels("output").set(out_tokens)
     for name, description, value in (
         ("failed_jobs", "Background research errors excluding control conflicts since API start.", failed_jobs),
         ("failed_packets", "Specialist attempts returning a blocked finding.", failed_packets),
