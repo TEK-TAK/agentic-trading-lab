@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+import os
 from typing import Literal
 
 import psycopg
@@ -134,9 +135,10 @@ class ResearchLog:
         ).allowed:
             raise ValidationError("An eligible market batch is required.")
         self._register(conn, at, data_class=source.data_class, authorization_id=source.authorization_id)
+        span = timedelta(minutes=5) if os.getenv("MARKET_READER") == "live_llm" else timedelta(minutes=1)
         requested = RunCheckpoint(
             version=self.request.version, run=self.request, generation=0, stage="requested",
-            recorded_at=at, deadline=at + timedelta(minutes=1), rechecks=0,
+            recorded_at=at, deadline=at + span, rechecks=0,
         )
         self._append(conn, requested, 0)
         return True
@@ -300,7 +302,8 @@ async def research_run(
             vector=vector, vector_version=vector_version,
             allow_historical=allow_historical,
         )
-        step = ResearchStep.start(context, now_at, timedelta(minutes=1))
+        span = timedelta(minutes=5) if os.getenv("MARKET_READER") == "live_llm" else timedelta(minutes=1)
+        step = ResearchStep.start(context, now_at, span)
         if log.requested:
             step = step.model_copy(update={"generation": generation, "deadline": log.requested.deadline})
         log.save(step)
@@ -313,5 +316,10 @@ async def research_run(
         with transaction(reader_dsn, read_only=True) as conn:
             require_running(conn, request, generation)
 
-    result = await supervise(step, reader if reader is not None else MockReader(), log.save, check_active=check_active)
+    active_reader = (
+        reader.for_run()
+        if (reader is not None and hasattr(reader, "for_run"))
+        else (reader if reader is not None else MockReader())
+    )
+    result = await supervise(step, active_reader, log.save, check_active=check_active)
     return result.verdict()

@@ -2,6 +2,7 @@
 services:
   omniroute:
     env_file: !reset []
+    ports: !reset []
     restart: "no"
     volumes: !override
       - type: tmpfs

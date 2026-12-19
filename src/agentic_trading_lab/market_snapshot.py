@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
+import os
 from typing import Literal, Protocol
 
 from .fictional_market import CALENDAR, SESSIONS, market_day
@@ -198,9 +199,10 @@ class FictionalMarket:
     def source(self) -> SourcePolicy:
         if self.session not in SESSIONS or self.version not in ("original", "candidate"):
             raise ValidationError("Unknown fictional session or fixture version.")
+        uses = ("paper", "external_model") if os.getenv("FICTIONAL_ALLOW_EXTERNAL_MODEL") == "1" else ("paper",)
         return SourcePolicy(
             source_id=f"{self.version}-fixture", batch_id=f"{self.version}-market-{self.session[-2:]}",
-            data_class="fictional", permitted_uses=("paper",), expires_at=None,
+            data_class="fictional", permitted_uses=uses, expires_at=None,
             universe="fixed sample: six fictional issuers",
             coverage=FamilyCoverage(market="partial", company="partial", participants="missing", macro="partial"),
         )

@@ -214,7 +214,7 @@ services:
     restart: unless-stopped
 
   omniroute:
-    image: cheaperinference/omniroute:3.8.55
+    image: cheaperinference/omniroute:3.8.55@sha256:92329fb56a0bc7f938e6919e53c678f925e88f6f2933de96b8a36373104d1ac1
     profiles: ["development-gateway"]
     env_file:
       - path: ./.secrets/omniroute.env

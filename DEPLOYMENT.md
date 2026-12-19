@@ -298,12 +298,11 @@ Keep names and IDs local; report only whether they matched.
 ```
 
 Require `networks=1` with `${CHECK}_omniroute_private`, `driver=bridge
-internal=true endpoints=1`, and a request for `20128/tcp` **only** on
-`127.0.0.1:20128`. Expect the same active mapping and `compose port`
-result. On an inspection error, unexpected network, additional endpoint
-or wrong/public binding go straight to **2E**. If the request is correct
-but the active mapping is empty, `null` or missing from `compose port`,
-record the discrepancy and continue the local diagnostics below.
+internal=true endpoints=1`, and `ports: !reset []` (`requested=null` or
+`{}`, `active={}`) on `omniroute`, since native Linux Docker skips host
+port mappings on `internal: true` bridges. On an inspection error,
+unexpected network, additional endpoint or public binding go straight to
+**2E**.
 
 Docker's health check calls `/` inside the container and accepts even
 HTTP 404. Check the [pinned health path](https://github.com/cheaper-inference/OmniRoute/blob/v3.8.55/scripts/dev/healthcheck.mjs)
@@ -330,10 +329,20 @@ for (const [label, host] of [["loopback", "127.0.0.1"], ["interface", addresses[
 '
 ```
 
-Require two 2xx results. If only loopback works, report the interface
-failure and go to **2E**; adding a host port cannot fix a loopback-only
-listener. If both work but publication is missing, collect **2C** as
-diagnostic evidence, then stop even if some other process responds.
+Require two 2xx results. On native WSL Docker Engine, once both in-container
+checks pass, start the unprivileged fixed-destination loopback relay pinned to
+this exact `$CID`'s `${CHECK}_omniroute_private` IPv4 address (never print the
+IP or mount the Docker socket):
+
+```bash
+CID_IP=$("${engine[@]}" inspect --format "{{(index .NetworkSettings.Networks \"${CHECK}_omniroute_private\").IPAddress}}" "$CID")
+/usr/bin/python3 scripts/gateway-check-relay.py "$CID_IP" &
+RELAY_PID=$!
+ss -ltnp 'sport = :20128'
+```
+
+Require `127.0.0.1:20128` owned solely by `RELAY_PID` while `omniroute`
+remains on its single `internal: true` bridge with zero internet egress.
 
 **2C. WSL first, while running.** Run these commands in that same Linux
 terminal, **not** a browser tool, PowerShell or a second PC. They send a
@@ -348,14 +357,13 @@ echo "WSL UI curl exit=$?"
 "${engine[@]}" inspect --format 'running={{.State.Running}} health={{.State.Health.Status}} oom={{.State.OOMKilled}} restarts={{.RestartCount}}' "$CID"
 ```
 
-Record both HTTP codes, exit codes and sanitised errors immediately. If
-the runtime mapping is missing, record 2C as diagnostic only and go to 2E
-even if a response arrives. Do not declare success from that response.
+Record both HTTP codes, exit codes and sanitised errors immediately.
 `000` means no HTTP response; exit 7 means connection failed, 28 a timeout.
 An HTTP error still proves a server responded, not that the UI works.
-Require a stable running instance, active loopback mapping, health 2xx and
-a 2xx page or expected local redirect. Otherwise go to 2E. Do not label
-a failed WSL check a Windows failure.
+Require a stable running instance, verified loopback listener (`RELAY_PID`
+on native WSL or active loopback mapping), health 2xx and a 2xx page or
+expected local redirect. Otherwise go to 2E. Do not label a failed WSL
+check a Windows failure.
 
 **2D. Native Windows, same PC, same time window.** Keep the WSL terminal
 and service running. Ask the operator to run this in Windows PowerShell:
@@ -393,8 +401,10 @@ date -u
 Run the stop block even if either observation above failed:
 
 ```bash
+[ -n "${RELAY_PID:-}" ] && kill "$RELAY_PID" && wait "$RELAY_PID" 2>/dev/null || true
 "${gateway[@]}" stop omniroute
 "${gateway[@]}" ps --status running --services
+ss -ltn 'sport = :20128'
 date -u
 free -h
 ```
