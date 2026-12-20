@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import functools
-from pathlib import Path
 from typing import Literal, Self
 
 import psycopg
@@ -28,6 +27,7 @@ from .exposure_graph import EventShock, ExposureReport, HeldPosition, Relationsh
 from .fundamental_features import FundamentalMacroPack
 from .llm_reader import LiveLLMReader
 from .market import market_digest, market_json
+from .market_records import research_fixture_dir
 from .market_snapshot import FictionalMarket, MarketSnapshot, MarketSnapshotPort, read_snapshot
 from .readiness import scenario_checks
 from .research_context import SUPPLEMENTAL_BRANCHES, freeze_research
@@ -880,7 +880,7 @@ def run_connected_journal_window(
     )
 
 
-_FIXTURES_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "research-to-paper"
+_FIXTURES_DIR = research_fixture_dir()
 
 
 @functools.lru_cache(maxsize=1)

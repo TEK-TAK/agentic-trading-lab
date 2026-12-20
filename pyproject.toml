@@ -63,3 +63,12 @@ pythonpath = ["src"]
 
 [tool.setuptools.package-data]
 agentic_trading_lab = ["migrations/*.sql", "research_migrations/*.sql", "market_view.html", "fictional_moves.csv", "research_notes/*.md"]
+
+[tool.setuptools.data-files]
+"share/agentic-trading-lab/research-to-paper" = [
+    "fixtures/research-to-paper/generic-v1.json",
+    "fixtures/research-to-paper/upstox-shaped-v1.json",
+    "fixtures/research-to-paper/evidence-v1.json",
+    "fixtures/research-to-paper/exposure-relationships-v1.json",
+    "fixtures/research-to-paper/fundamentals-macro-v1.json",
+]

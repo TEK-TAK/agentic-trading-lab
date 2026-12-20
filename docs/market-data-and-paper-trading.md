@@ -262,7 +262,10 @@ does not grant the worker access to models.
 
 #### Milestone dependencies and acceptance evidence
 
-These are proposed gates, not proven outcomes. Each requires recorded evidence.
+This earlier seven-stage breakdown is historical. Use the
+[product contract](product-architecture.md) and [M0-M8 register](requirements.md)
+for current scope, especially the two interaction modes. Research-only is a
+capability boundary, not a third interaction mode.
 
 | Milestone | Depends on | Acceptance evidence |
 | --- | --- | --- |

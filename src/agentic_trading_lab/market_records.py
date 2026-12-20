@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
+import sysconfig
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 from zoneinfo import ZoneInfo
 
@@ -22,6 +23,14 @@ if TYPE_CHECKING:
 IST = ZoneInfo("Asia/Kolkata")
 Price = Annotated[Decimal, Field(gt=0)]
 Provider = Literal["upstox-shaped-v1", "generic-v1"]
+
+
+def research_fixture_dir() -> Path:
+    """Use checkout fixtures for src imports and wheel data for installed workers."""
+    package_root = Path(__file__).resolve().parents[1]
+    if package_root.name == "src" and (package_root.parent / "pyproject.toml").is_file():
+        return package_root.parent / "fixtures" / "research-to-paper"
+    return Path(sysconfig.get_path("data")) / "share" / "agentic-trading-lab" / "research-to-paper"
 
 
 class ListingIdentity(_Record):

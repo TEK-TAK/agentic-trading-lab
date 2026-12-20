@@ -1,5 +1,10 @@
 # Current implementation and deployment status
 
+**Historical handoff, not the current roadmap.** For the realignment baseline
+and remaining acceptance gaps see the [M0 register](requirements.md) and
+[packaged worker checks](release-gates.md). The observations below describe
+their dated revisions; they do not certify the current deployment.
+
 **Handoff snapshot: 18 December 2026**
 **Purpose:** Give a new assistant an evidence-based starting point without
 replacing or deleting the project's original plan, deployment instructions,

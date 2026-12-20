@@ -2,18 +2,17 @@
 
 from collections import Counter
 from datetime import datetime
-from pathlib import Path
 from typing import Literal
 
 from pydantic import field_validator
 
 from .evidence_records import EvidenceWindow, FictionalEvidence
 from .market import market_digest
-from .market_records import FixtureMarket, FixtureWindow, Provider
+from .market_records import FixtureMarket, FixtureWindow, Provider, research_fixture_dir
 from .research_contracts import Instant, _Record
 from .simulator import ValidationError
 
-_ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "research-to-paper"
+_ROOT = research_fixture_dir()
 _MARKETS: dict[Provider, str] = {
     "generic-v1": "generic-v1.json",
     "upstox-shaped-v1": "upstox-shaped-v1.json",

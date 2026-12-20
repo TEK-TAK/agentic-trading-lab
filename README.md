@@ -1,10 +1,18 @@
 # Agentic Trading Lab
 
-Practise Indian equity paper trading with fictional prices and virtual rupees.
-This repository contains an offline guide, two read-only Copilot roles and
-a **Milestone 1 Python simulator** with a CLI, optional FastAPI routes and
-PostgreSQL and SQLite test backends. It does not fetch prices, run autonomous
-agents, connect to a broker or place orders.
+**Mission:** build an Indian equity research agent that follows a standing
+objective, investigates a human lead when asked, resumes its mission and
+learns from measured outcomes under independent risk controls.
+
+**Today:** a paper-only engineering lab. The supervised workflow is manual.
+The connected event exercise uses fictional observations and produces
+advisories, not trades. A source inventory or passing preview does not prove
+continuous acquisition, autonomous operation or investment performance.
+
+Start with the [product and architecture contract](docs/product-architecture.md),
+[requirement and finding register](docs/requirements.md) and
+[release checks](docs/release-gates.md). These distinguish the M0-M8 roadmap
+from the earlier D0/D1 and numbered demonstration milestones.
 
 ## Supervised investigation (isolated development workflow)
 
@@ -31,8 +39,9 @@ three-reader path below stays separate.
    revisions and receipts before offering a references-only local download.
    Source changes stop the export. Reading never reruns the specialists.
 
-The isolated relay accepts only `GET /market/v2/status` and POST actions
-`start`, `advance`, `pause`, `resume`, `cancel` and `tracking-retry`.
+The isolated Node-RED relay permits status, manual replay, the two investor
+reads and selected operator actions. It does not expose every private
+FastAPI route; see the [route matrix](docs/release-gates.md#route-boundaries).
 The API rotates two separate temporary credentials on startup. Each UI
 mounts its own credential read-only; the relay has neither file. A missing
 or expired credential returns 401, a viewer mutation 403, a conflicting

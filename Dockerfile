@@ -1,3 +1,4 @@
+ARG REUSE_WORKER=agentic-trading-lab-worker:r2p-supervised-v4
 FROM python:3.12.16-slim-bookworm AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -20,6 +21,7 @@ COPY fixtures/ ./fixtures/
 COPY tests/ ./tests/
 # The isolated permissions test copies this source into its own temporary directory.
 COPY scripts/init-d1-secrets.py ./scripts/
+COPY scripts/supervised-access.sql scripts/check-supervised-access.sql ./scripts/
 COPY vault/Example.md ./vault/Example.md
 
 # Override with --build-context staged=<directory>. Missing inputs fail offline.
@@ -42,6 +44,25 @@ RUN --network=none --mount=type=bind,from=staged,target=/staged \
 
 FROM runtime AS worker-offline
 COPY --from=offline-install /payload/ /
+USER 10001:10001
+ENTRYPOINT ["agentic-lab"]
+CMD ["--help"]
+
+# Development only: reuse a trusted local worker, not its installed app or old /app tree.
+FROM ${REUSE_WORKER} AS refresh-package
+USER root
+RUN --network=none --mount=type=bind,from=worker-files,source=/app,target=/candidate,rw \
+    --mount=type=bind,source=requirements.lock,target=/candidate.lock \
+    cmp /app/requirements.lock /candidate.lock \
+    && test "$(python --version)" = "Python 3.12.16" \
+    && python -m pip install --no-index --no-cache-dir --no-compile --no-build-isolation --no-deps --force-reinstall /candidate \
+    && python -m pip check
+
+FROM runtime AS worker-reuse
+COPY --from=refresh-package /usr/local/ /usr/local/
+COPY --from=refresh-package /usr/lib/x86_64-linux-gnu/libgomp.so.1* /usr/lib/x86_64-linux-gnu/
+COPY --from=worker-files /app/ ./
+COPY requirements.lock ./
 USER 10001:10001
 ENTRYPOINT ["agentic-lab"]
 CMD ["--help"]

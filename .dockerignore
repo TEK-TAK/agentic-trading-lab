@@ -13,6 +13,8 @@
 !tests/
 !tests/**
 !scripts/init-d1-secrets.py
+!scripts/supervised-access.sql
+!scripts/check-supervised-access.sql
 !rust/
 !rust/atl_core/
 !rust/atl_core/Cargo.toml

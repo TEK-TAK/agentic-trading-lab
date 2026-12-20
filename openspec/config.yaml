@@ -2,6 +2,7 @@ schema: spec-driven
 skillsScope: project
 
 context: |
+  For new work, follow docs/product-architecture.md and docs/requirements.md. Autonomous (target default) and Assisted (temporary) are interaction modes, not authority to enable providers, schedules or capital. Preserve the default-off development boundary.
   This is an educational Indian-equity paper-trading lab. Current work uses virtual INR and fictional prices; implemented orders are simulated. Live broker order placement and real capital are outside current scope and require a separate proposal and explicit approval.
   Treat non-fictional market data as permission-gated. API availability does not establish rights to collect, retain, backtest, train on, display, or send data to a model. Preserve source and permission status, timestamps, and as-of cutoffs; never let future information affect historical decisions.
   Keep accounting, paper fills, risk limits, and runtime state deterministic and auditable. Language-model outputs and retrieved notes may explain or suggest, but must not directly write ledger entries or change risk limits.
@@ -11,15 +12,18 @@ context: |
 
 rules:
   proposal:
+    - Identify the product requirement IDs, milestone, existing path being reused and observable user outcome. Distinguish a proof of mechanics from operational acceptance.
     - State the scope, paper-trading boundary, data and provider assumptions, and out-of-scope behavior.
   specs:
     - For time-dependent market or ledger behavior, state timestamp, cutoff, provenance, and idempotency requirements where applicable.
   tasks:
+    - For new changes include at least one registered requirement ID per checkbox, for example "1.1 [DAT-002] ...". Include the failure case and observable proof; keep implementation and deployment evidence separate.
     - Keep tasks small and reviewable; name concrete verification evidence for each task.
 
 operations:
   apply:
     guidance:
+      - Run python3 scripts/check-architecture.py --change CHANGE_NAME for new task lists. Report source, packaged, deployed and operational results separately. Never drop failing tests to claim acceptance.
       - Preserve deterministic accounting and validate model output before it can affect a paper decision.
       - Fail closed when required data permissions, freshness, risk checks, or persistence guarantees are missing.
   archive:

@@ -801,6 +801,11 @@ or internal identifiers in a report. D0 success means **guide verified**, not
 
 ## Development only: spec-driven development (SDD)
 
+For architecture realignment, start with the [product contract](docs/product-architecture.md)
+and [release gates](docs/release-gates.md). The optional cached-worker build
+is for isolated verification only, not an in-place upgrade or a substitute
+for the reproducible offline build. Existing preview handoff checks still apply.
+
 Use [OpenSpec](https://github.com/Fission-AI/OpenSpec) to agree on observable
 behaviour before implementing it. It is not a scheduler, model, memory store
 or prerequisite for D0. This repository includes a plain Markdown
