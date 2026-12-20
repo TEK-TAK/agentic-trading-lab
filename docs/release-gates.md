@@ -107,6 +107,7 @@ docker run --rm --pull never --network none --read-only --tmpfs /tmp \
 
 The package check compares the worker's embedded build inputs, not arbitrary
 host files. Confirm the label matches the intended revision. Exercise
+the [migration regressions](../tests/test_research_migrations.py),
 `SourceInventoryTests`, `ConnectedOperatorApiTests` and the connected F2
 journey from [the integration suite](../tests/test_ami_integrated_journey.py)
 using only a fresh socket-only `r2p-migration-test` cluster, private socket

@@ -18,6 +18,8 @@ def require(condition: bool, message: str) -> None:
 
 package = Path(connected_market.__file__).resolve().parent
 require(package.parent == Path(sysconfig.get_path("purelib")), "Not testing the installed distribution")
+for script in ("supervised-access", "check-supervised-access", "research-memory", "research-recall", "research-portfolio"):
+    require(Path(f"/app/scripts/{script}.sql").is_file(), f"Missing migration test input: {script}")
 source = Path("/app/src/agentic_trading_lab")
 for pattern in ("*.py", "research_migrations/*.sql"):
     expected = {p.relative_to(source): sha256(p.read_bytes()).digest() for p in source.glob(pattern)}

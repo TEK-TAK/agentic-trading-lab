@@ -22,6 +22,7 @@ COPY tests/ ./tests/
 # The isolated permissions test copies this source into its own temporary directory.
 COPY scripts/init-d1-secrets.py ./scripts/
 COPY scripts/supervised-access.sql scripts/check-supervised-access.sql ./scripts/
+COPY scripts/research-memory.sql scripts/research-recall.sql scripts/research-portfolio.sql ./scripts/
 COPY vault/Example.md ./vault/Example.md
 
 # Override with --build-context staged=<directory>. Missing inputs fail offline.
