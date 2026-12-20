@@ -15,6 +15,7 @@ from .fictional_market import verify_receipt
 from .market import (
     Decision, MarketDay, MarketScreen, Review, finalize_market, market_digest, market_json, screen_market,
 )
+from .readiness import readiness_blocks
 from .research_contracts import FrozenRun
 from .research_pool import Database, transaction
 from .retrieval import SYNTHETIC_VECTOR_VERSION, _research_passages, session_cutoff_ist
@@ -86,7 +87,8 @@ def _verified_decision(run: FrozenRun, receipt: dict) -> Decision:
         history=tuple(m for c in candidates for m in c.history)
         + tuple(m for series in prior.benchmarks.values() for m in series),
     )
-    screen = screen_market(day, prior.market, prior.policy, batch_digest=run.manifest.batch_digest)
+    screen = screen_market(day, prior.market, prior.policy, batch_digest=run.manifest.batch_digest,
+                           entry_blocks=readiness_blocks(run.manifest.readiness, day.listings))
     if (FrozenRun.from_screen(run.request, run.manifest, screen, run.graph_version) != run
             or market_json(asdict(finalize_market(screen))) != market_json(receipt)):
         raise IdempotencyConflictError("Stored decision differs from its frozen screen.")
@@ -136,7 +138,9 @@ def _research_cases(rows: list[tuple], screen: MarketScreen) -> list[dict]:
         if checkpoint in seen:
             raise IdempotencyConflictError("Conflicting prior reviews at the same checkpoint.")
         seen.add(checkpoint)
-        cases.extend(_settled_cases(screen, decision, result))
+        for case in _settled_cases(screen, decision, result):
+            case["prior_manifest"] = prior.manifest
+            cases.append(case)
     return cases
 
 
@@ -144,6 +148,7 @@ def read_research_memory(
     reader_dsn: Database, run: FrozenRun, screen: MarketScreen, *,
     query: str, vector: Sequence[float] | None = None, limit: int = 10,
     vector_version: str = SYNTHETIC_VECTOR_VERSION, allow_historical: bool = False,
+    vector_model_id: str = SYNTHETIC_VECTOR_VERSION,
 ) -> tuple[list[dict], list[dict]]:
     """Read dated passages and comparable settled cases in one research-only snapshot."""
     if isinstance(reader_dsn, str) and not reader_dsn.strip():
@@ -169,13 +174,10 @@ def read_research_memory(
         ).fetchone()
         if conflict:
             raise IdempotencyConflictError("Stored request or frozen run conflicts with this lookup.")
-        if data_class == "fictional" and vector_version == SYNTHETIC_VECTOR_VERSION:
-            passages = _research_passages(conn, run.request, issuers, query, vector, limit)
-        else:
-            passages = _research_passages(
-                conn, run.request, issuers, query, vector, limit,
-                data_class=data_class, vector_version=vector_version,
-            )
+        passages = _research_passages(
+            conn, run.request, issuers, query, vector, limit,
+            data_class=data_class, vector_version=vector_version, vector_model_id=vector_model_id,
+        )
         rows = _case_rows(conn, run)
     return passages, _research_cases(rows, screen)
 

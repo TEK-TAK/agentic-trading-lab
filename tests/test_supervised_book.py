@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 import os
 from threading import Event
@@ -19,13 +20,16 @@ from psycopg import sql
 
 from agentic_trading_lab.connected_market import ExperimentLog, create_market_app
 from agentic_trading_lab.fictional_market import market_day, opening_observations
+from agentic_trading_lab.investor_relay import create_viewer_relay
 from agentic_trading_lab.market import Policy, scan_market
 from agentic_trading_lab.migration_runner import migrate_research_database
 from agentic_trading_lab.portfolio import plan_entry
+from agentic_trading_lab.research_context import freeze_research
 from agentic_trading_lab.research_contracts import ResearchRunRequest
 from agentic_trading_lab.research_runs import ControlRequest, ResearchLog, change_control, research_run
+from agentic_trading_lab.run_status import system_readiness, verified_export
 from agentic_trading_lab.simulator import Balance, IdempotencyConflictError
-from agentic_trading_lab.specialists import MockReader
+from agentic_trading_lab.specialists import MockReader, ReaderPort
 from agentic_trading_lab import supervised_book, tracking_exports
 
 
@@ -88,6 +92,121 @@ class SupervisedBookTests(unittest.TestCase):
         return self.client.post("/market/v2/control", json={
             "request": request.model_dump(mode="json"), "generation": generation, "action": action,
         })
+
+    def observe_fuel(self, observed, receipt, *, destination="local", permission="permitted",
+                     authentication="not_required", failure=None, coverage="complete"):
+        with psycopg.connect(self.dsn) as conn:
+            conn.execute("""
+                INSERT INTO research_v1.readiness_observations (
+                    source_id, adapter_version, data_class, purpose, destination, observed_at, source_ref,
+                    configured, authentication, permission, last_valid_receipt_at, expected_cadence_seconds,
+                    max_age_seconds, coverage, failure_category
+                ) VALUES ('fuel', 'v1', 'fictional', 'paper', %s, %s, repeat('b', 64),
+                          true, %s, %s, %s, 30, 120, %s, %s)
+            """, (destination, observed, authentication, permission, receipt, coverage, failure))
+
+    def test_readiness_clock_expires_receipt_not_check_and_never_reuses_a_success(self):
+        start = request_for().cutoff
+        self.observe_fuel(start + timedelta(seconds=60), start)
+        self.observe_fuel(start + timedelta(seconds=90), start, destination="unrelated", permission="denied")
+        self.observe_fuel(start + timedelta(seconds=150), None, failure="timeout", coverage="missing")
+
+        def check(seconds):
+            now = start + timedelta(seconds=seconds)
+            snap = system_readiness(self.dsn, clock=lambda: now)
+            self.assertEqual(snap["market_socket"]["public_macro_and_disclosures"]["status"], "unverified")
+            return snap["scenarios"]["fuel-cost-v1"][0]
+
+        self.assertEqual(check(59)["status"], "unverified")
+        for seconds, expected in ((119.999999, "verified"), (120, "stale"), (120.000001, "stale")):
+            with self.subTest(seconds=seconds):
+                result = check(seconds)
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["freshness"], "fresh" if seconds < 120 else "stale")
+                self.assertEqual(result["age_seconds"], seconds)
+                self.assertEqual(result["blocks_entry"], expected != "verified")
+        failed = check(150)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["age_seconds"], 150)
+        self.assertIn("timeout", failed["reason"])
+        self.assertIn("expired", failed["reason"])
+        self.assertNotIn("source_ref", failed)
+        self.assertIsNone(check(59)["observed_at"])
+
+    def test_readiness_denied_or_unknown_permission_and_authentication_block_even_fresh_data(self):
+        start = request_for().cutoff
+        for i, (permission, auth, expected) in enumerate((
+            ("denied", "failed", "denied"), ("unknown", "authenticated", "unverified"),
+            ("permitted", "failed", "failed"), ("permitted", "unknown", "unverified"),
+        )):
+            at = start + timedelta(seconds=i)
+            self.observe_fuel(at, at, permission=permission, authentication=auth)
+            result = system_readiness(self.dsn, clock=lambda: at)["scenarios"]["fuel-cost-v1"][0]
+            self.assertEqual(result["status"], expected)
+            self.assertTrue(result["blocks_entry"])
+            if permission == "denied":
+                self.assertIn("Permission denied", result["reason"])
+                self.assertIn("Authentication failed", result["reason"])
+        with self.assertRaisesRegex(ValueError, "timezone-aware"):
+            system_readiness(self.dsn, clock=lambda: start.replace(tzinfo=None))
+
+    def test_scenario_freezes_required_and_optional_checks_without_rewriting_old_investigations(self):
+        request = request_for().model_copy(update={"scenario": "fuel-cost-v1"})
+        self.observe_fuel(request.cutoff, request.cutoff)
+        self.observe_fuel(request.cutoff - timedelta(seconds=10), request.cutoff - timedelta(seconds=10),
+                          destination="unrelated")
+        verdict = self.research(request)
+        self.assertIn("B", {row.candidate.security.code for row in verdict.decision.excluded})
+        self.assertTrue(verdict.decision.ranked)
+        url = f"/market/v2/status?run_id={request.run_id}"
+        original = self.client.get(url).json()["research"]
+        self.assertEqual([c["blocks_entry"] for c in original["readiness"]], [True, False])
+        self.assertIsNone(original["readiness"][0]["observed_at"])
+        self.assertIsNone(self.advance(request, 0)["intent"])
+        self.assertFalse(self.advance(request, 1)["fills"])
+        earlier = request.cutoff - timedelta(seconds=5)
+        self.observe_fuel(earlier, earlier)
+        self.assertEqual(self.research(request), verdict)
+        self.assertEqual(self.client.get(url).json()["research"], original)
+        self.assertEqual(self.client.get(url + "&export=true").status_code, 200)
+        with self.assertRaises(IdempotencyConflictError):
+            self.research(request_for())
+
+        new = request_for(book="second").model_copy(update={"scenario": "fuel-cost-v1"})
+        self.research(new)
+        self.assertEqual(self.advance(new, 0)["intent"]["code"], "B")
+        checks = self.client.get(f"/market/v2/status?run_id={new.run_id}").json()["research"]["readiness"]
+        self.assertEqual([c["status"] for c in checks], ["verified", "unverified"])
+        self.assertFalse(checks[1]["required"])
+
+    def test_readiness_scenario_does_not_dispatch_an_external_reader(self):
+        request = request_for().model_copy(update={"scenario": "fuel-cost-v1"})
+        reader = Mock(spec=ReaderPort)
+        verdict = self.research(request, reader=reader)
+        self.assertIsNone(verdict.decision)
+        self.assertIn("offline reader", verdict.audit["reason"])
+        reader.read.assert_not_called()
+
+    def test_newer_failure_blocks_only_affected_entries_and_keeps_exit_review(self):
+        first, second = (request_for(day, policy="multi_position_v1").model_copy(
+            update={"scenario": "fuel-cost-v1"}) for day in (17, 18))
+        for req in (first, second):
+            earlier = req.cutoff - timedelta(seconds=30)
+            self.observe_fuel(earlier, earlier)
+        self.observe_fuel(second.cutoff - timedelta(seconds=10), None, coverage="missing", failure="timeout")
+        self.research(first)
+        self.advance(first, 0)
+        self.assertEqual(self.advance(first, 1)["positions"][0]["code"], "B")
+        verdict = self.research(second)
+        self.assertIn("B", {row.candidate.security.code for row in verdict.decision.excluded})
+        plan = self.advance(second, 2)
+        self.assertEqual([(r["code"], r["action"]) for r in plan["reviews"]], [("B", "EXIT")])
+        self.assertEqual([r["code"] for r in plan["reservations"]], ["D"])
+        excluded = next(r for r in verdict.decision.excluded if r.candidate.security.code == "B")
+        self.assertTrue(any("timeout" in reason for reason in excluded.reasons))
+        opening = self.advance(second, 3)
+        self.assertEqual(self.advance(second, 3), opening)
+        self.assertTrue(opening["review_id"])
 
     def test_async_start_is_durable_and_polls_never_repeat_a_reader(self):
         entered, release = Event(), Event()
@@ -155,6 +274,201 @@ class SupervisedBookTests(unittest.TestCase):
             self.assertEqual(client.get("/market/v2/advance").status_code, 405)
             self.assertEqual(client.post("/market/v2/status").status_code, 405)
             self.tracker.record.assert_not_called()
+
+    def test_pre_provenance_checkpoint_reopens_and_exports_without_research(self):
+        request = request_for()
+
+        def legacy_context(*args, **kwargs):
+            context = freeze_research(*args, **kwargs)
+            return context.model_copy(update={
+                "excerpts": tuple(item.model_copy(update={"source": None}) for item in context.excerpts),
+            })
+
+        with patch("agentic_trading_lab.research_runs.freeze_research", side_effect=legacy_context):
+            original = self.research(request)
+        with patch("agentic_trading_lab.specialists.MockReader.read", side_effect=AssertionError("No dispatch")):
+            self.assertEqual(self.research(request), original)
+            exported = verified_export(self.dsn, self.dsn, request.run_id)
+            self.assertIn("F-B-R1", exported["markdown"])
+        saved = ResearchLog(self.dsn, request).load()
+        self.assertTrue(all("source" not in e.model_dump() for e in saved.context.excerpts))
+
+    def test_investor_summary_is_scoped_redacted_and_reads_only_committed_steps(self):
+        request = request_for()
+        sibling = request_for(book="sibling")
+        other = request_for(experiment="other")
+        for run in (request, sibling, other):
+            self.research(run)
+            self.advance(run, 0)
+        opening = self.advance(request, 1)
+        app = create_market_app(token="operator", viewer_token="viewer", supervised_dsn=self.dsn,
+                                experiments=self.tracker)
+        path = "/market/v2/investor"
+        book = {"experiment_id": request.experiment_id, "book_id": request.book_id}
+        scope = {**book, "run_id": request.run_id, "as_of": opening["as_of"]}
+        counts = """
+            SELECT (SELECT count(*) FROM research_v1.run_checkpoints),
+                   (SELECT count(*) FROM research_v1.portfolio_steps),
+                   (SELECT count(*) FROM research_v1.research_packets),
+                   (SELECT count(*) FROM research_v1.pending_exports),
+                   (SELECT count(*) FROM research_v1.run_controls)
+        """
+        with psycopg.connect(self.dsn, autocommit=True) as conn, TestClient(app) as client, \
+                patch("socket.socket.connect", side_effect=AssertionError("No network")), \
+                patch("agentic_trading_lab.supervised_api.research_run", side_effect=AssertionError("No research")), \
+                patch("agentic_trading_lab.supervised_api.advance_book", side_effect=AssertionError("No fills")), \
+                patch("agentic_trading_lab.supervised_api.reconcile_export", side_effect=AssertionError("No tracking")), \
+                patch("agentic_trading_lab.run_status.read_snapshot", side_effect=AssertionError("No market reads")), \
+                patch("agentic_trading_lab.run_status.freeze_research", side_effect=AssertionError("No retrieval")):
+            before = conn.execute(counts).fetchone()
+            for endpoint, params in (("runs", book), ("summary", scope)):
+                self.assertEqual(client.get(f"{path}/{endpoint}", params=params).status_code, 401)
+                self.assertEqual(client.get(f"{path}/{endpoint}", params=params,
+                                            headers={"Authorization": "Bearer stale"}).status_code, 401)
+            client.headers["Authorization"] = "Bearer viewer"
+            runs = client.get(f"{path}/runs", params=book)
+            self.assertEqual(runs.status_code, 200, runs.text)
+            choice, = runs.json()["runs"]
+            self.assertEqual(choice["run_id"], request.run_id)
+            self.assertEqual(choice["checkpoints"], [request.cutoff.isoformat(), opening["as_of"]])
+            self.assertEqual(client.get(f"{path}/runs", params={**book, "book_id": "empty"}).json()["runs"], [])
+            for wrong in ({"run_id": sibling.run_id}, {"experiment_id": other.experiment_id},
+                          {"book_id": sibling.book_id}, {"as_of": "2026-12-17T09:15:00+05:30"}):
+                self.assertEqual(client.get(f"{path}/summary", params={**scope, **wrong}).status_code, 404)
+            for extra in ({"export": "true"}, {"as_of": "2026-12-17T09:16:00"}, {"run_id": ["one", "two"]}):
+                self.assertEqual(client.get(f"{path}/summary", params={**scope, **extra}).status_code, 422)
+            for method in ("POST", "PATCH", "PUT", "DELETE"):
+                self.assertEqual(client.request(method, f"{path}/summary", params=scope).status_code, 405)
+            for command in ("start", "advance", "tracking-retry", "control"):
+                self.assertEqual(client.post(f"/market/v2/{command}", json={}).status_code, 403)
+            earlier = client.get(f"{path}/summary", params={**scope, "as_of": choice["cutoff"]}).json()
+            self.assertEqual([row["step"] for row in earlier["history"]], [0])
+            self.assertEqual(earlier["history"][0]["fills"], [])
+            response = client.get(f"{path}/summary", params=scope)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            result = response.json()
+            self.assertEqual({key: result[key] for key in scope}, scope)
+            self.assertEqual((result["data_class"], result["currency"], result["research"]),
+                             ("fictional", "INR", "complete"))
+            self.assertEqual(len(result["findings"]), 15)
+            self.assertEqual(result["coverage"]["securities"], 6)
+            self.assertTrue(result["recorded_at"].endswith("+05:30"))
+            last = result["history"][-1]
+            self.assertEqual((last["cash"], last["fees"], last["equity"]),
+                             (opening["cash"], opening["fees"], opening["equity"]))
+            self.assertEqual(last["positions"][0]["shares"], 12)
+            self.assertEqual(last["fills"][0]["quantity"], 12)
+            for private in ("Fuel hedges", "evidence_quote", "source_path", "pre_decision", "claims", "unknowns",
+                            "tracking_run_id", "authorization_id", "request_hash", "Bearer", "/run/", sibling.run_id):
+                self.assertNotIn(private, response.text)
+            self.assertEqual(client.get(f"{path}/summary", params=scope).json(), result)
+
+            def forward(url, *, params, headers, **kwargs):
+                self.assertEqual(url, "http://node-red:1880/market/v2/investor/summary")
+                self.assertEqual(headers, {"Authorization": "Bearer viewer"})
+                reply = client.get(f"{path}/summary", params=params, headers=headers)
+                reply.headers["x-market-flow"] = "offline"
+                return reply
+
+            with TestClient(create_viewer_relay(), base_url="http://127.0.0.1") as browser, \
+                    patch("pathlib.Path.read_text", return_value="viewer"), \
+                    patch("agentic_trading_lab.investor_relay.httpx.get", side_effect=forward):
+                self.assertEqual(browser.get("/api/investor/summary", params=scope).json(), result)
+            self.assertEqual((last["cash"], last["fees"], last["equity"]), ("93991.00", "9.00", "99991.00"))
+            self.assertEqual(conn.execute(counts).fetchone(), before)
+            self.tracker.record.assert_not_called()
+
+    def test_investor_multi_position_view_only_shows_tracking_at_the_revealing_step(self):
+        first, second = (request_for(day, book="pair", policy="multi_position_v1") for day in (17, 18))
+        for index, request in ((0, first), (2, second)):
+            self.research(request)
+            plan = self.advance(request, index)
+            opening = self.advance(request, index + 1)
+
+        def summary(run, at):
+            params = {"experiment_id": run.experiment_id, "book_id": run.book_id,
+                      "run_id": run.run_id, "as_of": at}
+            result = self.client.get("/market/v2/investor/summary", params=params,
+                                     headers={"Authorization": "Bearer test"})
+            self.assertEqual(result.status_code, 200, result.text)
+            return result.json()
+
+        self.assertEqual(summary(first, first.cutoff.isoformat())["tracking"], [])
+        earlier = summary(second, plan["as_of"])
+        self.assertEqual(earlier["tracking"], [])
+        self.assertEqual([p["step"] for p in earlier["history"]], [2])
+        later = summary(second, opening["as_of"])
+        self.assertEqual(later["tracking"], [{"step": 3, "status": "pending"}])
+        self.assertEqual([p["step"] for p in later["history"]], [2, 3])
+        last = later["history"][-1]
+        self.assertEqual((Decimal(last["realized_pnl"]), Decimal(last["unrealized_pnl"])),
+                         (Decimal("23.64"), Decimal("16.20")))
+        self.assertEqual(Decimal(last["net_pnl"]), Decimal("-7.84"))
+        self.assertEqual(Decimal(last["equity"]), Decimal("99992.16"))
+        self.assertIsNone(earlier["history"][0]["equity"])
+        self.assertTrue(all(p["mark"] is None for p in earlier["history"][0]["positions"]))
+        self.assertEqual([p["mark"] for p in last["positions"]], [p["mark"] for p in opening["positions"]])
+        self.assertEqual(last["drawdown"], opening["drawdown"])
+        self.assertEqual([f["charges"] for f in last["fills"]], [f["charges"] for f in opening["fills"]])
+        self.assertEqual(summary(second, plan["as_of"]), earlier)
+
+    def test_investor_marks_reconcile_or_show_the_gap_without_repricing(self):
+        for index, day in enumerate((17, 18, 21)):
+            request = request_for(day)
+            self.research(request)
+            self.advance(request, index * 2)
+            self.advance(request, index * 2 + 1)
+        self.advance(request, 6)
+        self.advance(request, 7)
+
+        def point(day, at):
+            run = request_for(day)
+            params = {"experiment_id": run.experiment_id, "book_id": run.book_id,
+                      "run_id": run.run_id, "as_of": f"2026-12-{at}T09:16:00+05:30"}
+            response = self.client.get("/market/v2/investor/summary", params=params,
+                                       headers={"Authorization": "Bearer test"})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["history"][-1]
+
+        with patch("agentic_trading_lab.book_evaluation.opening_observations", side_effect=AssertionError("No quotes")):
+            sale = point(18, 18)
+            self.assertEqual([Decimal(sale[key]) for key in ("cash", "settled_cash", "unsettled", "fees",
+                                                            "realized_pnl", "unrealized_pnl", "net_pnl")],
+                             [90087, 84036, 6051, 28, 60, 0, 32])
+            blocked = point(21, 21)
+            self.assertEqual(Decimal(blocked["unrealized_pnl"]), -195)
+            self.assertEqual(Decimal(blocked["drawdown"]), 195)
+            self.assertEqual(Decimal(blocked["positions"][0]["mark"]), 250)
+            gap = point(21, 22)
+            self.assertEqual(gap["pricing"], "missing")
+            self.assertIsNone(gap["positions"][0]["mark"])
+            for key in ("equity", "unrealized_pnl", "net_pnl", "drawdown"):
+                self.assertIsNone(gap[key])
+            self.assertEqual(point(21, 21), blocked)
+
+    def test_investor_stale_status_is_frozen_and_missing_market_is_not_a_zero_return(self):
+        request = request_for().model_copy(update={"scenario": "fuel-cost-v1"})
+        receipt = request.cutoff - timedelta(seconds=120)
+        self.observe_fuel(request.cutoff - timedelta(seconds=5), receipt)
+        day = market_day(request.session)
+        missing = replace(day, history=tuple(move for move in day.history if move.series != "market"))
+        with patch("agentic_trading_lab.market_snapshot.market_day", return_value=missing):
+            self.research(request)
+        self.observe_fuel(request.cutoff - timedelta(seconds=1), request.cutoff - timedelta(seconds=1))
+        response = self.client.get(
+            "/market/v2/investor/summary", headers={"Authorization": "Bearer test"},
+            params={"experiment_id": request.experiment_id, "book_id": request.book_id,
+                    "run_id": request.run_id, "as_of": request.cutoff.isoformat()},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["history"], [])
+        self.assertIsNone(result["benchmark"])
+        fuel, currency = result["readiness"]
+        self.assertEqual((fuel["status"], fuel["last_receipt"], fuel["blocks_entry"]),
+                         ("stale", receipt.isoformat(), True))
+        self.assertEqual((currency["status"], currency["blocks_entry"]), ("unverified", False))
 
     def test_verified_export_is_read_only_and_rejects_a_changed_filing(self):
         request = request_for()
@@ -231,7 +545,7 @@ class SupervisedBookTests(unittest.TestCase):
             self.research(first)
             self.advance(first, 0)
             self.advance(first, 1)
-            reader = Mock()
+            reader = Mock(spec=ReaderPort)
             reader.read.side_effect = ConnectionError("reader unavailable")
             self.research(second, reader=reader if blocked else None)
             plan = self.advance(second, 2)
@@ -277,7 +591,7 @@ class SupervisedBookTests(unittest.TestCase):
         self.assertNotIn(("supervised_last_cutoff_timestamp_seconds", ()), empty)
         self.assertNotIn(("supervised_max_evidence_age_seconds", ()), empty)
         request = request_for(experiment="private-test-book")
-        reader = Mock()
+        reader = Mock(spec=ReaderPort)
         reader.read.side_effect = ConnectionError("example-reader-error")
         self.research(request, reader=reader)
         self.advance(request, 0)

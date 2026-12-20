@@ -46,7 +46,9 @@ def tracking(status):
 class SupervisedUITests(unittest.TestCase):
     def setUp(self):
         self.detail = investigation()
+        self.scenarios = {}
         self.gets, self.posts = [], []
+        self.replay = {"generation": 0, "next_step": 0, "control": "running", "history": []}
         self.headers = {"x-market-flow": "mock"}
         self.status = 200
         self.enterContext(patch.dict("os.environ", {"MARKET_MEMORY": "supervised"}))
@@ -62,6 +64,10 @@ class SupervisedUITests(unittest.TestCase):
 
     def get(self, url, *, params, **kwargs):
         self.check_call(kwargs)
+        if url == BASE + "replay":
+            self.gets.append(params)
+            return httpx.Response(200, headers=self.headers, request=httpx.Request("GET", url),
+                                  json={**self.replay, "scope": {**params, "calendar_version": "dec-v1"}})
         self.assertEqual(url, BASE + "status")
         self.gets.append(params)
         if self.status != 200:
@@ -73,6 +79,39 @@ class SupervisedUITests(unittest.TestCase):
         elif "export" in params:
             self.assertEqual(params, {"run_id": self.detail["run_id"], "export": "true"})
             body = {"markdown": "# Verified fictional run", "filename": "run.md"}
+        elif "readiness" in params:
+            self.assertEqual(params, {"readiness": "true"})
+            unverified = {"status": "unverified", "observed_at": None, "reason": "No verified observation."}
+            body = {
+                "recorded_at": "2026-12-19T20:00:00+00:00",
+                "scenarios": self.scenarios,
+                "rust_engine": {"available": True, "version": "0.1.0"},
+                "reader_socket": {
+                    **unverified, "configured": True,
+                    "mode": "live_llm", "route_class": "omniroute", "model": "vio/Default",
+                    "prompt_version": "r2p-specialist-v2", "live_packets": 45,
+                    "avg_latency_ms": 1800, "total_tokens": 24000,
+                },
+                "embedding_socket": {
+                    **unverified,
+                    "configured": True, "model": "vio/amazon.titan-embed-text-v2:0",
+                    "vector_version": "titan-embed-v2-1024",
+                    "registered_models": [
+                        {"vector_version": "d1-synthetic-v1", "dimensions": 3, "provider_mode": "synthetic"},
+                        {"vector_version": "titan-embed-v2-1024", "dimensions": 1024, "provider_mode": "external_model"},
+                    ],
+                },
+                "market_socket": {
+                    "upstox_analytics": {"configured": False, "status": "unconfigured",
+                                         "observed_at": None, "reason": "No token path configured."},
+                    "public_macro_and_disclosures": {**unverified, "configured": None},
+                    "authorizations_count": 1,
+                },
+                "storage": {
+                    "books": 3, "runs": 7, "documents": 15, "passages": 16,
+                    "embeddings": 14, "exports_confirmed": 2, "exports_pending": 0,
+                },
+            }
         else:
             self.assertEqual(params, {"run_id": self.detail["run_id"]})
             body = self.detail
@@ -83,7 +122,21 @@ class SupervisedUITests(unittest.TestCase):
         action = url.removeprefix(BASE)
         self.posts.append((action, json))
         body = {}
-        if action == "start":
+        if action == "replay":
+            if json["action"] == "step":
+                self.replay["next_step"] += 1
+                self.replay["history"].append({
+                    "kind": "plan", "action": "CONSIDER", "selected": "B", "snapshot_id": "abc",
+                    "decision_id": "plan", "cutoff": "2026-12-17T09:00:00+05:30",
+                    "updates": [{"available_from": "2026-12-17T03:15:00Z", "report": "Oil index 100"}],
+                })
+            else:
+                self.replay["control"] = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[json["action"]]
+                self.replay["generation"] += 1
+                if json["action"] == "cancel":
+                    self.replay["next_step"] = None
+            body = self.replay
+        elif action == "start":
             self.detail = investigation()
             self.detail.update(run_id=json["run_id"], request=json, stage="requested",
                                stages=["requested"], ready=False, research=None)
@@ -130,6 +183,36 @@ class SupervisedUITests(unittest.TestCase):
         self.click(app, "Refresh status")
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.gets[-1], {"run_id": self.detail["run_id"]})
+
+    def test_operator_selects_a_named_scenario_not_its_permissions_or_outcomes(self):
+        self.detail = None
+        app = self.open()
+        next(box for box in app.selectbox if box.label == "Additional evidence checks").select("fuel-cost-v1")
+        self.click(app, "Start run")
+        action, request = self.posts[0]
+        self.assertEqual((action, request["scenario"]), ("start", "fuel-cost-v1"))
+        self.assertNotIn("readiness", request)
+        self.assertNotIn("required", request)
+
+    @patch.dict("os.environ", MARKET_REPLAY="oil-fx.v1")
+    def test_manual_replay_needs_no_book_and_refresh_is_read_only(self):
+        self.detail = None
+        app = self.open()
+        next(box for box in app.checkbox if "currency replay" in box.label).check().run()
+        self.assertFalse(self.posts)
+        self.click(app, "Freeze 09:00 plan")
+        self.assertIn("08:45 IST", app.text[0].value)
+        self.click(app, "Pause replay")
+        self.assertFalse(any("Inspect 09:01" in button.label for button in app.button))
+        self.click(app, "Resume replay")
+        self.click(app, "Refresh status")
+        self.click(app, "Cancel replay")
+        self.assertEqual([body["action"] for route, body in self.posts if route == "replay"],
+                         ["step", "pause", "resume", "cancel"])
+        self.assertEqual([body["generation"] for _, body in self.posts], [0, 0, 1, 2])
+        self.assertFalse(any("replay" in button.label for button in app.button))
+        with patch.dict("os.environ", MARKET_MEMORY="supervised-viewer"):
+            self.assertFalse(any("currency replay" in box.label for box in self.open().checkbox))
 
     def test_paused_run_resumes_and_controls_use_the_saved_generation(self):
         self.detail["control"] = "paused"
@@ -218,6 +301,61 @@ class SupervisedUITests(unittest.TestCase):
         self.click(app, "Prepare verified Markdown")
         self.assertEqual(self.gets[-1], {"run_id": "trial-17", "export": "true"})
         self.assertEqual(len(app.get("download_button")), 1)
+        self.assertFalse(self.posts)
+
+    def test_readiness_refresh_does_not_infer_account_or_feed_health(self):
+        self.detail = None
+        for mode in ("supervised", "supervised-viewer"):
+            with self.subTest(mode=mode), patch.dict("os.environ", MARKET_MEMORY=mode):
+                start = len(self.gets)
+                app = self.open()
+                app.checkbox[0].check().run()
+                self.click(app, "Refresh status")
+                self.assertEqual(self.gets[start:], [{}, {}, {"readiness": "true"}, {}, {"readiness": "true"}])
+                self.assertFalse(self.posts)
+                self.assertTrue(any("vio/Default" in m.value for m in app.metric))
+                rows = app.table[0].value.to_dict("records")
+                statuses = {row["Source"]: row["Status"] for row in rows}
+                self.assertEqual(statuses["Upstox"], "Unconfigured")
+                for name in ("AI reader", "Embeddings", "Public macro and filings"):
+                    self.assertEqual(statuses[name], "Unverified")
+                self.assertTrue(all(row["Last observation (IST)"] == "None recorded" for row in rows))
+                self.assertIn("No token path configured.", str(rows))
+                self.assertNotIn("KYC", str(rows))
+                captions = " ".join(c.value for c in app.caption)
+                self.assertIn("Past reader activity across all runs: 45 packets", captions)
+                self.assertIn("2026-12-20 01:30 IST", captions)
+                self.assertNotIn("Mock reader", captions)
+                self.assertNotIn("No live data, broker or AI provider", captions)
+
+    @patch.dict("os.environ", {"MARKET_MEMORY": "supervised-viewer"})
+    def test_current_failure_and_frozen_optional_gap_are_distinct(self):
+        fuel = {
+            "source_id": "fuel", "adapter_version": "v1", "data_class": "fictional", "purpose": "paper",
+            "destination": "local", "securities": ["B"], "required": True, "blocks_entry": True,
+            "status": "failed", "reason": "Check failed: timeout; Last valid receipt expired",
+            "observed_at": "2026-12-19T19:59:45Z", "last_valid_receipt_at": "2026-12-19T19:58:00Z",
+            "age_seconds": 120, "max_age_seconds": 120, "freshness": "stale", "configured": True,
+            "permission": "permitted", "authentication": "not_required", "coverage": "missing",
+        }
+        self.scenarios = {"fuel-cost-v1": [fuel]}
+        self.detail["request"]["scenario"] = "fuel-cost-v1"
+        self.detail["research"]["readiness"] = [{
+            **fuel, "source_id": "currency", "required": False, "blocks_entry": False,
+            "observed_at": None, "last_valid_receipt_at": None, "age_seconds": None,
+            "freshness": "unknown", "status": "unverified", "reason": "No observation recorded",
+        }]
+        app = self.open()
+        app.checkbox[0].check().run()
+        self.assertFalse(app.exception)
+        self.assertFalse(app.error)
+        rows = [row for table in app.table for row in table.value.to_dict("records") if "Input" in row]
+        self.assertEqual([row["Effect"] for row in rows], ["Blocks new entries", "Optional gap"])
+        self.assertEqual(rows[0]["Observed (IST)"], "2026-12-20 01:29:45")
+        self.assertEqual(rows[0]["Last valid receipt (IST)"], "2026-12-20 01:28:00")
+        self.assertEqual(rows[0]["Age / limit"], "120s / 120s")
+        self.assertIn("timeout", rows[0]["Reason"])
+        self.assertEqual(rows[1]["Age / limit"], "Unknown")
         self.assertFalse(self.posts)
 
     def test_status_errors_are_sanitized_and_missing_relay_receipt_stops_the_page(self):

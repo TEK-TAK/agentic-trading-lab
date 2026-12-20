@@ -33,6 +33,7 @@ class AdvanceRequest(_Record):
 
 def _history(
     conn: psycopg.Connection, scope: tuple[str, str], *, clock: tuple[datetime, ...] | None = None,
+    until: datetime | None = None,
 ) -> list[dict]:
     is_historical = False
     if clock is None:
@@ -43,8 +44,9 @@ def _history(
         is_historical = bool(cls_row and cls_row[0] == "historical")
     rows = conn.execute("""
         SELECT step, run_id, as_of, decision_id, cash, unsettled, snapshot
-        FROM research_v1.portfolio_steps WHERE experiment_id=%s AND book_id=%s ORDER BY step
-    """, scope).fetchall()
+        FROM research_v1.portfolio_steps WHERE experiment_id=%s AND book_id=%s
+          AND (%s::timestamptz IS NULL OR as_of <= %s) ORDER BY step
+    """, (*scope, until, until)).fetchall()
     history = []
     for i, (step, run_id, at, decision_id, cash, unsettled, saved) in enumerate(rows):
         if clock is not None:
@@ -54,7 +56,7 @@ def _history(
             valid_time = at == session_cutoff_ist(day_str, "09:16" if i % 2 else "09:00")
         else:
             valid_time = i < len(CLOCK) and at == CLOCK[i]
-        if (not valid_time or step != i or saved["step"] != i
+        if (not valid_time or datetime.fromisoformat(saved["as_of"]) != at or step != i or saved["step"] != i
                 or saved["run_id"] != run_id or saved["decision_id"] != decision_id
                 or Decimal(saved["cash"]) != cash or Decimal(saved["unsettled"]) != unsettled
                 or (saved["experiment_id"], saved["book_id"]) != scope):
@@ -264,6 +266,13 @@ def advance_book(
     if required_session != request.session:
         raise IdempotencyConflictError("Step does not match the requested session.")
     with transaction(dsn if reader_dsn is None else reader_dsn, read_only=True) as conn:
+        if conn.execute(
+            "SELECT 1 FROM research_v1.connected_run_links WHERE run_id = %s",
+            (request.run_id,),
+        ).fetchone() is not None:
+            raise IdempotencyConflictError(
+                "Connected event research runs are non-executable advisories and cannot advance a paper book."
+            )
         history = _history(conn, scope) if sessions_override is None else _history(conn, scope, clock=clock)
         if step < len(history):
             return _saved_step(history, command)

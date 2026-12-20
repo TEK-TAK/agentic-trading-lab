@@ -1,0 +1,49 @@
+{
+  "data_class": "fictional",
+  "source_id": "generic-v1",
+  "calendar_version": "dec-v1",
+  "sessions": ["2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22"],
+  "records": [
+    {
+      "event_id": "g-bse", "revision": 1,
+      "published_at": "2026-12-15T02:30:00Z", "received_at": "2026-12-15T02:31:30Z", "available_from": "2026-12-15T02:32:30Z",
+      "data": {"kind": "listing", "provider_key": "B-771", "venue": "BSE", "isin": "INE000X01011",
+        "issuer_id": "Baywing", "industry": "Passenger airlines", "liquidity": 80, "cost_inr": 18,
+        "symbol": "WING", "series": "A", "valid_from": "2026-12-16", "valid_until": "2026-12-21"}
+    },
+    {
+      "event_id": "g-nse-old", "revision": 1,
+      "published_at": "2026-12-15T02:30:00Z", "received_at": "2026-12-15T02:31:30Z", "available_from": "2026-12-15T02:32:30Z",
+      "data": {"kind": "listing", "provider_key": "N-534", "venue": "NSE", "isin": "INE000X01011",
+        "issuer_id": "Baywing", "industry": "Passenger airlines", "liquidity": 120, "cost_inr": 18,
+        "symbol": "WING", "series": "EQ", "valid_from": "2026-12-16", "valid_until": "2026-12-18"}
+    },
+    {
+      "event_id": "g-nse-new", "revision": 1,
+      "published_at": "2026-12-17T10:30:00Z", "received_at": "2026-12-17T10:31:30Z", "available_from": "2026-12-17T10:32:30Z",
+      "data": {"kind": "listing", "provider_key": "N-539", "venue": "NSE", "isin": "INE000X01011",
+        "issuer_id": "Baywing", "industry": "Passenger airlines", "liquidity": 120, "cost_inr": 18,
+        "symbol": "BAYWING", "series": "EQ", "valid_from": "2026-12-18", "valid_until": null}
+    },
+    {
+      "event_id": "g-split", "revision": 1,
+      "published_at": "2026-12-16T10:30:00Z", "received_at": "2026-12-16T10:31:30Z", "available_from": "2026-12-16T10:32:30Z",
+      "data": {"kind": "split", "provider_key": "A-72", "isin": "INE000X01011", "action_id": "wing-split-17", "factor": 2, "effective_at": "2026-12-17T03:45:00Z"}
+    },
+    {
+      "event_id": "g-bar17", "revision": 1,
+      "published_at": "2026-12-17T10:00:00Z", "received_at": "2026-12-17T10:01:30Z", "available_from": "2026-12-17T10:02:30Z",
+      "data": {"kind": "candle", "provider_key": "N-534", "venue": "NSE", "isin": "INE000X01011", "session": "2026-12-17", "interval": "1d", "currency": "INR", "volume_unit": "shares", "opening_basis": "official_open", "candle_at": "2026-12-17T03:45:00Z", "opening": "250.00", "high": "255.00", "low": "246.00", "close": "253.25", "volume": 2750}
+    },
+    {
+      "event_id": "g-bar16", "revision": 1,
+      "published_at": "2026-12-16T10:00:00Z", "received_at": "2026-12-16T10:01:30Z", "available_from": "2026-12-16T10:02:30Z",
+      "data": {"kind": "candle", "provider_key": "N-534", "venue": "NSE", "isin": "INE000X01011", "session": "2026-12-16", "interval": "1d", "currency": "INR", "volume_unit": "shares", "opening_basis": "official_open", "candle_at": "2026-12-16T03:45:00Z", "opening": "500.00", "high": "506.00", "low": "498.00", "close": "504.00", "volume": 1200}
+    },
+    {
+      "event_id": "g-open", "revision": 1,
+      "published_at": "2026-12-17T03:45:00Z", "received_at": "2026-12-17T03:45:15Z", "available_from": "2026-12-17T03:45:25Z",
+      "data": {"kind": "opening", "provider_key": "N-534", "venue": "NSE", "isin": "INE000X01011", "session": "2026-12-17", "currency": "INR", "opening_basis": "official_open", "price": "250.00", "capacity": 60, "comparable": true}
+    }
+  ]
+}

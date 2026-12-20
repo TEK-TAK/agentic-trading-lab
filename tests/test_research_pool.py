@@ -82,6 +82,61 @@ class PoolBoundaryTests(unittest.TestCase):
             connect.assert_called_once_with(f"{SOCKET} application_name=pool_reader")
             connect.return_value.close.assert_called_once()
 
+    def test_readiness_is_read_only_and_configuration_is_not_delivery(self):
+        with patch.dict(os.environ, MARKET_MEMORY="", MARKET_READER="live_llm",
+                        READER_MODEL="demo/reader", EMBEDDING_MODEL="demo/vector",
+                        UPSTOX_TOKEN_FILE=__file__), \
+                patch("psycopg.connect") as connect, \
+                patch("socket.socket.connect", side_effect=AssertionError("Unexpected network request")), \
+                patch("agentic_trading_lab.db_config.read_secret", side_effect=AssertionError("Secret read")), \
+                closing(TestClient(make_app(SOCKET))) as client:
+            conn = connect.return_value
+            cursor = conn.execute.return_value
+            cursor.fetchall.return_value = []
+            def aggregate():
+                if "research_packets" in conn.execute.call_args.args[0]:
+                    return (45, 1800, 24000)
+                return (1,)
+
+            cursor.fetchone.side_effect = aggregate
+            url = f"{API}/status?readiness=true"
+            self.assertEqual(client.get(url).status_code, 401)
+            self.assertEqual(client.get(url + "&run_id=trial", headers=VIEWER).status_code, 422)
+            self.assertEqual(client.get(url + "&export=true", headers=OPERATOR).status_code, 422)
+            connect.assert_not_called()
+            for role in (VIEWER, OPERATOR):
+                response = client.get(url, headers=role)
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(__file__, response.text)
+                body = response.json()
+                self.assertEqual(body["reader_socket"]["live_packets"], 45)
+                market = body["market_socket"]
+                self.assertTrue(market["upstox_analytics"]["configured"])
+                for source in (body["reader_socket"], body["embedding_socket"],
+                               market["upstox_analytics"], market["public_macro_and_disclosures"]):
+                    self.assertEqual(source["status"], "unverified")
+                    self.assertIsNone(source["observed_at"])
+                    self.assertTrue(source["reason"])
+
+            with patch.dict(os.environ, UPSTOX_TOKEN_FILE="/not-mounted/example", READER_MODEL=__file__):
+                response = client.get(url, headers=VIEWER)
+                self.assertNotIn(__file__, response.text)
+                self.assertNotIn("/not-mounted", response.text)
+                self.assertEqual(response.json()["market_socket"]["upstox_analytics"], market["upstox_analytics"])
+            with patch.dict(os.environ, UPSTOX_TOKEN_FILE=" ", MARKET_READER="mock", EMBEDDING_MODEL=""):
+                body = client.get(url, headers=VIEWER).json()
+                for source in (body["market_socket"]["upstox_analytics"], body["reader_socket"],
+                               body["embedding_socket"]):
+                    self.assertFalse(source["configured"])
+                    self.assertEqual(source["status"], "unconfigured")
+            self.assertEqual(client.get(f"{API}/status", headers=VIEWER).json(), {"runs": []})
+            self.assertTrue(all(c.args == (f"{SOCKET} application_name=pool_reader",)
+                                for c in connect.call_args_list))
+            statements = [c.args[0].strip() for c in conn.execute.call_args_list]
+            self.assertEqual(statements.count("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"),
+                             connect.call_count)
+            self.assertTrue(all(s.startswith(("SET ", "SELECT ")) for s in statements))
+
     def test_network_and_mixed_dsn_are_not_supervised_socket_pools(self):
         for dsn in ("host=localhost", "host=/run/r2p-test,localhost", f"{SOCKET} hostaddr=127.0.0.1"):
             with self.subTest(dsn=dsn), self.assertRaises(ValueError):

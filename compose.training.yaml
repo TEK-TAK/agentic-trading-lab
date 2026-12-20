@@ -1,0 +1,28 @@
+# Opt-in isolated CPU learning experiment overlay (1 job, 2 threads, 2 GiB cap, no network, no book writes).
+services:
+  cpu-trainer:
+    profiles: ["cpu-training"]
+    image: "agentic-trading-lab-training:${R2P_TRAINING_TAG:-r2p-8.1-v1}"
+    network_mode: "none"
+    read_only: true
+    cpus: 2.0
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 128
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m
+    environment:
+      HOME: /tmp
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      TORCH_NUM_THREADS: "2"
+      TORCH_NUM_INTEROP_THREADS: "1"
+      ATL_TRAINING_MAX_JOBS: "1"
+      ATL_TRAINING_MEMORY_LIMIT_BYTES: "2147483648"
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      LANGSMITH_TRACING: "false"

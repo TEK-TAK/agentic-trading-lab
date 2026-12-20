@@ -1,0 +1,5 @@
+# Isolated offline research diagnostics extras (Task 7.5).
+# Never install in the default market or worker targets.
+optuna==5.1.0
+river==0.27.0
+shap==0.54.1

@@ -42,17 +42,22 @@ def _pool(dsn: str, role: str) -> ConnectionPool:
 
 
 class ResearchPools:
-    def __init__(self, writer_dsn: str, reader_dsn: str):
+    def __init__(self, writer_dsn: str, reader_dsn: str, replay_dsn: str | None = None):
         self.writer = _pool(writer_dsn, "writer")
         self.reader = _pool(reader_dsn, "reader")
+        self.replay = _pool(replay_dsn, "replay") if replay_dsn else None
 
     @contextmanager
     def open(self) -> Iterator[None]:
         try:
             self.writer.open(wait=True, timeout=5)
             self.reader.open(wait=True, timeout=5)
+            if self.replay is not None:
+                self.replay.open(wait=True, timeout=5)
             yield
         finally:
+            if self.replay is not None:
+                self.replay.close()
             self.reader.close()
             self.writer.close()
 

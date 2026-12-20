@@ -17,6 +17,19 @@ from psycopg.types.json import Jsonb
 
 from agentic_trading_lab.api import create_app
 from agentic_trading_lab.connected_market import ExperimentLog, create_market_app
+from agentic_trading_lab.event_journal import MarketEvent, ReplayScope, append_event, read_window
+from agentic_trading_lab.event_queue import EventQueue, WorkSpec
+from agentic_trading_lab.event_replay import ReplayControl, ReplayKey, ReplayStep, change_replay, replay_status, step_replay
+from agentic_trading_lab.event_research import (
+    ConnectedStageReceipt,
+    EventResearchRequest,
+    append_stage_receipt,
+    read_connected_receipts,
+    register_connected_run,
+)
+from agentic_trading_lab.event_scenarios import OIL_SCENARIO_ID
+from agentic_trading_lab.evidence_records import FictionalEvidence
+from agentic_trading_lab.exposure_graph import RelationshipPack, append_relationship, read_relationship_pack
 from agentic_trading_lab.fictional_market import market_day, opening_observations, review_times
 from agentic_trading_lab.market import finalize_market, market_json, review_decision, screen_market
 from agentic_trading_lab.migration_runner import MigrationError, migrate_research_database
@@ -27,6 +40,22 @@ from agentic_trading_lab.research_contracts import (
 from agentic_trading_lab.research_memory import ResearchMemory
 from agentic_trading_lab.service import PaperLedgerService
 from agentic_trading_lab.storage import PostgresLedgerStore
+
+
+READINESS_INSERT = """
+    INSERT INTO research_v1.readiness_observations (
+        source_id, adapter_version, data_class, purpose, destination, observed_at, source_ref,
+        configured, authentication, permission, last_valid_receipt_at, expected_cadence_seconds,
+        max_age_seconds, coverage, failure_category
+    ) VALUES (
+        'fixture', 'v1', 'fictional', 'paper', %(destination)s, %(observed)s, repeat('a', 64),
+        true, 'not_required', 'permitted', %(receipt)s, 60, %(age)s, %(coverage)s, %(failure)s
+    )
+"""
+OBSERVATION = {
+    "destination": "local", "observed": "2026-12-17 08:59:00+05:30",
+    "receipt": "2026-12-17 08:58:00+05:30", "age": 120, "coverage": "complete", "failure": None,
+}
 
 
 @unittest.skipUnless(os.environ.get("R2P_MIGRATION_TEST") == "1", "Needs a disposable migration cluster.")
@@ -82,7 +111,25 @@ class ResearchMigrationTests(unittest.TestCase):
                 "0003_portfolio.sql",
                 "0004_evaluation.sql",
                 "0005_historical_and_embeddings.sql",
+                "0006_readiness_observations.sql",
+                "0007_ingestion_grants.sql",
+                "0008_research_provenance.sql",
+                "0009_market_events.sql",
+                "0010_event_work.sql",
+                "0011_replay_steps.sql",
+                "0012_exposure_relationships.sql",
+                "0013_advisory_findings.sql",
+                "0014_trial_export_receipts.sql",
+                "0015_drift_reports_and_drafts.sql",
+                "0016_verified_human_reviews.sql",
+                "0017_connected_event_research.sql",
             ],
+        )
+        self.assertEqual(migrate_research_database(self.dsn), [])
+        legacy_replay_key = ReplayKey(experiment_id="demo", book_id="demo", replay_id="legacy-oil")
+        legacy_replay = step_replay(
+            self.dsn,
+            ReplayStep(experiment_id="demo", book_id="demo", replay_id="legacy-oil", action="step", generation=0, step=0),
         )
         self.assertEqual(migrate_research_database(self.dsn), [])
         self.assertEqual(api.get("/runs/original").json(), original.json())
@@ -90,14 +137,16 @@ class ResearchMigrationTests(unittest.TestCase):
         self.assertEqual(client.post("/market", json={**scope, "stage": "book"}).json(), book)
         self.assertEqual(memory.history(), history)
         self.assertEqual(memory.reopen(reviewed_id, "next"), prior_review)
+        self.assertEqual(replay_status(self.dsn, legacy_replay_key), legacy_replay)
 
     def test_drift_missing_history_and_failed_suffix(self):
         applied = migrate_research_database(self.dsn)
+        self.assertEqual(applied[-1], "0017_connected_event_research.sql")
         with TemporaryDirectory() as temp:
             root = Path(temp)
             for name in applied:
                 shutil.copy(Path("src/agentic_trading_lab/research_migrations") / name, root)
-            last = root / applied[-1]
+            last = root / "0017_connected_event_research.sql"
             contents = last.read_text()
             last.write_text(contents + "\n-- drift\n")
             with self.assertRaisesRegex(MigrationError, "history differs"):
@@ -116,6 +165,54 @@ class ResearchMigrationTests(unittest.TestCase):
         with psycopg.connect(self.dsn) as conn:
             self.assertEqual(conn.execute("SELECT to_regclass('research_v1.probe')").fetchone(), (None,))
         self.assertEqual(migrate_research_database(self.dsn), [])
+
+    def test_upgrade_removes_old_ingest_self_registration_without_grandfathering_sources(self):
+        with TemporaryDirectory() as temp:
+            for migration in Path("src/agentic_trading_lab/research_migrations").glob("000[1-6]_*.sql"):
+                shutil.copy(migration, temp)
+            migrate_research_database(self.dsn, migration_dir=Path(temp))
+        with psycopg.connect(self.dsn) as conn:
+            conn.execute("""
+                DO $$ BEGIN
+                    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='r2p_ingest') THEN
+                        CREATE ROLE r2p_ingest LOGIN NOINHERIT;
+                    END IF;
+                    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='r2p_reader') THEN
+                        CREATE ROLE r2p_reader LOGIN NOINHERIT;
+                    END IF;
+                END $$;
+                GRANT USAGE ON SCHEMA research_v1 TO r2p_ingest, r2p_reader;
+                GRANT SELECT ON research_v1.evidence_documents TO r2p_reader;
+                GRANT SELECT, INSERT ON research_v1.evidence_documents TO r2p_ingest;
+                GRANT SELECT, INSERT ON research_v1.source_authorizations TO r2p_ingest;
+                SET LOCAL ROLE r2p_ingest;
+                INSERT INTO research_v1.source_authorizations
+                    (authorization_id, source_id, data_class, permitted_uses, terms_sha256)
+                VALUES ('legacy', 'demo', 'historical', ARRAY['paper'], repeat('f',64))
+            """)
+        self.assertEqual(migrate_research_database(self.dsn), [
+            "0007_ingestion_grants.sql", "0008_research_provenance.sql", "0009_market_events.sql",
+            "0010_event_work.sql", "0011_replay_steps.sql", "0012_exposure_relationships.sql",
+            "0013_advisory_findings.sql", "0014_trial_export_receipts.sql",
+            "0015_drift_reports_and_drafts.sql", "0016_verified_human_reviews.sql",
+            "0017_connected_event_research.sql",
+        ])
+        with psycopg.connect(self.dsn) as conn:
+            for role, can_append in (("r2p_ingest", True), ("r2p_reader", False)):
+                self.assertEqual(conn.execute("""
+                    SELECT has_table_privilege(%(role)s, 'research_v1.market_events', 'SELECT'),
+                           has_table_privilege(%(role)s, 'research_v1.market_events', 'INSERT'),
+                           has_table_privilege(%(role)s, 'research_v1.event_work', 'SELECT'),
+                           has_column_privilege(%(role)s, 'research_v1.event_work', 'state', 'UPDATE')
+                """, {"role": role}).fetchone(), (True, can_append, True, can_append))
+            conn.execute("SET LOCAL ROLE r2p_ingest")
+            self.assertEqual(conn.execute("SELECT authorization_id FROM research_v1.source_authorizations").fetchall(),
+                             [("legacy",)])
+            for table in ("ingestion_grants", "ingestion_revocations"):
+                self.assertEqual(conn.execute(sql.SQL("SELECT * FROM research_v1.{}").format(
+                    sql.Identifier(table))).fetchall(), [])
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                conn.execute("INSERT INTO research_v1.source_authorizations DEFAULT VALUES")
 
     def test_evidence_requires_explicit_scope_and_cannot_be_rewritten(self):
         migrate_research_database(self.dsn)
@@ -150,8 +247,41 @@ class ResearchMigrationTests(unittest.TestCase):
                         conn.transaction():
                     conn.execute(statement)
 
-    def test_same_decision_in_distinct_scopes_cannot_share_steps_or_exports(self):
+    def test_readiness_observations_are_scoped_dated_and_append_only(self):
         migrate_research_database(self.dsn)
+        with psycopg.connect(self.dsn) as conn:
+            conn.execute(READINESS_INSERT, OBSERVATION)
+            conn.execute(READINESS_INSERT, {**OBSERVATION, "destination": "offline-reader"})
+            conn.execute(READINESS_INSERT, {
+                **OBSERVATION, "observed": "2026-12-17 09:00:00+05:30", "coverage": "missing", "failure": "timeout",
+            })
+            with self.assertRaises(psycopg.errors.UniqueViolation), conn.transaction():
+                conn.execute(READINESS_INSERT, {**OBSERVATION, "observed": "2026-12-17 03:29:00+00"})
+            for change in ({"receipt": "2026-12-17 09:01:00+05:30"}, {"receipt": None}, {"age": 0},
+                           {"failure": "raw exception text"}, {"coverage": "ready"}, {"observed": "infinity"}):
+                with self.subTest(change=change), self.assertRaises(psycopg.errors.CheckViolation), conn.transaction():
+                    conn.execute(READINESS_INSERT, {**OBSERVATION, "destination": "invalid", **change})
+            for statement in (
+                "UPDATE research_v1.readiness_observations SET permission='denied'",
+                "DELETE FROM research_v1.readiness_observations",
+                "TRUNCATE research_v1.readiness_observations",
+            ):
+                with self.subTest(statement=statement), self.assertRaisesRegex(
+                    psycopg.errors.ObjectNotInPrerequisiteState, "append-only"
+                ), conn.transaction():
+                    conn.execute(statement)
+            self.assertEqual(conn.execute("""
+                SELECT coverage, failure_category FROM research_v1.readiness_observations
+                WHERE destination='local' ORDER BY observed_at
+            """).fetchall(), [("complete", None), ("missing", "timeout")])
+
+    def test_same_decision_in_distinct_scopes_cannot_share_steps_or_exports(self):
+        # Create actual pre-readiness decisions and a tracking receipt before applying the suffix.
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            for migration in Path("src/agentic_trading_lab/research_migrations").glob("000[1-5]_*.sql"):
+                shutil.copy(migration, root)
+            self.assertEqual(len(migrate_research_database(self.dsn, migration_dir=root)), 5)
         day = market_day("2026-12-17")
         screen = screen_market(day)
         decision = finalize_market(screen)
@@ -218,6 +348,102 @@ class ResearchMigrationTests(unittest.TestCase):
             with self.assertRaises(psycopg.errors.ForeignKeyViolation), conn.transaction():
                 conn.execute(insert, ("b", "main", *params[2:-1], Jsonb(sibling)))
             self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.portfolio_steps").fetchone(), (3,))
+            conn.execute("""
+                INSERT INTO research_v1.export_receipts
+                    (experiment_id, book_id, export_id, payload_hash, status, tracking_run_id)
+                VALUES (%s, %s, %s, %s, 'confirmed', 'fixture-tracking')
+            """, (*scope, export.export_id, export.digest()))
+            receipts = """
+                SELECT d.experiment_id, d.book_id, d.receipt::text, to_jsonb(r)::text
+                FROM research_v1.decisions d
+                LEFT JOIN research_v1.pending_exports p USING (experiment_id, book_id, decision_id)
+                LEFT JOIN research_v1.export_receipts r USING (experiment_id, book_id, export_id)
+                ORDER BY d.experiment_id, d.book_id
+            """
+            before = conn.execute(receipts).fetchall()
+            self.assertEqual(len(before), 3)
+            self.assertIn("fixture-tracking", before[-1][-1])
+
+        self.assertEqual(migrate_research_database(self.dsn), [
+            "0006_readiness_observations.sql", "0007_ingestion_grants.sql", "0008_research_provenance.sql",
+            "0009_market_events.sql", "0010_event_work.sql", "0011_replay_steps.sql",
+            "0012_exposure_relationships.sql", "0013_advisory_findings.sql", "0014_trial_export_receipts.sql",
+            "0015_drift_reports_and_drafts.sql", "0016_verified_human_reviews.sql",
+            "0017_connected_event_research.sql",
+        ])
+        self.assertEqual(migrate_research_database(self.dsn), [])
+        with psycopg.connect(self.dsn) as conn:
+            self.assertEqual(conn.execute(receipts).fetchall(), before)
+            self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.readiness_observations").fetchone(), (0,))
+
+    def test_connected_event_research_upgrade_and_append_only_triggers(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            for migration in sorted(Path("src/agentic_trading_lab/research_migrations").glob("00[01][0-9]_*.sql")):
+                if migration.name != "0017_connected_event_research.sql":
+                    shutil.copy(migration, root)
+            self.assertEqual(len(migrate_research_database(self.dsn, migration_dir=root)), 16)
+
+        replay_key = ReplayKey(experiment_id="demo", book_id="demo", replay_id="pre-0017-oil")
+        before_replay = step_replay(
+            self.dsn,
+            ReplayStep(experiment_id="demo", book_id="demo", replay_id="pre-0017-oil", action="step", generation=0, step=0),
+        )
+        with psycopg.connect(self.dsn) as conn:
+            before_replay_rows = conn.execute(
+                "SELECT scope_id, step, receipt::text, decision::text FROM research_v1.replay_steps ORDER BY scope_id, step"
+            ).fetchall()
+
+        self.assertEqual(migrate_research_database(self.dsn), ["0017_connected_event_research.sql"])
+        self.assertEqual(migrate_research_database(self.dsn), [])
+        self.assertEqual(replay_status(self.dsn, replay_key), before_replay)
+
+        connected_req = EventResearchRequest(
+            version="r2p.v1",
+            request=ResearchRunRequest(
+                version="r2p.v1",
+                experiment_id="conn-mig",
+                book_id="paper",
+                run_id="conn-mig-17",
+                market="BOTH",
+                session="2026-12-17",
+                horizon="next_session",
+                batch_id="candidate-market-17",
+                policy_version="fictional-long-only-v1",
+            ),
+            event_scenario_id=OIL_SCENARIO_ID,
+            window=0,
+        )
+        _, _, status = register_connected_run(self.dsn, connected_req)
+        self.assertEqual(status, "admitted")
+
+        with psycopg.connect(self.dsn) as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT scope_id, step, receipt::text, decision::text FROM research_v1.replay_steps ORDER BY scope_id, step"
+                ).fetchall(),
+                before_replay_rows,
+            )
+            for statement in (
+                "UPDATE research_v1.connected_run_links SET run_id = run_id",
+                "DELETE FROM research_v1.connected_run_links",
+                "TRUNCATE research_v1.connected_run_links CASCADE",
+                "UPDATE research_v1.connected_stage_receipts SET run_id = run_id",
+                "DELETE FROM research_v1.connected_stage_receipts",
+                "TRUNCATE research_v1.connected_stage_receipts CASCADE",
+            ):
+                with self.subTest(statement=statement), self.assertRaisesRegex(
+                    psycopg.errors.ObjectNotInPrerequisiteState, "append-only"
+                ), conn.transaction():
+                    conn.execute(statement)
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM research_v1.connected_run_links").fetchone(),
+                (1,),
+            )
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM research_v1.connected_stage_receipts").fetchone(),
+                (1,),
+            )
 
     def test_historical_authorizations_embeddings_and_restricted_roles_fail_closed(self):
         migrate_research_database(self.dsn)
@@ -316,7 +542,8 @@ class ResearchMigrationTests(unittest.TestCase):
                 INSERT INTO research_v1.passage_embeddings (document_id, passage_id, vector_version, embedding)
                 VALUES (%s, 'p1', 'ext-embed-8d', '[1,0,0,0,0,0,0,0]'::public.vector)
             """, (doc_ext,))
-            for table in ("source_authorizations", "book_classes", "vector_models", "passage_embeddings"):
+            for table in ("source_authorizations", "book_classes", "vector_models", "passage_embeddings",
+                          "ingestion_grants", "ingestion_revocations"):
                 with self.subTest(table=table), self.assertRaisesRegex(
                     psycopg.errors.ObjectNotInPrerequisiteState, "append-only"
                 ), conn.transaction():
@@ -347,13 +574,179 @@ class ResearchMigrationTests(unittest.TestCase):
         )
         with psycopg.connect(role_dsn) as conn:
             conn.execute(sql_body)
+            conn.commit()
+            check_sql = (
+                Path("scripts/check-supervised-access.sql")
+                .read_text()
+                .replace("\\set ON_ERROR_STOP on\n", "")
+                .replace(
+                    "current_setting('cluster_name') <> 'r2p-supervised-test'",
+                    "current_setting('cluster_name') <> 'r2p-migration-test'",
+                )
+                .replace("current_database() <> 'postgres'", f"current_database() <> '{role_db}'")
+                .replace("current_user <> session_user", "session_user NOT IN ('www-data', current_user)")
+            )
+            for role in ("r2p_reader", "r2p_checkpoint", "r2p_tracking", "r2p_ingest", "r2p_trial", "r2p_review"):
+                opts = f"-c role={role}" + (" -c search_path=mlflow_tracking" if role == "r2p_tracking" else "")
+                with self.subTest(check_supervised_access=role), psycopg.connect(
+                    f"{role_dsn} options='{opts}'", autocommit=True
+                ) as peer_conn:
+                    peer_conn.execute(check_sql)
+
+            connected_req = EventResearchRequest(
+                version="r2p.v1",
+                request=ResearchRunRequest(
+                    version="r2p.v1",
+                    experiment_id="conn-exp",
+                    book_id="conn-book",
+                    run_id="conn-role-17",
+                    market="BOTH",
+                    session="2026-12-17",
+                    horizon="next_session",
+                    batch_id="candidate-market-17",
+                    policy_version="fictional-long-only-v1",
+                ),
+                event_scenario_id=OIL_SCENARIO_ID,
+                window=0,
+            )
+            checkpoint_role_dsn = f"{role_dsn} options='-c role=r2p_checkpoint'"
+            reader_role_dsn = f"{role_dsn} options='-c role=r2p_reader'"
+            conn_link, conn_reserved, conn_status = register_connected_run(checkpoint_role_dsn, connected_req)
+            self.assertEqual(conn_status, "admitted")
+            conn_blocked = ConnectedStageReceipt.build(
+                connected_req, stage="blocked", generation=0, blocked_reason="missing_oil_reference"
+            )
+            saved_blocked, blocked_status = append_stage_receipt(checkpoint_role_dsn, conn_blocked)
+            self.assertEqual(blocked_status, "inserted")
+            for allowed_dsn in (checkpoint_role_dsn, reader_role_dsn):
+                self.assertEqual(
+                    read_connected_receipts(
+                        allowed_dsn, experiment_id="conn-exp", book_id="conn-book", run_id="conn-role-17"
+                    ),
+                    (conn_link, (conn_reserved, saved_blocked)),
+                )
+            denied_req = EventResearchRequest(
+                version="r2p.v1",
+                request=connected_req.request.model_copy(update={"run_id": "conn-denied-reader"}),
+                event_scenario_id=OIL_SCENARIO_ID,
+                window=0,
+            )
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                register_connected_run(reader_role_dsn, denied_req)
+
+            replay = ReplayScope(experiment_id="trial", book_id="sample", replay_id="test", calendar_version="dec-v1")
+            evidence = FictionalEvidence.model_validate_json(
+                Path("fixtures/research-to-paper/evidence-v1.json").read_bytes()
+            ).records[0]
+            event = MarketEvent(version="market-event.v1", data_class="fictional", observed_at=evidence.published_at,
+                                affected_ids=("B",), payload=evidence)
             with conn.transaction():
                 conn.execute("SET LOCAL ROLE r2p_ingest")
-                conn.execute("""
-                    INSERT INTO research_v1.source_authorizations
-                        (authorization_id, source_id, data_class, permitted_uses, terms_sha256)
-                    VALUES ('ingest-auth', 'upstox', 'historical', ARRAY['paper'], repeat('f', 64))
-                """)
+                conn.execute(READINESS_INSERT, OBSERVATION)
+                self.assertEqual(append_event(conn, replay, event).status, "inserted")
+                self.assertEqual(append_event(conn, replay, event).status, "duplicate")
+                rel = RelationshipPack.model_validate_json(
+                    Path("fixtures/research-to-paper/exposure-relationships-v1.json").read_bytes()
+                ).relationships[0]
+                self.assertEqual(append_relationship(conn, replay, rel).status, "inserted")
+                self.assertEqual(append_relationship(conn, replay, rel).status, "duplicate")
+                for table in ("source_authorizations", "ingestion_grants", "ingestion_revocations"):
+                    conn.execute(sql.SQL("SELECT * FROM research_v1.{} LIMIT 0").format(sql.Identifier(table)))
+                    with self.subTest(table=table), self.assertRaises(psycopg.errors.InsufficientPrivilege), \
+                            conn.transaction():
+                        conn.execute(sql.SQL("INSERT INTO research_v1.{} DEFAULT VALUES").format(sql.Identifier(table)))
+            with conn.transaction():
+                conn.execute("SET LOCAL ROLE r2p_reader")
+                self.assertEqual(read_window(conn, replay, evidence.available_from + timedelta(seconds=1)).history,
+                                 (event,))
+                self.assertEqual(read_relationship_pack(conn, replay, rel.available_from + timedelta(seconds=1)).relationships,
+                                 (rel,))
+                self.assertEqual(conn.execute(
+                    "SELECT source_id FROM research_v1.readiness_observations"
+                ).fetchall(), [("fixture",)])
+            queue = EventQueue(f"{role_dsn} options='-c role=r2p_ingest'", replay)
+            spec = WorkSpec(cutoff=evidence.available_from + timedelta(seconds=1), kind="impact", rule_version="v1")
+            job = queue.submit(event, spec)
+            saved = queue.finish(queue.claim(), "fictional filing")
+            reader = EventQueue(f"{role_dsn} options='-c role=r2p_reader'", replay)
+            self.assertEqual(reader.status(job.work_id), saved)
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                reader.claim()
+            selection = {"experiment_id": "demo", "book_id": "demo", "replay_id": "oil"}
+            step = ReplayStep(**selection, action="step", generation=0, step=0)
+            saved_step = step_replay(queue.database, step)
+            self.assertEqual(replay_status(reader.database, ReplayKey(**selection)), saved_step)
+            pause = ReplayControl(**selection, action="pause", generation=0)
+            change_replay(f"{role_dsn} options='-c role=r2p_checkpoint'", pause)
+            self.assertEqual(replay_status(reader.database, pause)["control"], "paused")
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                step_replay(reader.database, step.model_copy(update={"replay_id": "denied"}))
+            for role in ("r2p_reader", "r2p_checkpoint", "r2p_tracking", "r2p_ingest", "r2p_trial", "r2p_review"):
+                with self.subTest(role=role), conn.transaction():
+                    conn.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(role)))
+                    with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                        conn.execute("UPDATE research_v1.event_work SET deadline=now()")
+                    if role != "r2p_checkpoint":
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute("INSERT INTO research_v1.replay_controls DEFAULT VALUES")
+                    if role in ("r2p_ingest", "r2p_reader", "r2p_checkpoint"):
+                        conn.execute("SELECT * FROM research_v1.advisory_assessments LIMIT 0")
+                    else:
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute("SELECT * FROM research_v1.advisory_assessments LIMIT 0")
+                    if role not in ("r2p_ingest", "r2p_checkpoint"):
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute("INSERT INTO research_v1.advisory_assessments DEFAULT VALUES")
+                    with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                        conn.execute("DELETE FROM research_v1.advisory_assessments")
+                    if role in ("r2p_ingest", "r2p_reader"):
+                        conn.execute("SELECT * FROM research_v1.market_events LIMIT 0")
+                        conn.execute("SELECT * FROM research_v1.exposure_relationships LIMIT 0")
+                    else:
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute("SELECT * FROM research_v1.market_events LIMIT 0")
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute("SELECT * FROM research_v1.exposure_relationships LIMIT 0")
+                    if role != "r2p_ingest":
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute("INSERT INTO research_v1.market_events DEFAULT VALUES")
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute("INSERT INTO research_v1.exposure_relationships DEFAULT VALUES")
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute(READINESS_INSERT, {**OBSERVATION, "destination": "forbidden"})
+                    if role != "r2p_reader":
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute("SELECT * FROM research_v1.readiness_observations")
+                    with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                        conn.execute("DELETE FROM research_v1.market_events")
+                    with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                        conn.execute("DELETE FROM research_v1.exposure_relationships")
+                    with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                        conn.execute("DELETE FROM research_v1.readiness_observations")
+                    for table, expected_rows in (("connected_run_links", 1), ("connected_stage_receipts", 2)):
+                        if role in ("r2p_checkpoint", "r2p_reader"):
+                            self.assertEqual(
+                                conn.execute(
+                                    sql.SQL("SELECT count(*) FROM research_v1.{}").format(sql.Identifier(table))
+                                ).fetchone(),
+                                (expected_rows,),
+                            )
+                        else:
+                            with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                                conn.execute(
+                                    sql.SQL("SELECT * FROM research_v1.{} LIMIT 0").format(sql.Identifier(table))
+                                )
+                        if role != "r2p_checkpoint":
+                            with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                                conn.execute(
+                                    sql.SQL("INSERT INTO research_v1.{} DEFAULT VALUES").format(sql.Identifier(table))
+                                )
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute(
+                                sql.SQL("UPDATE research_v1.{} SET run_id = run_id").format(sql.Identifier(table))
+                            )
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+                            conn.execute(sql.SQL("DELETE FROM research_v1.{}").format(sql.Identifier(table)))
             for role, forbidden in (
                 ("r2p_ingest", "INSERT INTO research_v1.books VALUES ('x','y','v1','single_exit_first')"),
                 ("r2p_ingest", "UPDATE research_v1.source_authorizations SET source_id='other'"),

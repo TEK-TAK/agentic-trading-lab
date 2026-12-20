@@ -8,6 +8,7 @@ before opening any network socket.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -22,8 +23,10 @@ import httpx
 from pydantic import Field, ValidationError as SchemaError
 
 from .db_config import read_secret
-from .research_context import Question
+from .market import market_digest
+from .research_context import Question, ResearchSource
 from .research_contracts import Identifier, ModelAudit, Text, _Record
+from .research_pool import Database, transaction
 from .specialists import Claim, Reading
 
 RouteClass = Literal["in_process", "direct_api", "litellm", "omniroute"]
@@ -49,6 +52,17 @@ _ROLE_RUBRICS: dict[str, str] = {
     "memory_cases": (
         "Review settled prior cases and counterexamples from this book. Separate reviewed lessons and open "
         "questions from factual claims."
+    ),
+    "exposure_analysis": (
+        "Assess direct and sector shock exposure pathways and disclosed fuel, currency, or commodity hedges. "
+        "Never infer currency protection from a fuel hedge or treat undisclosed hedges as zero."
+    ),
+    "governance_review": (
+        "Review promoter share pledges, ownership shifts, surveillance notices, and governance disclosures "
+        "using only frozen cutoff-eligible citations."
+    ),
+    "supply_chain": (
+        "Evaluate dated supplier and customer dependencies along indirect exposure pathways using frozen citations."
     ),
 }
 
@@ -167,20 +181,49 @@ class HttpEmbeddingAdapter:
         dimensions: int,
         provider_mode: ProviderMode = "external_model",
         api_key: str | None = None,
-        api_key_env: str = "EMBEDDING_API_KEY",
-        timeout_seconds: float = 10.0,
+        timeout_seconds: float = 20.0,
+        send_dimensions: bool = True,
         transport: httpx.BaseTransport | None = None,
     ):
-        if not 1 <= dimensions <= 4096 or timeout_seconds <= 0 or timeout_seconds > 30:
+        if not 1 <= dimensions <= 4096 or timeout_seconds <= 0 or timeout_seconds > 60:
             raise ValueError("Invalid embedding dimensions or timeout.")
+        if provider_mode != "external_model":
+            raise ReaderPermissionError("HTTP embeddings always require external_model permission.")
         self._api_base = _validate_endpoint_url(api_base)
+        endpoint = urlparse(self._api_base)
+        if endpoint.username is not None or endpoint.query or endpoint.fragment or endpoint.params:
+            raise ValueError("Embedding endpoint must not contain credentials, parameters, query or fragment.")
         self._model_id = model_id.strip()
         self._vector_version = vector_version.strip()
+        if not self._model_id or not self._vector_version:
+            raise ValueError("An embedding model and vector version are required.")
         self._dimensions = dimensions
-        self._provider_mode = provider_mode
-        self._api_key = api_key if api_key is not None else read_secret(api_key_env, required=False)
+        self._api_key = api_key
         self._timeout = timeout_seconds
+        self._send_dimensions = send_dimensions
         self._transport = transport
+
+    @classmethod
+    def from_env(cls) -> "HttpEmbeddingAdapter | None":
+        model = os.getenv("EMBEDDING_MODEL", "").strip()
+        base = os.getenv("EMBEDDING_API_BASE", "").strip()
+        if not model or not base:
+            return None
+        dims = int(os.getenv("EMBEDDING_DIMENSIONS", "1024"))
+        version = os.getenv("EMBEDDING_VECTOR_VERSION", "").strip()
+        mode = os.getenv("EMBEDDING_PROVIDER_MODE", "external_model").strip()
+        if mode != "external_model":
+            raise ReaderPermissionError("HTTP embeddings always require external_model permission.")
+        send_dims = os.getenv("EMBEDDING_SEND_DIMENSIONS", "false").strip().lower() in ("1", "true", "yes")
+        timeout_s = float(os.getenv("EMBEDDING_TIMEOUT_SECONDS", "25.0"))
+        return cls(
+            api_base=base,
+            model_id=model,
+            vector_version=version,
+            dimensions=dims,
+            timeout_seconds=timeout_s,
+            send_dimensions=send_dims,
+        )
 
     @property
     def vector_version(self) -> str:
@@ -191,24 +234,33 @@ class HttpEmbeddingAdapter:
         return self._dimensions
 
     @property
-    def provider_mode(self) -> ProviderMode:
-        return self._provider_mode
+    def provider_mode(self) -> Literal["external_model"]:
+        return "external_model"
+
+    @property
+    def destination(self) -> str:
+        return market_digest((self._api_base, self._model_id, self._vector_version, self._dimensions))
 
     def embed(self, texts: Sequence[str], *, permitted_uses: Sequence[str]) -> list[tuple[float, ...]]:
         if not texts:
             return []
-        if self._provider_mode == "external_model" and "external_model" not in permitted_uses:
+        if "external_model" not in permitted_uses:
             raise ReaderPermissionError("External embedding blocked: source lacks external_model permission.")
         if any(not t.strip() for t in texts):
             raise ValueError("Cannot embed empty text.")
-        headers = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        try:
+            key = self._api_key if self._api_key is not None else read_secret("EMBEDDING_API_KEY", required=False)
+        except OSError as exc:
+            raise ReaderPermissionError("Embedding credential unavailable.") from exc
+        if not key or not key.strip():
+            raise ReaderPermissionError("A dedicated embedding credential is required.")
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key.strip()}"}
         payload: dict[str, object] = {
             "model": self._model_id,
             "input": list(texts),
-            "dimensions": self._dimensions,
         }
+        if self._send_dimensions:
+            payload["dimensions"] = self._dimensions
         try:
             with httpx.Client(
                 base_url=self._api_base, timeout=self._timeout, transport=self._transport, trust_env=False,
@@ -262,6 +314,7 @@ class LiveLLMReader:
         send_response_format: bool = True,
         budget: TokenBudget | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        reader_dsn: Database | None = None,
     ):
         if timeout_seconds <= 0 or timeout_seconds > 90 or max_tokens_per_call <= 0:
             raise ValueError("Invalid reader timeout or max_tokens_per_call.")
@@ -271,7 +324,9 @@ class LiveLLMReader:
         self.model_id = model_id.strip()
         self.prompt_version = prompt_version.strip()
         self.route_class = route_class
-        self._api_key = api_key if api_key is not None else read_secret(api_key_env, required=False)
+        self._api_key = api_key
+        self._api_key_env = api_key_env
+        self._reader_dsn = reader_dsn
         self.temperature = temperature
         self.timeout_seconds = timeout_seconds
         self.max_tokens_per_call = max_tokens_per_call
@@ -303,7 +358,7 @@ class LiveLLMReader:
             send_response_format=send_rf,
         )
 
-    def for_run(self) -> "LiveLLMReader":
+    def for_run(self, *, reader_dsn: Database | None = None) -> "LiveLLMReader":
         """Return a reader sharing config/transport with a fresh per-run TokenBudget."""
         return LiveLLMReader(
             api_base=self.api_base,
@@ -311,6 +366,8 @@ class LiveLLMReader:
             prompt_version=self.prompt_version,
             route_class=self.route_class,
             api_key=self._api_key,
+            api_key_env=self._api_key_env,
+            reader_dsn=reader_dsn if reader_dsn is not None else self._reader_dsn,
             temperature=self.temperature,
             timeout_seconds=self.timeout_seconds,
             max_tokens_per_call=self.max_tokens_per_call,
@@ -338,12 +395,55 @@ class LiveLLMReader:
             output_tokens=max(0, output_tokens),
         )
 
+    @property
+    def destination(self) -> str:
+        return market_digest(("research-reader-v1", self.route_class, self.api_base, self.model_id))
+
+    def validate_questions(self, questions: Sequence[Question]) -> None:
+        required: set[tuple[ResearchSource, str]] = set()
+        now = datetime.now(UTC)
+        for question in questions:
+            if "external_model" not in question.permitted_uses:
+                raise ReaderPermissionError("A research input lacks external_model permission.")
+            try:
+                inputs = question.reader_inputs()
+            except PermissionError as exc:
+                raise ReaderPermissionError(str(exc)) from exc
+            for source, revision in inputs:
+                if source.expires_at is not None and source.expires_at <= now:
+                    raise ReaderPermissionError("Research source expired.")
+                if (source.data_class != question.data_class or not source.allows("paper")
+                        or not source.allows("external_model")
+                        or (source.data_class == "historical" and not source.authorization_id)):
+                    raise ReaderPermissionError("Conflicting or prohibited research source.")
+                required.add((source, revision))
+        self._check_grants(required)
+
+    def _check_grants(self, required: set[tuple[ResearchSource, str]]) -> None:
+        if self._reader_dsn is None:
+            raise ReaderPermissionError("No independent research grant registry.")
+        revisions = {revision for _, revision in required}
+        revisions.update(source.local_revision for source, _ in required if source.local_revision)
+        with transaction(self._reader_dsn, read_only=True) as conn:
+            rows = conn.execute("""
+                SELECT source_id, data_class, batch_id,
+                       CASE WHEN data_class='historical' THEN authorization_id END,
+                       revision_sha256, purpose
+                FROM research_v1.active_research_grants
+                WHERE revision_sha256 = ANY(%s::text[])
+                  AND ((purpose='external_model' AND destination=%s)
+                       OR (purpose='paper' AND destination='local'))
+            """, (list(revisions), self.destination)).fetchall()
+        grants = set(rows)
+        for source, revision in required:
+            scope = (source.source_id, source.data_class, source.batch_id, source.authorization_id)
+            if source.local_revision and (*scope, source.local_revision, "paper") not in grants:
+                raise ReaderPermissionError("Local research grant expired or revoked.")
+            if (*scope, revision, "external_model") not in grants:
+                raise ReaderPermissionError("Missing, expired or revoked reader grant for revision or destination.")
+
     async def read(self, question: Question, *, objection: str | None) -> Reading:
-        # Enforce outbound external_model permission BEFORE any budget spend or socket creation.
-        if "external_model" not in question.permitted_uses:
-            raise ReaderPermissionError(
-                f"{question.role} blocked before network I/O: frozen manifest lacks external_model permission."
-            )
+        self.validate_questions((question,))
         self.budget.reserve_request()
 
         system_prompt = (
@@ -406,8 +506,12 @@ class LiveLLMReader:
         if self.send_response_format:
             request_body["response_format"] = {"type": "json_object"}
         headers = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        try:
+            key = self._api_key if self._api_key is not None else read_secret(self._api_key_env, required=False)
+        except OSError as exc:
+            raise ReaderPermissionError("Reader credential unavailable.") from exc
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
 
         started = monotonic()
         try:

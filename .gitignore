@@ -16,3 +16,4 @@ vault/*
 /.secrets/
 /backups/
 /.coverage
+/rust/atl_core/target/

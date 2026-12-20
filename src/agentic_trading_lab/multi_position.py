@@ -85,17 +85,23 @@ class Assessment:
         return self.stt + self.exchange + self.sebi + self.stamp + self.brokerage + self.dp + self.gst
 
 
+from .rust_accel import assess_charges as _assess_charges_accel
+
+
 def _assess(schedule: Schedule, turnover: Decimal, debit_dp: bool = False) -> Assessment:
     """Per positive execution, half-up to INR for STT, paise for other components."""
-    unit = turnover / 1_000_000
-    stt = (unit * schedule.stt).quantize(Decimal(1), rounding=ROUND_HALF_UP)
-    exchange = _q2(unit * schedule.exchange)
-    sebi = _q2(unit * schedule.sebi)
-    brokerage = _q2(unit * schedule.brokerage)
-    dp = Decimal(schedule.dp_inr if debit_dp else 0)
-    gst_base = exchange + sebi + brokerage + dp
-    return Assessment(stt, exchange, sebi, _q2(unit * schedule.stamp), brokerage, dp,
-                      gst_base, _q2(gst_base * schedule.gst_percent / 100))
+    stt, exchange, sebi, stamp, brokerage, dp, gst_base, gst = _assess_charges_accel(
+        turnover,
+        schedule.stt,
+        schedule.exchange,
+        schedule.sebi,
+        schedule.stamp,
+        schedule.brokerage,
+        schedule.gst_percent,
+        schedule.dp_inr,
+        debit_dp,
+    )
+    return Assessment(stt, exchange, sebi, stamp, brokerage, dp, gst_base, gst)
 
 
 @dataclass(frozen=True)

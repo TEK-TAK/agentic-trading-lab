@@ -15,15 +15,17 @@ from psycopg.types.json import Jsonb
 
 from agentic_trading_lab import research_memory
 from agentic_trading_lab.fictional_market import opening_observations
+from agentic_trading_lab.llm_reader import LiveLLMReader, ReaderPermissionError
 from agentic_trading_lab.market import finalize_market, market_digest, market_json, review_decision
 from agentic_trading_lab.market_snapshot import FictionalMarket, read_snapshot
 from agentic_trading_lab.migration_runner import migrate_research_database
+from agentic_trading_lab.research_context import freeze_research
 from agentic_trading_lab.research_contracts import FrozenRun, ResearchRunRequest
 from agentic_trading_lab.research_memory import read_research_memory
 from agentic_trading_lab.research_runs import ResearchLog, research_run
 from agentic_trading_lab.retrieval import SYNTHETIC_VECTOR_VERSION, session_cutoff_ist
 from agentic_trading_lab.simulator import IdempotencyConflictError
-from agentic_trading_lab.specialists import MockReader
+from agentic_trading_lab.specialists import MockReader, dispatch
 
 
 def frozen(day=17, experiment="trial", book="main"):
@@ -113,10 +115,10 @@ class ScopedRetrievalTests(unittest.TestCase):
             prior = self.save_prior(conn, self.run, self.screen)
         search = research_memory._research_passages
 
-        def publish_after_search(reader, *args):
+        def publish_after_search(reader, *args, **kwargs):
             self.assertEqual(reader.execute("SHOW transaction_isolation").fetchone(), ("repeatable read",))
             self.assertEqual(reader.execute("SHOW transaction_read_only").fetchone(), ("on",))
-            matches = search(reader, *args)
+            matches = search(reader, *args, **kwargs)
             with psycopg.connect(self.dsn) as writer:
                 self.save_review(writer, self.run, prior)
             return matches
@@ -248,6 +250,39 @@ class ScopedRetrievalTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.research_packets").fetchone(), (31,))
             self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.portfolio_steps").fetchone(), (0,))
 
+    def test_reviewed_lesson_and_open_question_are_local_even_with_external_market(self):
+        with psycopg.connect(self.dsn) as conn:
+            self.document(conn, "reviewed", evidence_type="lesson", passage="Reserve check")
+            conn.execute("""
+                INSERT INTO research_v1.evidence_passages (document_id, passage_id, heading, passage)
+                SELECT document_id, 'question-1', 'Review', 'Reserve still adequate?'
+                FROM research_v1.evidence_documents WHERE revision_id='reviewed'
+            """)
+        request = self.run.request
+        snapshot = read_snapshot(request, FictionalMarket(request.session), at=request.cutoff)
+        snapshot = replace(snapshot, manifest=snapshot.manifest.model_copy(update={
+            "permitted_uses": ("paper", "external_model"),
+        }))
+        ctx = freeze_research(request, snapshot, self.dsn, query="reserve")
+        question = next(q for q in ctx.questions("company_ownership") if q.subject == "B")
+        self.assertEqual(question.permitted_uses, ("paper",))
+        self.assertEqual(question.reviewed_lessons[0].source.source_id, "reviewed")
+        self.assertEqual(question.open_questions[0].source.permitted_uses, ("paper",))
+        before = asyncio.run(dispatch(ctx, MockReader()))
+        reader = LiveLLMReader(api_base="https://fixture.invalid/v1", model_id="demo", reader_dsn=self.dsn)
+        with patch("socket.socket.connect", side_effect=AssertionError("No network")), \
+                patch.object(MockReader, "read", side_effect=AssertionError("No fallback")), \
+                patch.object(reader, "read", side_effect=AssertionError("No partial fan-out")), \
+                self.assertRaisesRegex(ReaderPermissionError, "external_model"):
+            asyncio.run(dispatch(ctx, reader))
+        for field in ("reviewed_lessons", "open_questions"):
+            forged = question.model_copy(update={"permitted_uses": ("paper", "external_model"), field: ()})
+            with self.assertRaisesRegex(ReaderPermissionError, "prohibited"):
+                asyncio.run(reader.read(forged, objection=None))
+        self.assertEqual(reader.budget.requests_used, 0)
+        self.assertEqual(asyncio.run(dispatch(ctx, MockReader())), before)
+        self.assertEqual(freeze_research(request, snapshot, self.dsn, query="reserve"), ctx)
+
     def test_book_lessons_and_confirmed_cases_are_not_ordinary_shared_notes(self):
         with psycopg.connect(self.dsn) as conn:
             self.document(conn, "case", evidence_type="settled_case", requires_settlement=True,
@@ -357,16 +392,22 @@ class ScopedRetrievalTests(unittest.TestCase):
                 )
 
         query_8d = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        row, = self.lookup(query="unrelated", vector=query_8d, vector_version="local-embed-8d", limit=1)
+        space = dict(vector_version="local-embed-8d", vector_model_id="approved-8d-v1")
+        row, = self.lookup(query="unrelated", vector=query_8d, **space, limit=1)
         self.assertEqual((row["revision_id"], row["text_rank"], row["vector_rank"]), ("eligible-8d", None, 1))
 
-        fused, = self.lookup(query="aviation", vector=query_8d, vector_version="local-embed-8d", limit=5)
+        fused, = self.lookup(query="aviation", vector=query_8d, **space, limit=5)
+        self.assertEqual(fused["vector_model_id"], "approved-8d-v1")
         self.assertEqual((fused["revision_id"], fused["text_rank"], fused["vector_rank"]), ("eligible-8d", 1, 1))
 
         syn, = self.lookup(query="unrelated", vector=[1.0, 0.0, 0.0], limit=5)
         self.assertEqual(syn["revision_id"], "synthetic-only")
 
         with self.assertRaisesRegex(ValueError, "8 dimensions"):
-            self.lookup(query="aviation", vector=[1.0, 0.0, 0.0], vector_version="local-embed-8d")
+            self.lookup(query="aviation", vector=[1.0, 0.0, 0.0], **space)
+        with self.assertRaisesRegex(ValueError, "registered vector space"):
+            self.lookup(query="aviation", vector=query_8d, vector_version="local-embed-8d", vector_model_id="other-8d")
+        with self.assertRaisesRegex(ValueError, "no text-only fallback"):
+            self.lookup(query="aviation", vector=None, **space)
         with self.assertRaisesRegex(ValueError, "Unknown vector_version"):
             self.lookup(query="aviation", vector=query_8d, vector_version="missing-version")

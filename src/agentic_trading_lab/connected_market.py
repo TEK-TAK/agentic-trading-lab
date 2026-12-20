@@ -189,6 +189,7 @@ def create_market_app(
     portfolio_enabled: bool = False, supervised_dsn: str | None = None,
     reader_dsn: str | None = None, reader: ReaderPort | None = None,
     retry_tracking: Callable[[str, str], dict] | None = None, viewer_token: str | None = None,
+    replay_dsn: str | None = None,
 ) -> FastAPI:
     if portfolio_enabled and (memory is None or not memory.recall):
         raise RuntimeError("Portfolio mode requires the isolated recall database.")
@@ -199,18 +200,19 @@ def create_market_app(
             raise RuntimeError("Both isolated research connections are required.")
         if reader_dsn is None:
             reader_dsn = supervised_dsn
-        pools = ResearchPools(supervised_dsn, reader_dsn)
+        pools = ResearchPools(supervised_dsn, reader_dsn, replay_dsn)
         # Direct factory tests can omit ASGI lifespan. The private deployment
         # always uses the pools and fails closed if lifespan was disabled.
         jobs = ManualRuns(pools.writer if deployed else supervised_dsn,
-                          pools.reader if deployed else reader_dsn, reader)
+                          pools.reader if deployed else reader_dsn, reader,
+                          replay_dsn=pools.replay if deployed else replay_dsn)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if jobs is None or pools is None:
             yield
             return
-        jobs.dsn, jobs.reader_dsn = pools.writer, pools.reader
+        jobs.dsn, jobs.reader_dsn, jobs.replay_dsn = pools.writer, pools.reader, pools.replay
         with pools.open():
             try:
                 yield
@@ -243,13 +245,15 @@ def create_market_app(
 
     if jobs:
         app.state.research_pools = pools
+        app.state.manual_runs = jobs
 
         @app.exception_handler(ResearchBusy)
         def research_busy(request: Request, exc: ResearchBusy) -> JSONResponse:
             return JSONResponse({"detail": "Research capacity exhausted. Retry later."}, 503,
                                 headers={"Retry-After": "1"})
 
-        install_routes(app, jobs, guard, bearer_guard(token, viewer_token, read_only=True), retry_tracking)
+        install_routes(app, jobs, guard, bearer_guard(token, viewer_token, read_only=True), retry_tracking,
+                       replay=pools.replay)
 
     @app.post("/market", dependencies=[Depends(guard)])
     def analyse(request: MarketRequest | HistoryRequest | ReopenRequest | PortfolioRequest) -> Response:
@@ -346,6 +350,10 @@ def start_private_api() -> FastAPI:
         if operator_dir.samefile(viewer_dir):
             raise RuntimeError("The operator and viewer require separate credential mounts.")
         reader_mode = os.getenv("MARKET_READER", "mock").strip()
+        replay_mode = os.getenv("MARKET_REPLAY", "off")
+        if replay_mode != "off" and (replay_mode != "oil-fx.v1" or reader_mode != "mock"):
+            raise RuntimeError("Only oil-fx.v1 with the offline reader supports replay.")
+        replay = connection_dsn("RESEARCH_V2_REPLAY") if replay_mode == "oil-fx.v1" else None
         live_reader: ReaderPort | None = None
         if reader_mode == "live_llm":
             from .llm_reader import LiveLLMReader
@@ -356,7 +364,7 @@ def start_private_api() -> FastAPI:
         return create_market_app(
             token=_rotate_token(operator_dir / "operator_token"),
             viewer_token=_rotate_token(viewer_dir / "viewer_token"),
-            supervised_dsn=writer, reader_dsn=reader, reader=live_reader,
+            supervised_dsn=writer, reader_dsn=reader, reader=live_reader, replay_dsn=replay,
         )
     token = _rotate_token(Path("/run/market/token"))
     if mode is None:

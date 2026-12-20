@@ -1,12 +1,18 @@
 """Read-only projections of committed research. Never dispatch work from a poll."""
 
+from collections.abc import Callable
+from datetime import UTC, datetime
+import os
+import re
+
 import psycopg
 
 from .market import market_digest, market_json
 from .market_snapshot import FictionalMarket, read_snapshot
 from .portfolio import CLOCK
 from .research_context import freeze_research
-from .research_contracts import ResearchRunRequest
+from .readiness import readiness_summary, scenario_checks
+from .research_contracts import SCENARIOS, ResearchRunRequest
 from .research_memory import _verified_decision
 from .research_pool import Database, transaction
 from .research_runs import ResearchLog, book_policy, read_control
@@ -50,6 +56,7 @@ def research_summary(step: ResearchStep) -> dict:
     return {
         "snapshot_hash": screen.snapshot_hash, "coverage": screen.coverage,
         "families": step.context.run.manifest.coverage.model_dump(),
+        "readiness": [readiness_summary(c) for c in step.context.run.manifest.readiness],
         "candidates": [{"code": c.candidate.security.code, "issuer": c.candidate.security.issuer,
                         "venue": c.candidate.chosen_venue} for c in screen.ranked],
         "exclusions": [{"code": c.candidate.security.code, "reasons": c.reasons} for c in screen.excluded],
@@ -105,6 +112,27 @@ def run_status(dsn: Database, run_id: str | None) -> dict | None:
             LEFT JOIN research_v1.export_receipts r USING (experiment_id, book_id, export_id)
             WHERE p.experiment_id=%s AND p.book_id=%s AND d.run_id=%s ORDER BY p.step
         """, log.key).fetchall()
+        connected_link = conn.execute(
+            """
+            SELECT event_scenario_id, link_digest
+            FROM research_v1.connected_run_links
+            WHERE experiment_id=%s AND book_id=%s AND run_id=%s
+            """,
+            log.key,
+        ).fetchone()
+        connected_stages = (
+            conn.execute(
+                """
+                SELECT window_no, stage, assessment_id
+                FROM research_v1.connected_stage_receipts
+                WHERE experiment_id=%s AND book_id=%s AND run_id=%s
+                ORDER BY window_no ASC, recorded_at ASC, receipt_id ASC
+                """,
+                log.key,
+            ).fetchall()
+            if connected_link is not None
+            else []
+        )
     step = log.restore(row)
     tracking = []
     for export_id, decision_id, review_id, score, status, tracking_id in exports:
@@ -123,15 +151,36 @@ def run_status(dsn: Database, run_id: str | None) -> dict | None:
         else "mock"
     )
     evaluation = "historical paper" if data_class == "historical" else "engineering only"
-    return {
+    ready = bool(step and (step.estimates or step.stage == "blocked"))
+    book_info = {
+        "history": [_public_step(item) for item in history],
+        "next_step": len(history) if len(history) < len(CLOCK) else None,
+    }
+    connected_summary = None
+    if connected_link is not None:
+        latest_window = max((w for w, _, _ in connected_stages), default=0)
+        win_stages = [s for w, s, _ in connected_stages if w == latest_window]
+        ready = any(s in ("published", "blocked") for s in win_stages)
+        book_info = {"history": [], "next_step": None}
+        connected_summary = {
+            "event_scenario_id": connected_link[0],
+            "link_digest": connected_link[1],
+            "latest_window": latest_window,
+            "window_stage": win_stages[-1] if win_stages else "reserved",
+            "published_windows": [w for w, s, _ in connected_stages if s == "published"],
+            "assessment_ids": [a for _, s, a in connected_stages if s == "published" and a is not None],
+        }
+    out = {
         "run_id": run_id, "request": request.model_dump(mode="json"), "stage": stages[-1], "stages": stages,
         "control": control.state, "generation": control.generation,
-        "ready": bool(step and (step.estimates or step.stage == "blocked")),
+        "ready": ready,
         "data_class": data_class, "reader": reader_mode, "evaluation": evaluation,
         "research": research_summary(step) if step else None, "tracking": tracking, "error": None,
-        "book": {"history": [_public_step(item) for item in history],
-                 "next_step": len(history) if len(history) < len(CLOCK) else None},
+        "book": book_info,
     }
+    if connected_summary is not None:
+        out["event_research"] = connected_summary
+    return out
 
 
 def verified_export(
@@ -173,9 +222,14 @@ def verified_export(
     if data_class == "fictional":
         port = market_port if market_port is not None else FictionalMarket(request.session)
         snapshot = read_snapshot(request, port, at=run.manifest.retrieved_at,
-                                 policy=book_policy(request.policy_version))
+                                 policy=book_policy(request.policy_version), readiness=run.manifest.readiness)
         verified = freeze_research(request, snapshot, reader_dsn, query="fuel currency exchange flow",
                                    vector=(1.0, 0.0, 0.0), vector_version=vector_version)
+        if all(item.source is None for item in step.context.excerpts):
+            # Pre-provenance checkpoints retain their original, local-only representation.
+            verified = verified.model_copy(update={
+                "excerpts": tuple(item.model_copy(update={"source": None}) for item in verified.excerpts),
+            })
         if verified != step.context:
             raise IdempotencyConflictError("Source verification failed. No export was prepared.")
     elif market_port is not None:
@@ -219,3 +273,109 @@ def verified_export(
             lines.append(f"- `{ref.ref}` revision `{ref.revision_id}` at {ref.available_from.isoformat()} "
                          f"(`{ref.source_hash}`)")
     return {"filename": f"research-{request.digest()[:16]}.md", "markdown": "\n".join(lines) + "\n"}
+
+
+def _configuration_status(configured: bool | None, reason: str) -> dict:
+    return {
+        "configured": configured,
+        "status": "unconfigured" if configured is False else "unverified",
+        "observed_at": None,
+        "reason": reason,
+    }
+
+
+def _configuration_label(name: str, default: str) -> str:
+    """Display identifiers, including provider/model pairs, but not URLs or file paths."""
+    value = os.getenv(name, "").strip() or default
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9._:-]{0,127})?", value):
+        return value
+    return "redacted"
+
+
+def system_readiness(dsn: Database, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> dict:
+    """Describe configuration and stored totals, without probing external services."""
+    from .rust_accel import RUST_ACCEL_AVAILABLE, RUST_ACCEL_VERSION
+
+    at = clock()
+    with transaction(dsn, read_only=True) as conn:
+        scenarios = {
+            name: [readiness_summary(check) for check in scenario_checks(conn, name, at)]
+            for name in SCENARIOS
+        }
+        books_count, = conn.execute("SELECT count(*) FROM research_v1.books").fetchone()
+        runs_count, = conn.execute("SELECT count(*) FROM research_v1.runs").fetchone()
+        docs_count, = conn.execute("SELECT count(*) FROM research_v1.evidence_documents").fetchone()
+        passages_count, = conn.execute("SELECT count(*) FROM research_v1.evidence_passages").fetchone()
+        embeddings_count, = conn.execute("SELECT count(*) FROM research_v1.passage_embeddings").fetchone()
+        auths_count, = conn.execute("SELECT count(*) FROM research_v1.source_authorizations").fetchone()
+        vector_models = [
+            {"vector_version": v, "dimensions": d, "provider_mode": m}
+            for v, d, m in conn.execute(
+                "SELECT vector_version, dimensions, provider_mode FROM research_v1.vector_models ORDER BY vector_version"
+            ).fetchall()
+        ]
+        llm_row = conn.execute("""
+            SELECT count(*),
+                   COALESCE(round(avg((packet->'model_audit'->>'latency_ms')::numeric))::int, 0),
+                   COALESCE(sum((packet->'model_audit'->>'input_tokens')::bigint
+                              + (packet->'model_audit'->>'output_tokens')::bigint), 0)
+            FROM research_v1.research_packets
+            WHERE packet->'model_audit'->>'reader_mode' = 'live_llm'
+        """).fetchone()
+        exp_confirmed, = conn.execute(
+            "SELECT count(*) FROM research_v1.export_receipts WHERE status = 'confirmed'"
+        ).fetchone()
+        exp_pending, = conn.execute("""
+            SELECT count(*)
+            FROM research_v1.pending_exports p
+            LEFT JOIN research_v1.export_receipts r USING (experiment_id, book_id, export_id)
+            WHERE COALESCE(r.status, 'pending') <> 'confirmed'
+        """).fetchone()
+
+    reader_mode = _configuration_label("MARKET_READER", "mock")
+    live = reader_mode == "live_llm"
+    embedding = bool(os.getenv("EMBEDDING_MODEL", "").strip())
+    upstox = bool(os.getenv("UPSTOX_TOKEN_FILE", "").strip())
+
+    return {
+        "recorded_at": at.astimezone(UTC).isoformat(),
+        "scenarios": scenarios,
+        "rust_engine": {
+            "available": RUST_ACCEL_AVAILABLE,
+            "version": RUST_ACCEL_VERSION or "python-fallback",
+        },
+        "reader_socket": {
+            **_configuration_status(live, "No verified reader response." if live else "Live reader not selected."),
+            "mode": reader_mode,
+            "route_class": _configuration_label("READER_ROUTE_CLASS", "omniroute") if live else "in_process",
+            "model": _configuration_label("READER_MODEL", "unspecified") if live else "MockReader",
+            "prompt_version": _configuration_label("READER_PROMPT_VERSION", "r2p-specialist-v1") if live else "mock-v1",
+            "live_packets": int(llm_row[0]),
+            "avg_latency_ms": int(llm_row[1]),
+            "total_tokens": int(llm_row[2]),
+        },
+        "embedding_socket": {
+            **_configuration_status(embedding, "No verified embedding response." if embedding
+                                    else "No embedding model configured."),
+            "model": _configuration_label("EMBEDDING_MODEL", "d1-synthetic-v1"),
+            "vector_version": _configuration_label("EMBEDDING_VECTOR_VERSION", "unspecified")
+                              if embedding else "d1-synthetic-v1",
+            "registered_models": vector_models,
+        },
+        "market_socket": {
+            "upstox_analytics": _configuration_status(
+                upstox, "No verified market delivery." if upstox else "No token path configured."
+            ),
+            "public_macro_and_disclosures": _configuration_status(None, "No verified public feed delivery."),
+            "authorizations_count": int(auths_count),
+        },
+        "storage": {
+            "books": int(books_count),
+            "runs": int(runs_count),
+            "documents": int(docs_count),
+            "passages": int(passages_count),
+            "embeddings": int(embeddings_count),
+            "exports_confirmed": int(exp_confirmed),
+            "exports_pending": int(exp_pending),
+        },
+    }

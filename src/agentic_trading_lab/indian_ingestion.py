@@ -5,14 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import csv
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import io
 import json
 import math
-from pathlib import Path
 import re
 from typing import Any, Literal
 import xml.etree.ElementTree as ET
@@ -20,10 +19,9 @@ import xml.etree.ElementTree as ET
 import httpx
 import psycopg
 
-from .historical_market import merge_batch_notices, merge_batch_releases
-from .market import market_json
-from .market_observations import Release, Vintage
-from .market_snapshot import SourcePolicy, Surveillance
+from .market import market_digest, market_json
+from .market_observations import Release, Vintage, eligible_releases
+from .market_snapshot import FamilyCoverage, SourcePolicy, Surveillance
 from .research_pool import Database, transaction
 from .simulator import IdempotencyConflictError, ValidationError
 from .specialists import PurchaseDisclosure
@@ -221,6 +219,10 @@ class IngestedDocument:
     available_from: datetime
     chunks: tuple[DocumentChunk, ...]
 
+    def revision_digest(self) -> str:
+        # Bind the actual normalized passages, not just a caller-supplied upstream checksum.
+        return market_digest(asdict(self))
+
 
 @dataclass(frozen=True)
 class SurveillanceIngestResult:
@@ -236,11 +238,14 @@ class MacroObservation:
     observation_date: date
     value: Decimal | None
     unit: str
-    revision: int
+    revision: int | None
     supersedes_revision_id: str | None
     published_at: datetime | None
-    received_at: datetime
+    received_at: datetime | None
     available_from: datetime | None
+    estimated_published_at: datetime | None
+    estimated_received_at: datetime | None
+    exclusions: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -248,6 +253,34 @@ class MacroIngestResult:
     observations: tuple[MacroObservation, ...]
     releases: tuple[Release, ...]
     documents: tuple[IngestedDocument, ...]
+    imported_at: datetime
+
+    def quality_report(self, cutoff: datetime | None = None) -> dict[str, Any]:
+        """Describe import exclusions and, when requested, the exact as-of selection."""
+        selected = None
+        if cutoff is not None:
+            cutoff = _to_utc(cutoff, field_name="macro cutoff")
+            selected = {(fact.document, fact.revision) for fact in eligible_releases(self.releases, cutoff)}
+        excluded = []
+        for row in self.observations:
+            reasons = row.exclusions
+            if not reasons and cutoff is not None and selected is not None:
+                if row.available_from is None or row.available_from >= cutoff:
+                    reasons = ("at_or_after_cutoff",)
+                elif (f"{row.series_id}-{row.observation_date}", row.revision) not in selected:
+                    reasons = ("superseded",)
+            if reasons:
+                excluded.append({
+                    "provider": row.provider, "series_id": row.series_id, "observation_date": row.observation_date,
+                    "revision": row.revision, "reasons": reasons, "exploratory": bool(row.exclusions),
+                    "estimated_published_at": row.estimated_published_at, "estimated_received_at": row.estimated_received_at,
+                    "published_at": row.published_at, "received_at": row.received_at, "available_from": row.available_from,
+                })
+        return {
+            "imported_at": self.imported_at, "cutoff": cutoff, "observations": len(self.observations),
+            "verified_releases": len(self.releases), "eligible_at_cutoff": len(selected) if selected is not None else None,
+            "excluded": excluded,
+        }
 
 
 @dataclass(frozen=True)
@@ -257,6 +290,7 @@ class EmbeddingBatchSpec:
     provider_mode: Literal["local_approved", "external_model"]
     model_id: str
     embed_fn: Callable[[Sequence[str]], Sequence[Sequence[float]]]
+    destination: str | None = None
 
 
 @dataclass(frozen=True)
@@ -519,29 +553,9 @@ def _build_document(
 
 
 def _safe_parse_xbrl_xml(xml_content: str | bytes) -> dict[str, str]:
-    text = xml_content.decode("utf-8") if isinstance(xml_content, bytes) else str(xml_content)
-    upper = text.upper()
-    if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
-        raise ValidationError("DTD and XML entity declarations are forbidden in XBRL inputs.")
-    try:
-        root = ET.fromstring(text)
-    except ET.ParseError as exc:
-        raise ValidationError("Malformed or truncated XBRL XML document.") from exc
+    from .rust_accel import parse_xbrl_facts
 
-    extracted: dict[str, str] = {}
-    for elem in root.iter():
-        local_name = elem.tag.split("}", 1)[-1] if "}" in elem.tag else elem.tag
-        if list(elem):
-            continue
-        val = (elem.text or "").strip()
-        if not val:
-            continue
-        unit_ref = elem.attrib.get("unitRef", "").strip()
-        context_ref = elem.attrib.get("contextRef", "").strip()
-        key = local_name if not context_ref else f"{local_name}[{context_ref}]"
-        extracted[key] = f"{val} ({unit_ref})" if unit_ref else val
-    if not extracted:
-        raise ValidationError("XBRL XML contained no extractable fact elements.")
+    extracted, _ = parse_xbrl_facts(xml_content)
     return extracted
 
 
@@ -979,7 +993,6 @@ class ExchangeDisclosureCollector:
         records: Sequence[Mapping[str, Any]],
         *,
         received_at: datetime | None = None,
-        batch_dir: Path | str | None = None,
     ) -> SurveillanceIngestResult:
         """Collect ASM/GSM surveillance circulars into Surveillance notices + evidence documents."""
         _validate_source_policy(self.source_policy, at=self._clock(), requested_uses=("paper",))
@@ -1064,8 +1077,6 @@ class ExchangeDisclosureCollector:
                     observation_date=obs_date,
                 )
             )
-        if batch_dir is not None and notices:
-            merge_batch_notices(batch_dir, notices)
         return SurveillanceIngestResult(notices=tuple(notices), documents=tuple(docs))
 
 
@@ -1239,10 +1250,12 @@ class MacroReleaseCollector:
         requested_uses: Sequence[str] | None = None,
         emit_documents: bool = True,
         received_at: datetime | None = None,
-        batch_dir: Path | str | None = None,
     ) -> MacroIngestResult:
         uses = tuple(requested_uses) if requested_uses is not None else self.requested_uses
-        _validate_source_policy(self.source_policy, at=self._clock(), requested_uses=uses)
+        imported_at = _to_utc(self._clock(), field_name="imported_at")
+        _validate_source_policy(self.source_policy, at=imported_at, requested_uses=uses)
+        if self.declared_delay < timedelta(0):
+            raise ValidationError("declared_delay cannot be negative.")
 
         observations: list[MacroObservation] = []
         releases: list[Release] = []
@@ -1256,62 +1269,48 @@ class MacroReleaseCollector:
                 raise ValidationError(
                     f"Unsupported macro provider {provider!r}; expected one of {sorted(_APPROVED_MACRO_PROVIDERS)}."
                 )
-            if provider == "FRED":
-                provider_grants = tuple(raw.get("permitted_uses") or ())
-                if "training" in uses and "training" not in provider_grants:
-                    raise ValidationError(
-                        "FRED intermediary series rejected: training permission requested without explicit training rights."
-                    )
+            if provider == "FRED" and "training" in uses:
+                raise ValidationError("FRED intermediary series rejected: input cannot grant training rights.")
 
             series_id = _validate_identifier(str(raw.get("series_id") or ""), field_name="series_id")
             obs_date = _to_date(raw.get("observation_date"), field_name="observation_date")
             unit = str(raw.get("unit") or "").strip()
             if not unit:
                 raise ValidationError(f"Macro series {series_id} requires unit.")
-            revision = int(raw.get("revision", 1))
-            if revision < 1:
-                raise ValidationError("Macro revision must be >= 1.")
+            revision = raw.get("revision")
+            if revision is not None and (type(revision) is not int or revision < 1):
+                raise ValidationError("Macro revision must be a positive integer.")
             supersedes = raw.get("supersedes_revision_id")
             scope_level: Literal["market", "global"] = (
                 "market" if provider in _DOMESTIC_MACRO_PROVIDERS else "global"
             )
             value = _parse_nullable_macro_decimal(raw.get("value"), field_name=f"{series_id}.value")
-            rec_utc = _to_utc(received_at or raw.get("received_at") or self._clock(), field_name="received_at")
-
+            pub = raw.get("published_at")
+            rec = raw.get("received_at")
+            if rec is None:
+                rec = received_at
+            pub_utc = _to_utc(pub, field_name="published_at") if pub is not None else None
+            rec_utc = _to_utc(rec, field_name="received_at") if rec is not None else None
+            estimated_pub = raw.get("estimated_published_at")
+            estimated_rec = raw.get("estimated_received_at")
+            reasons = []
             if value is None:
-                # Missing holiday observation: preserve None explicitly, never coerce to 0 or fabricate a release.
-                pub_opt = (
-                    _to_utc(raw["published_at"], field_name="published_at")
-                    if raw.get("published_at") is not None else None
-                )
-                avail_opt = (
-                    max(pub_opt + self.declared_delay, rec_utc)
-                    if pub_opt is not None else None
-                )
-                observations.append(
-                    MacroObservation(
-                        series_id=series_id,
-                        provider=provider,
-                        scope_level=scope_level,
-                        observation_date=obs_date,
-                        value=None,
-                        unit=unit,
-                        revision=revision,
-                        supersedes_revision_id=supersedes,
-                        published_at=pub_opt,
-                        received_at=rec_utc,
-                        available_from=avail_opt,
-                    )
-                )
-                continue
-
-            if raw.get("published_at") is None:
-                raise ValidationError(
-                    f"Observed macro release {series_id} on {obs_date} requires an explicit published_at timestamp."
-                )
-            pub_utc, rec_utc, avail_utc = _stamp_times(
-                raw["published_at"], rec_utc, declared_delay=self.declared_delay
-            )
+                reasons.append("missing_value")
+            if revision is None:
+                reasons.append("unknown_vintage")
+            elif revision > 1 and not supersedes:
+                reasons.append("missing_predecessor")
+            if pub_utc is None:
+                reasons.append("estimated_publication" if estimated_pub is not None else "missing_publication")
+            if rec_utc is None:
+                reasons.append("estimated_receipt" if estimated_rec is not None else "missing_receipt")
+            if raw.get("approved", True) is not True:
+                reasons.append("not_approved")
+            avail_utc = None
+            if not reasons and pub_utc is not None and rec_utc is not None:
+                avail_utc = max(pub_utc + self.declared_delay, rec_utc)
+                if raw.get("available_from") is not None:
+                    avail_utc = max(avail_utc, _to_utc(raw["available_from"], field_name="available_from"))
             observations.append(
                 MacroObservation(
                     series_id=series_id,
@@ -1325,8 +1324,15 @@ class MacroReleaseCollector:
                     published_at=pub_utc,
                     received_at=rec_utc,
                     available_from=avail_utc,
+                    estimated_published_at=(_to_utc(estimated_pub, field_name="estimated_published_at")
+                                            if estimated_pub is not None else None),
+                    estimated_received_at=(_to_utc(estimated_rec, field_name="estimated_received_at")
+                                           if estimated_rec is not None else None),
+                    exclusions=tuple(reasons),
                 )
             )
+            if avail_utc is None or pub_utc is None or rec_utc is None or value is None or revision is None:
+                continue
 
             label = str(raw.get("title") or series_id).strip()
             summary = (
@@ -1345,7 +1351,6 @@ class MacroReleaseCollector:
                         published_at=pub_utc,
                         received_at=rec_utc,
                         available_from=avail_utc,
-                        approved=bool(raw.get("approved", True)),
                     ),
                     text=summary,
                 )
@@ -1385,19 +1390,17 @@ class MacroReleaseCollector:
                         document_sha256=sha,
                         published_at=pub_utc,
                         received_at=rec_utc,
-                        declared_delay=timedelta(0),
+                        declared_delay=avail_utc - pub_utc,
                         chunks=chunks,
                         observation_date=obs_date,
                     )
                 )
 
-        if batch_dir is not None and releases:
-            merge_batch_releases(batch_dir, releases)
-
         return MacroIngestResult(
             observations=tuple(observations),
             releases=tuple(releases),
             documents=tuple(documents),
+            imported_at=imported_at,
         )
 
     def parse_csv_series(
@@ -1412,7 +1415,7 @@ class MacroReleaseCollector:
         release_minute_utc: int = 0,
         received_at: datetime | None = None,
     ) -> MacroIngestResult:
-        """Parse two-column CSV (observation_date, value[, published_at]) preserving ND/empty as None."""
+        """Keep missing dates exploratory; a release lag is never proof of publication."""
         reader = csv.DictReader(io.StringIO(csv_text))
         if not reader.fieldnames or "observation_date" not in reader.fieldnames or "value" not in reader.fieldnames:
             raise ValidationError("Macro CSV requires 'observation_date' and 'value' columns.")
@@ -1423,23 +1426,26 @@ class MacroReleaseCollector:
             raw_val = row.get("value")
             parsed_val = _parse_nullable_macro_decimal(raw_val, field_name=f"{series_id}.value")
             pub_raw = (row.get("published_at") or "").strip() if row.get("published_at") else ""
-            if pub_raw:
-                pub_dt: datetime | str | None = pub_raw
-            elif parsed_val is not None:
+            estimated_pub = None
+            if not pub_raw and parsed_val is not None:
                 base_day = obs_d + release_lag
-                pub_dt = datetime(
+                estimated_pub = datetime(
                     base_day.year, base_day.month, base_day.day,
                     release_hour_utc, release_minute_utc, tzinfo=UTC,
                 )
-            else:
-                pub_dt = None
+            revision = (row.get("revision") or "").strip()
             records.append({
                 "series_id": series_id,
                 "provider": provider,
                 "observation_date": obs_d,
                 "value": parsed_val,
                 "unit": unit,
-                "published_at": pub_dt,
+                "revision": int(revision) if revision else None,
+                "supersedes_revision_id": (row.get("supersedes_revision_id") or "").strip() or None,
+                "published_at": pub_raw or None,
+                "estimated_published_at": estimated_pub,
+                "received_at": (row.get("received_at") or "").strip() or None,
+                "available_from": (row.get("available_from") or "").strip() or None,
             })
         return self.collect_releases(records, received_at=received_at)
 
@@ -1483,8 +1489,58 @@ def _writer_tx(target: Database | psycopg.Connection):
             yield conn
 
 
+def registered_policy(
+    conn: psycopg.Connection, *, authorization_id: str, source_id: str, batch_id: str,
+    coverage: FamilyCoverage, universe: str, at: datetime,
+) -> tuple[SourcePolicy, str]:
+    row = conn.execute("""
+        SELECT data_class, permitted_uses, prohibited_uses, expires_at, terms_sha256
+        FROM research_v1.source_authorizations
+        WHERE authorization_id=%s AND source_id=%s AND recorded_at <= %s
+    """, (authorization_id, source_id, at)).fetchone()
+    if row is None:
+        raise ValidationError("Missing independently recorded source authorization.")
+    data_class, permitted, prohibited, expires, terms = row
+    policy = SourcePolicy(
+        source_id=source_id, batch_id=batch_id, authorization_id=authorization_id, data_class=data_class,
+        coverage=coverage, universe=universe, permitted_uses=tuple(permitted),
+        prohibited_uses=tuple(prohibited), expires_at=expires,
+    )
+    _validate_source_policy(policy, at=at)
+    return policy, terms
+
+
+def require_ingestion_grants(
+    conn: psycopg.Connection, policy: SourcePolicy, terms_sha256: str, *, at: datetime,
+    revisions: set[str] | None = None, destination: str | None = None,
+) -> None:
+    """Check owner records for the whole operation before calling any adapter."""
+    uses = ("paper", "external_model") if destination is not None else ("paper",)
+    _validate_source_policy(policy, at=at, requested_uses=uses)
+    registered, terms = registered_policy(
+        conn, authorization_id=policy.authorization_id or "", source_id=policy.source_id,
+        batch_id=policy.batch_id, coverage=policy.coverage, universe=policy.universe, at=at,
+    )
+    if registered != policy or terms != _validate_digest(terms_sha256, field_name="terms_sha256"):
+        raise ValidationError("Source policy or terms conflict with the recorded authorization.")
+    for purpose in uses:
+        target = "local" if purpose == "paper" else destination
+        rows = conn.execute("""
+            SELECT g.revision_sha256
+            FROM research_v1.ingestion_grants g
+            WHERE g.authorization_id=%s AND g.batch_id=%s AND g.purpose=%s AND g.destination=%s
+              AND g.granted_at <= %s AND (g.expires_at IS NULL OR g.expires_at > %s)
+              AND NOT EXISTS (
+                  SELECT 1 FROM research_v1.ingestion_revocations r
+                  WHERE r.grant_id=g.grant_id AND r.revoked_at <= %s
+              )
+        """, (policy.authorization_id, policy.batch_id, purpose, target, at, at, at)).fetchall()
+        if not rows or (revisions is not None and not revisions.issubset({row[0] for row in rows})):
+            raise ValidationError(f"Missing, expired or revoked {purpose} grant for this batch, revision or destination.")
+
+
 class ResearchEvidenceWriter:
-    """Idempotent atomic PostgreSQL writer for research_v1 authorizations, documents, passages, and embeddings."""
+    """Write authorized documents, passages and embeddings, never source permissions."""
 
     def __init__(self, dsn: Database | psycopg.Connection) -> None:
         self.dsn = dsn
@@ -1505,16 +1561,34 @@ class ResearchEvidenceWriter:
         _validate_source_policy(source_policy, at=check_at, requested_uses=required_uses)
 
         auth_id = _validate_identifier(source_policy.authorization_id or "", field_name="authorization_id")
-        source_id = _validate_identifier(source_policy.source_id, field_name="source_id")
+        _validate_identifier(source_policy.source_id, field_name="source_id")
         terms_digest = _validate_digest(terms_sha256, field_name="terms_sha256")
 
+        documents = tuple(documents)
+        passage_keys: set[tuple[str, str]] = set()
         for doc in documents:
-            if doc.authorization_id != auth_id or doc.batch_id != source_policy.batch_id:
+            if (doc.authorization_id != auth_id or doc.batch_id != source_policy.batch_id
+                    or doc.data_class != source_policy.data_class):
                 raise ValidationError(
                     f"Document {doc.revision_id} authorization_id or batch_id does not match source_policy."
                 )
             if doc.available_from < max(doc.published_at, doc.received_at):
                 raise ValidationError(f"Document {doc.revision_id} available_from precedes published_at/received_at.")
+            for chunk in doc.chunks:
+                key = (doc.revision_id, chunk.passage_id)
+                if key in passage_keys:
+                    raise ValidationError("Ambiguous duplicate revision and passage in ingestion batch.")
+                passage_keys.add(key)
+
+        destination = None
+        if embedding_spec is not None and embedding_spec.provider_mode == "external_model":
+            destination = _validate_digest(embedding_spec.destination or "", field_name="embedding destination")
+        revisions = {doc.revision_digest() for doc in documents}
+        with _writer_tx(self.dsn) as conn:
+            require_ingestion_grants(conn, source_policy, terms_digest, at=check_at,
+                                     revisions=revisions, destination=destination)
+            if embedding_spec is not None:
+                self._check_vector_model(conn, embedding_spec, allow_missing=True)
 
         precomputed_vectors: dict[tuple[str, str], str] = {}
         if embedding_spec is not None:
@@ -1544,7 +1618,8 @@ class ResearchEvidenceWriter:
         inserted_embeddings = 0
 
         with _writer_tx(self.dsn) as conn:
-            self._ensure_authorization(conn, source_policy, auth_id, source_id, terms_digest)
+            require_ingestion_grants(conn, source_policy, terms_digest, at=at or datetime.now(UTC),
+                                     revisions=revisions, destination=destination)
             if embedding_spec is not None:
                 self._ensure_vector_model(conn, embedding_spec)
 
@@ -1552,7 +1627,7 @@ class ResearchEvidenceWriter:
                 existing = conn.execute(
                     """
                     SELECT document_id, document_sha256, evidence_id, issuer_id,
-                           scope_level, granularity, supersedes_revision_id
+                           scope_level, granularity, supersedes_revision_id, authorization_id, ingestion_revision_sha256
                     FROM research_v1.evidence_documents
                     WHERE batch_id = %s
                       AND experiment_id IS NOT DISTINCT FROM %s
@@ -1563,9 +1638,12 @@ class ResearchEvidenceWriter:
                 ).fetchone()
 
                 if existing is not None:
-                    doc_id, saved_sha, saved_ev, saved_issuer, saved_scope_lvl, saved_gran, saved_sup = existing
+                    (doc_id, saved_sha, saved_ev, saved_issuer, saved_scope_lvl, saved_gran,
+                     saved_sup, saved_auth, saved_revision) = existing
                     if (
-                        str(saved_sha).strip() != doc.document_sha256
+                        saved_auth != auth_id
+                        or saved_revision != doc.revision_digest()
+                        or str(saved_sha).strip() != doc.document_sha256
                         or saved_ev != doc.evidence_id
                         or saved_issuer != doc.issuer_id
                         or saved_scope_lvl != doc.scope_level
@@ -1612,14 +1690,14 @@ class ResearchEvidenceWriter:
                             issuer_id, trading_horizon, scope_level, granularity, source_path,
                             title, document_sha256, publication_status, access_roles,
                             observation_date, published_at, received_at, available_from,
-                            requires_settlement, settlement_status, settled_at
+                            requires_settlement, settlement_status, settled_at, ingestion_revision_sha256
                         ) VALUES (
                             %s, %s, %s, %s, %s, %s,
                             %s, %s, %s, %s,
                             %s, %s, %s, %s, %s,
                             %s, %s, %s, %s,
                             %s, %s, %s, %s,
-                            false, NULL, NULL
+                            false, NULL, NULL, %s
                         )
                         RETURNING document_id
                         """,
@@ -1647,6 +1725,7 @@ class ResearchEvidenceWriter:
                             doc.published_at,
                             doc.received_at,
                             doc.available_from,
+                            doc.revision_digest(),
                         ),
                     ).fetchone()
                     doc_id = row[0]
@@ -1693,63 +1772,6 @@ class ResearchEvidenceWriter:
         )
 
     @staticmethod
-    def _ensure_authorization(
-        conn: psycopg.Connection,
-        policy: SourcePolicy,
-        auth_id: str,
-        source_id: str,
-        terms_digest: str,
-    ) -> None:
-        conn.execute(
-            """
-            INSERT INTO research_v1.source_authorizations (
-                authorization_id, source_id, data_class, permitted_uses,
-                prohibited_uses, expires_at, terms_sha256
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (authorization_id) DO NOTHING
-            """,
-            (
-                auth_id,
-                source_id,
-                policy.data_class,
-                list(policy.permitted_uses),
-                list(policy.prohibited_uses),
-                policy.expires_at,
-                terms_digest,
-            ),
-        )
-        saved = conn.execute(
-            """
-            SELECT source_id, data_class, permitted_uses, prohibited_uses, expires_at, terms_sha256
-            FROM research_v1.source_authorizations
-            WHERE authorization_id = %s
-            """,
-            (auth_id,),
-        ).fetchone()
-        if saved is None:
-            raise ValidationError(f"Failed to verify source_authorization {auth_id}.")
-        saved_src, saved_cls, saved_perm, saved_proh, saved_exp, saved_terms = saved
-        exp_match = (
-            (saved_exp is None and policy.expires_at is None)
-            or (
-                saved_exp is not None
-                and policy.expires_at is not None
-                and saved_exp.astimezone(UTC) == policy.expires_at.astimezone(UTC)
-            )
-        )
-        if (
-            saved_src != source_id
-            or saved_cls != policy.data_class
-            or tuple(saved_perm) != tuple(policy.permitted_uses)
-            or tuple(saved_proh) != tuple(policy.prohibited_uses)
-            or not exp_match
-            or str(saved_terms).strip() != terms_digest
-        ):
-            raise IdempotencyConflictError(
-                f"Stored source_authorization {auth_id} conflicts with supplied SourcePolicy."
-            )
-
-    @staticmethod
     def _ensure_vector_model(conn: psycopg.Connection, spec: EmbeddingBatchSpec) -> None:
         conn.execute(
             """
@@ -1759,6 +1781,10 @@ class ResearchEvidenceWriter:
             """,
             (spec.vector_version, spec.dimensions, spec.provider_mode, spec.model_id),
         )
+        ResearchEvidenceWriter._check_vector_model(conn, spec, allow_missing=False)
+
+    @staticmethod
+    def _check_vector_model(conn: psycopg.Connection, spec: EmbeddingBatchSpec, *, allow_missing: bool) -> None:
         saved = conn.execute(
             """
             SELECT dimensions, provider_mode, model_id
@@ -1767,6 +1793,8 @@ class ResearchEvidenceWriter:
             """,
             (spec.vector_version,),
         ).fetchone()
+        if saved is None and allow_missing:
+            return
         if saved != (spec.dimensions, spec.provider_mode, spec.model_id):
             raise IdempotencyConflictError(
                 f"Stored vector_model {spec.vector_version} conflicts with supplied EmbeddingBatchSpec."

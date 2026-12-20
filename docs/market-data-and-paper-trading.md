@@ -147,6 +147,57 @@ normally posts on US business days at 16:15 Eastern. Recover actual release
 times and original vintages before using a series in a historical test. Until
 then use it for exploration and import tests only, not a claimed result.
 
+### Macro vintages and the quality report
+
+`ingest-market macro-csv` treats the three-column snapshot as exploratory.
+The weekday schedule and assumed delivery lag produce `estimated_published_at`
+and `estimated_received_at` only. A holiday can move the release. Neither
+estimate, the observation date, nor `imported_at` (when the collector ran)
+establishes what was known. Even with permission to read the CSV, these
+rows produce no Parquet releases, research documents, embeddings or
+training inputs. A missing value stays null; an observed zero is valid.
+
+For an independently documented vintage, use `ingest-market evidence` with
+`macro_releases` and the [required grants](#ingestion-permission-matrix).
+Supply the provider, series ID, observation date, value, unit, positive
+integer `revision`, actual `published_at` and first `received_at` with
+timezone offsets. A correction must name its `supersedes_revision_id`.
+Keep the original unchanged. The single-series CSV parser accepts these
+timing and revision columns too; its optional batch receipt must be an
+actual receipt for those rows. Do not substitute today's download time.
+The collector checks the fields and grant scope, not the truth of a
+provider's timestamps. Retain the underlying publication and receipt evidence.
+
+Both commands include `macro_quality` for macro inputs. Add, for example,
+`--macro-cutoff 2026-01-21T09:00:00+05:30` to report the latest eligible
+revision per series and date in that input. This is a report, not a storage
+filter: verified later versions are retained for subsequent sessions.
+Without a cutoff, `eligible_at_cutoff` is null. The `excluded` list shows
+the series, observation date, revision, estimated and actual times, and reasons:
+
+- `unknown_vintage`, `missing_predecessor`, `missing_value`, `not_approved`,
+  `estimated_publication`, `estimated_receipt`, `missing_publication` or
+  `missing_receipt`: exploratory only, never decision or training evidence.
+- `at_or_after_cutoff`: wait until the first cutoff strictly after the
+  latest of publication plus declared delay, first receipt and any documented
+  later `available_from`. The same timestamp gates search and market snapshots.
+- `superseded`: a newer verified revision is already eligible at this cutoff.
+
+Fictional example for a Friday 16 January observation: a Monday holiday
+delays publication until Tuesday 20 January 2026 at 21:15 UTC. The original
+arrives one minute later. A correction arrives exactly at 09:00 IST Wednesday.
+
+| Cutoff (09:00 IST) | Eligible value | Excluded verified rows |
+| --- | --- | --- |
+| Tuesday 20 January | none | Both revisions arrived too late |
+| Wednesday 21 January | 11.25 (revision 1) | Revision 2 arrived at the cutoff |
+| Thursday 22 January | 12.50 (revision 2) | Revision 1 was superseded |
+
+The later snapshot's value and a blank holiday row remain excluded on
+all three dates. Importing the file again cannot verify them. Previously
+stored batches are not rewritten; do not reuse schedule-derived batches
+as verified history.
+
 ## Build one engine with two clocks
 
 ```text
@@ -209,6 +260,437 @@ does not grant the worker access to models.
    can score a previously timestamped forecast later; they cannot demonstrate
    a timely executable quote. No order adapter is needed.
 
+#### Milestone dependencies and acceptance evidence
+
+These are proposed gates, not proven outcomes. Each requires recorded evidence.
+
+| Milestone | Depends on | Acceptance evidence |
+| --- | --- | --- |
+| M1 Fictional connected research | Dated fictional inputs | Repeat runs reproduce the same findings and source links. |
+| M2 Inventory and authorized acquisition | M1 input requirements | Inventory records coverage, gaps and permissions; a fictional trial rejects unauthorized inputs. |
+| M3 Research-only independence | M1–M2 | Research completes with the gateway and paper simulator stopped. |
+| M4 Operations and recovery | M3 | An interruption drill restores progress without missing or duplicating records. |
+| M5 AI governance (F3/F9) | M3–M4 | Review traces AI claims to sources and demonstrates rejection of unsupported claims. |
+| M6 Authorized real-data pilot | M2–M5 and explicit owner and source authorization | A bounded research run reconciles acquired records against approved scope and logs gaps. |
+| M7 Evaluation (F4–F6) | M6 and predefined metrics | A dated holdout comparison reports baseline results, errors and limitations. |
+
+#### Provider-neutral market records (fictional only)
+
+[FixtureMarket](../src/agentic_trading_lab/market_records.py) is an opt-in
+`MarketSnapshotPort` for the [Upstox-shaped JSON](../fixtures/research-to-paper/upstox-shaped-v1.json)
+and [generic JSON](../fixtures/research-to-paper/generic-v1.json) samples.
+Both use the same fictional `dec-v1` session calendar. No network, account,
+token, order or database is involved. The source policy permits local paper
+use only. These files contain no company filings or macro evidence: a full
+screen needs those fictional facts supplied separately. The small sample is
+not sufficient to rank investments.
+
+| Contract | Upstox-shaped fixture | Generic fixture | Meaning |
+| --- | --- | --- | --- |
+| Listing | `instrument_key` = `segment` + `\|` + `isin`; `trading_symbol` | `provider_key`, `venue`, `isin`, `symbol` | ISIN identifies one share class, not an issuer. Venue + ISIN identifies a listing. Keep `issuer_id`, series and symbol for `[valid_from, valid_until)`; null end means open-ended. |
+| Candle | `[timestamp, open, high, low, close, volume, optional OI]`, `unit` + `interval` | `candle_at`, named OHLC fields, `volume`, `interval` | Decimal raw INR, whole shares. `days,1` maps to `1d`; minute intervals use `m`. Session dates are IST. Daily `official_open` and intraday `interval_open` are distinct; neither becomes a fill quote. |
+| Corporate action | ISIN and fixture action metadata | Independent action key and the same ISIN | Integer new shares per old share, stable `action_id`, explicit `effective_at`. Apply a known effective split once per holding, not once per venue. |
+| Opening | `ohlc.open` plus separate confirmation of `opening_basis` | `price` with the same required confirmation | Only `official_open` in INR is accepted. `capacity` is a fictional share limit and `comparable` is explicit. A last price is not an opening. |
+
+The local evidence envelope supplies the event ID, positive revision,
+publication, receipt and availability. `window(cutoff)` keeps the latest
+revision known **strictly before** the aware cutoff. It retains the source,
+provider key, calendar version and canonical payload hash separately from
+the economic fields. Repeated deliveries of the same event revision keep
+the first receipt; changed content under that identity is a conflict.
+Missing timing, incompatible payloads, unmatched dated keys and unknown
+opening definitions quarantine the window. Inspect `quarantined` before
+requesting quotes or a screen. A missing venue history remains a gap.
+
+In the sample, Baywing is dual-listed on 17 December 2026. Its NSE symbol
+changes from WING to BAYWING on the 18th; the generic provider key changes
+too. BSE is no longer active on the 21st. The 2-for-1 split changes raw
+NSE opens of INR 500 and 250 to comparable opens of INR 250 and 250.
+
+**Unresolved for real data:** the envelope, symbol history, issuer mapping,
+cost, liquidity, split identifier, effective time, quote definition and
+capacity are fixture evidence, not claims about an upstream response.
+The request shapes below have been checked against documentation, not
+against actual instrument files, live data, or reference prices.
+Only integer forward splits are modeled here; dividends, reverse splits,
+ISIN replacements and fractional entitlements are not inferred.
+
+#### Market feature dictionary: `market-features.v1`
+
+These are **descriptions of the fictional sample**, not forecasts, orders or
+changes to the scanner. Call [market_features](../src/agentic_trading_lab/market_features.py)
+on an admitted fictional paper snapshot. Python selects the sample and
+aligns dates. DuckDB aggregates the five daily observations in memory with
+external access disabled. No operational store, network or model is needed.
+
+For example, from the checkout root in the offline research environment:
+
+```python
+import json
+from pathlib import Path
+from agentic_trading_lab.market_features import market_features
+from agentic_trading_lab.market_snapshot import FictionalMarket, read_snapshot
+from agentic_trading_lab.research_contracts import ResearchRunRequest
+
+fixture = Path("fixtures/research-to-paper/five-branch-v2.json")
+request = ResearchRunRequest.model_validate(json.loads(fixture.read_text())["request"])
+snapshot = read_snapshot(request, FictionalMarket(request.session), at=request.cutoff)
+features = market_features(snapshot)
+print(features.breadth, features.feature_id)
+```
+
+**Window and identity.** `sessions` lists the five return end dates through
+the previous trading session, not five calendar days. The short December
+calendar uses the dated fictional move tape for earlier warm-up sessions.
+Only observations known strictly before 09:00 IST on the decision day are
+eligible. Retain `version`, `lookback_sessions`, `source_id`, `batch_id`,
+`calendar_version`, `cutoff`, `universe` and `snapshot_hash` with the result.
+`feature_id` hashes the complete versioned output, including gaps and
+exclusions; it is separate from the frozen scanner receipt.
+
+**Sample.** Count each stable security `code` once at the scanner's chosen
+`venue`, not once per listing. Keep `industry` as a label. A missing eligible
+venue or fewer than five aligned returns excludes the security, with a
+reason in `exclusions`. For the chosen venue, use checked daily bars when
+supplied; never pad a short series with older moves. Six consecutive opens
+give five returns. With no bars, the bundled settled move tape provides
+returns but neither a price level nor volume. A missing filing can prevent
+an entry without removing a valid price observation from breadth.
+
+Let `r` be the settled open-to-open change in INR on the scanner's INR
+10,000 notional divided by 10,000 (before costs). For bars, use the existing
+split-adjusted opens and paise-rounded moves. `G` is the product of `1 + r`
+over the five sessions. Each benchmark uses those **same five dates**.
+
+| Field | Units and calculation |
+| --- | --- |
+| `last_open_inr` | Latest completed session's split-adjusted official open in INR, not today's fill price. |
+| `last_pct` | Latest return, `100 * r`, in percent. |
+| `momentum_5_pct` | Compounded five-session change, `100 * (G - 1)`, in percent. |
+| `volatility_5_pct` | Population standard deviation of the five daily percentage returns, not annualized. |
+| `volume_shares` | Latest completed session's share count. Multiply earlier counts by each known, effective forward split factor to compare on the same share basis. |
+| `relative_volume_5x` | Latest volume divided by the mean of the **preceding** five volumes, in multiples. A zero baseline is unknown; zero latest volume against a positive baseline is `0`. |
+| `sector_excess_5_pp`, `market_excess_5_pp` | `100 * (G - benchmark growth)` in percentage points versus the fixture's sector and market series respectively. Not RSI or an inferred industry index. |
+| `breadth` | `universe_size` counts distinct sample securities before exclusions. `advancing`, `declining` and `unchanged` count signs of `last_pct` among `eligible` rows. `advancing_pct = 100 * advancing / eligible`, unknown for an empty sample. |
+
+Missing levels, volumes or unmatched benchmarks remain `null` with reasons
+in `gaps`; a missing benchmark does not move the window or erase the stock's
+own return. In the bundled 17 December example, four of six securities have
+usable price changes: two advanced and two declined (50% advancing).
+The [hand-worked bar tests](../tests/test_market_snapshot.py) also cover a
+2-for-1 split: five prior volumes of 50 become 100 shares each, so a latest
+volume of 150 is 1.5 times normal, not three times normal.
+
+#### Fundamental, macro, ownership and event features: `fundamental-event-features.v1`
+
+Call [fundamental_event_features](../src/agentic_trading_lab/fundamental_features.py)
+on an admitted fictional paper snapshot together with an optional
+`FundamentalMacroPack` (for example
+[fundamentals-macro-v1.json](../fixtures/research-to-paper/fundamentals-macro-v1.json))
+and an optional `FictionalEvidence` or `EvidenceWindow`. Like `market-features.v1`,
+these outputs are shadow descriptions only; they never alter scanner rankings,
+risk vetoes or ledger balances, and perform zero network or operational database I/O.
+
+**Unit normalization (deterministic `Decimal` factors before DuckDB aggregation).**
+Every accepted metric records both `raw_unit` and `normalized_unit` in
+`FeatureProvenance`:
+
+| Domain | Accepted input units | Canonical unit | Rule |
+| --- | --- | --- | --- |
+| Monetary fundamentals & participant flows | `INR`, `INR_THOUSAND`, `INR_LAKH`, `INR_MILLION`, `INR_CRORE` | `INR_CRORE` | Exact scaling (`10^7 INR = 10^4 thousand = 100 lakh = 10 million = 1 crore`). Non-INR currencies fail closed to quarantine rather than applying spot FX behind the scenes. |
+| Hedges, debt/revenue shares, margins, stakes & interest rates | `pct`, `%`, `percent`, `percent_per_annum`, `bps`, `basis_points`, `ratio`, `decimal_fraction` | `pct` | `100 bps = 1 pct`; `0.45 ratio = 45 pct`. Exposure and ownership shares must lie in `[0, 100]`. Interest-rate changes are reported in `bps` (`change_1_bps`, `change_5_bps`). |
+| Currency | `INR_per_USD`, `INR/USD`, `paise_per_USD`, `paise/USD` | `INR_per_USD` | Must be strictly positive; `100 paise = 1 INR`. `change_1_pct` requires 2 observations; `change_5_pct` requires 6 observations (5 lags). |
+| Commodity | `INR_per_bbl`, `INR_thousand_per_bbl`, `USD_per_bbl`, `cents_per_bbl`, `INR_per_kl`, `INR_lakh_per_kl`, `index_points` | `INR_per_bbl`, `USD_per_bbl`, `INR_per_kl`, or `index_points` | Must be strictly positive. Mixing incompatible canonical units (such as `USD_per_bbl` and `INR_per_bbl`) inside one `series_id` quarantines the series rather than fabricating a return. |
+
+**Announcement surprises (known observations only).**
+For an issuer's latest cutoff-eligible `reported` period, if an eligible
+`reference` disclosure exists for the same `(issuer, period_end)` with
+`reference.available_from < reported.published_at` and `< cutoff`, the surprise
+uses `surprise_basis = "pre_announcement_reference"`. Any reference arriving at
+or after `reported.published_at` is quarantined (`post_announcement_reference_excluded`)
+so post-announcement estimates cannot leak into historical surprises. When no
+pre-announcement reference exists and at least two `reported` periods are
+eligible before `cutoff`, the surprise compares against the immediately
+preceding period (`surprise_basis = "prior_period"`). Both actual and baseline
+figures are normalized to `INR_CRORE` or `pct` first; a zero revenue or profit
+baseline leaves the percentage surprise `null` (`zero ... surprise baseline` in
+`gaps`) while keeping the `INR_CRORE` difference.
+
+**Provenance, cutoff revisions and missingness (`null` vs `0.0`).**
+Only verified revisions with `published_at <= received_at <= available_from < cutoff`
+and contiguous lineage `1..N` (`supersedes_revision = revision - 1`) qualify.
+Exploratory macro rows with only estimated release/receipt times, null holiday
+observations, orphan corrections and conflicting duplicate revisions are
+recorded in `quarantined`. Disputed reported series or issuer streams fail
+closed to `null` rather than silently falling back to an older period.
+Market-wide participant flows (`FII_FPI`, `DII`) remain `GLOBAL` in
+`participants` (preferring `final` over `provisional` once eligible) and are
+never attributed to an issuer's `institutional_stake_pct`. Syndicated news
+reprints fold to one story in `news_count_window`.
+
+Undisclosed exposures and stakes remain `null` with explicit `missing ...`
+entries in `gaps` — **never `0.0`**. An explicit `0` disclosure (for example,
+`Aster Air` reporting `0%` fuel hedge and `0%` promoter pledge) produces `0.0`
+with a `provenance` entry and no missingness gap. A disclosed fuel hedge (such
+as `Baywing` at `45%`) leaves `fx_hedge_pct = null` (`missing fx_hedge`) when
+currency protection is undisclosed.
+
+#### Dated exposure graph and explanation format: `exposure-graph.v1`
+
+[exposure_graph.py](../src/agentic_trading_lab/exposure_graph.py) projects
+versioned directed relationships (from a local
+[RelationshipPack](../fixtures/research-to-paper/exposure-relationships-v1.json)
+or `research_v1.exposure_relationships`) into an in-memory `networkx.MultiDiGraph`
+as of an aware `cutoff`, and explains how an `EventShock` propagates to
+sectors, companies and `HeldPosition`s via `explain_event_exposure`.
+
+**Two-clock relationship admission and bounded traversal.**
+A `RelationshipRevision` enters the active graph only when:
+1. **Knowledge time:** `published_at <= received_at <= available_from < cutoff`,
+   from a registered fictional source with contiguous revision lineage `1..N`
+   and no conflicting payload under `(source_id, event_id, revision)`.
+   Supplier links learned at or after `cutoff` remain invisible at earlier
+   cutoffs, preserving prior `report_id`s unchanged.
+2. **Effective interval:** `effective_from <= session_day` and
+   `(effective_until is None or session_day < effective_until)` in IST.
+
+Simple-path traversal starts at `factor:<factor_id>` and explores at most
+`max_hops` directed edges (default `2`). Any edge revisiting a node on the
+current path (or any structural cycle in the active graph) is recorded in
+`suppressed_cycles` rather than followed, guaranteeing termination. One-hop
+(`direct`) and two-hop sector links (`sector_channel`) appear in
+`direct_and_sector_pathways`; multi-company and `supply_chain` links appear
+separately in `indirect_pathways` (`is_indirect = true`). Shared citations
+across multiple pathways are deduplicated in `unique_evidence_refs` and bounded
+by `max` in `max_pathway_strength` so repeated paths never multiply the same
+evidence.
+
+**Explanation format (`ExposureReport` and `CompanyExposure`).**
+Every report records `calculation_version` (`exposure-graph.v1`),
+`relationship_version`, `feature_versions`, `cutoff`, `snapshot_hash`,
+`max_hops`, `shock`, `coverage`, `impacts`, `held_impacts`, `unlinked_codes`,
+`suppressed_cycles`, `quarantined`, `unknown_evidence` and
+`conflicting_evidence`. Each `CompanyExposure` separates:
+
+- **`observed` (`ObservedMovement`):** Historical settled open-to-open returns
+  (`last_pct`, `momentum_5_pct`, `sector_excess_5_pp`) from `market-features.v1`
+  prior to `cutoff`, labelled `settled_prior_sessions` (never attributed as an
+  effect of the shock).
+- **`hypothesis` (`ExposureHypothesis`):** Labelled `hypothesis_not_prediction`,
+  combining pathway sign products (`tailwind`, `headwind`, `ambiguous`, or
+  `mixed_competing` with `contrary_pathways = true` when opposing paths coexist)
+  and Task 5.2 disclosures:
+  - **Fuel/commodity cost pathways (`input_cost`):** Qualified strictly by
+    `fuel_hedge_pct` (`unhedged_zero` -> `100%` unhedged; `partially_hedged` ->
+    `100 - fuel_hedge_pct` unhedged; `null` -> `hedge_status = "unknown"` with
+    `missing fuel_hedge` in `unknowns`, never `0%`).
+  - **Currency liability pathways (`fx_liability`):** Qualified strictly by
+    `fx_hedge_pct` and `fx_debt_share_pct` (`no_fx_debt_disclosed_zero` when FX
+    debt share is `0%`; `unknown` when `fx_hedge_pct` is `null`, even if a fuel
+    hedge is disclosed).
+  - **Commodity revenue pathways (`revenue`):** Reports `revenue_exposure_pct`
+    from `commodity_revenue_share_pct` (opposing `tailwind` for an upstream
+    producer when oil rises).
+
+#### Experimental market regime, sector rotation and anomaly indicators: `market-conditions.v1`
+
+[market_conditions](../src/agentic_trading_lab/market_regimes.py) computes
+descriptive market-condition diagnostics over an admitted fictional paper
+snapshot using restricted in-memory DuckDB and Python. Every output carries
+`policy_status = "experimental_descriptive_only"` and freezes its exact
+`ConditionConfig`. **All thresholds below are experimental research heuristics
+for grouping diagnostics, shortlist prioritization and dashboard summaries —
+never executable trading rules, entry vetoes or return claims.**
+
+| Indicator group | Declared default windows (`experimental-conditions.v1`) | Experimental classification / thresholds | Missingness & benchmark alignment |
+| --- | --- | --- | --- |
+| Market regime (`MarketRegime`) | `trend_window_sessions = 5`, `volatility_window_sessions = 5`, `breadth_window_sessions = 5`, `min_breadth_securities = 2` | `volatile` if benchmark daily population std dev `>= 1.50%`; else `rising` if 5-session benchmark trend `>= +1.00%` and mean advancing breadth `>= 55.0%`; else `declining` if trend `<= -1.00%` and mean breadth `<= 45.0%`; else `sideways` (flat trend or breadth divergence). | Incomplete benchmark returns or fewer than `min_breadth_securities` aligned securities return `label = "unknown"`, never guessing bullish or bearish. |
+| Sector rotation (`SectorRotationRow`) | `sector_window_sessions = 5` (`current`), `prior_sector_window_sessions = 5` (`prior`, sessions `[-10:-5]`), `rotation_deadband_pp = 0.25` | Compares equal-weighted sector return to the **date-matched** `market` benchmark (`excess_vs_market_pp`), and `rs_momentum_pp = current_excess - prior_excess`: `in_line` (`\|excess\| < 0.25 pp`), `leading` (`excess >= +0.25` and `momentum >= 0`), `weakening` (`excess >= +0.25` and `momentum < 0`), `improving` (`excess <= -0.25` and `momentum > 0`), `lagging` (`excess <= -0.25` and `momentum <= 0`). | Missing matched benchmark dates or a constituent basket change between `prior` and `current` windows yields `rotation_state = "unknown"` rather than comparing mismatched dates or baskets. |
+| Security anomalies (`SecurityAnomalyRow`) | `anomaly_baseline_sessions = 10` (strictly preceding sessions `[-11:-1]`), `volume_baseline_sessions = 5` (preceding `[-6:-1]`) | Experimental flags on the latest completed session: `return_shock_up`/`down` (`\|return_zscore\| >= 2.5`), `benchmark_divergence_up`/`down` (`\|last_pct - market_pct\| >= 2.0%`), `volume_surge` (split-adjusted `relative_volume_multiple >= 2.0x`), `range_expansion` (intraday `(high - low) / open` multiple `>= 2.0x`). `severity_ratio` records the maximum threshold multiple (`>= 1.0` iff anomalous). | The latest session is excluded from its own baseline mean/std so a spike cannot dilute its z-score. Zero baseline std, zero prior volume or absent daily bars remain `null` with reasons in `gaps`. |
+
+#### Fictional research coverage by family
+
+The optional [evidence pack](../fixtures/research-to-paper/evidence-v1.json)
+is local, fictional and paper-only. Load it with
+`FictionalEvidence.model_validate_json`, then call `at(cutoff)` and pass the
+result as `evidence` to `FixtureMarket`. Use a timezone-aware cutoff matching
+the requested session's 09:00 IST decision. An earlier window remains frozen;
+use a separate window to inspect later information. These fixtures do not
+install a feed, schedule collection or establish historical coverage.
+
+| Family | One eligible report at 09:00 IST, 17 December 2026 | Boundary |
+| --- | --- | --- |
+| Filing | Baywing passenger traffic announcement | The correction published at 08:59 but received at 09:05 enters only after 09:05. A headline cannot replace a mandatory filing. |
+| News | One fuel-contract story, three publisher references | Link copies by original report ID. Also fold matching headlines after case and whitespace normalization for the same issuer and observation date. No claim of semantic matching. |
+| Ownership | Fictional fund stake of 4.25% at quarter end | A holding is a dated disclosure, not evidence of a trade today. |
+| Participant | Provisional market-wide FII/FPI net flow of INR 1,850 crore | The final INR 1,810 crore figure arriving exactly at 09:00 is excluded then. Both versions stay `GLOBAL`, never issuer purchases. |
+| Economic | Fictional FX reference of 82.4 INR/USD | The 82.6 correction is first usable after 11:30. A null observation is not a zero or a carry-forward. |
+
+`EvidenceWindow.coverage` counts distinct eligible reports, not deliveries.
+`reports` retains the source IDs, event IDs, payload hashes, dates and
+revision lineage of the selected publications. The scanner folds the
+publications into one citation with alternate source references. Repeated
+deliveries keep the first receipt. Conflicting revisions are quarantined
+and flagged in the snapshot exceptions. The established four-family
+manifest still reports partial sample coverage; news is not an additional
+vote on a company's eligibility.
+
+Only the [fixed fictional source/family pairs](../src/agentic_trading_lab/evidence_records.py)
+can supply reports. An unknown pair produces a missing-coverage suggestion
+only. Suggestions contain a family and a label, not a URL, credentials,
+approval or an enable switch. They cannot change the source list, grant
+rights, dispatch a request or count toward coverage.
+
+#### Fictional event journal
+
+The [journal](../src/agentic_trading_lab/event_journal.py) accepts manually
+supplied examples only. It does not collect data, schedule work, execute
+orders or write paper balances. Use `append_event(conn, scope, event)` and
+`read_window(conn, scope, cutoff)` on an isolated research database.
+
+- `ReplayScope` separates `experiment_id`, `book_id`, `replay_id` and
+  `calendar_version`. The book ID is a label, not a request to create a book.
+- A `market-event.v1` envelope carries `data_class: fictional`, `observed_at`,
+  distinct sorted `affected_ids` and a typed `payload`: a registered evidence
+  revision or a normalized market observation. Market observations retain
+  their raw payload hash and must match the calendar and identify the ISIN.
+  Participant flows affect `GLOBAL` only.
+- The stable journal ID hashes the version, scope, publisher, source event ID
+  and revision. A separate content hash covers the normalized envelope except
+  receipt and availability. A retry keeps the first accepted receipt. A new
+  hash under the same ID preserves both variants and quarantines that revision
+  and its successors. Uncontested syndicated copies retain their publisher
+  references but count as one report. Check `quarantined` and evidence
+  exceptions alongside coverage.
+- Corrections use the next revision of the same source event and subject;
+  evidence names its predecessor in `supersedes_revision`. A gap or change
+  of subject withholds the stream from current results rather than silently
+  using an old value. The window retains all visible versions in `history`.
+
+Use timezone-aware instants, stored in UTC and shown in IST. Require
+`observed_at <= published_at <= received_at <= available_from < cutoff`.
+Database `recorded_at` is wall time, not simulated availability. A split
+announcement can appear in history before the split takes effect; apply it
+only after its effective time. A price cannot be published before the open.
+
+For example, at 09:00 IST the 08:45 oil report is visible but the 09:00
+update is not. At 11:30 the update is visible; at 11:31 the 11:30 correction
+is visible. The `snapshot_id` hashes the scope, cutoff and ordered visible
+history. Later availability cannot change the morning snapshot. A fresh
+query is not a saved decision: use a separate replay ID for backfilled
+scenarios and retain the original inputs for any saved assessment.
+
+#### Connected research: fictional oil comparison
+
+`oil-research.v1` is separate from the manual `oil-fx.v1` replay. On
+17 December 2026 the registered oil index reference is 100 points, observed
+at 08:25 IST and available at 08:30. Use the eligible journal revision for
+the 08:40 observation. Calculate `(observation - reference) * 100 / reference`
+with decimal values. A correction replaces the observation, not the reference.
+
+| Cutoff (IST) | Latest eligible release | Change | Exposure input |
+| --- | --- | --- | --- |
+| 09:00 | 08:45, revision 1: 107.5 | +7.5% | Up, magnitude 7.5% |
+| 09:01 | 09:00, revision 2: 100 | 0% | No change; no directional shock |
+| 11:31 | 11:30, revision 3: 95 | -5% | Down, magnitude 5% |
+
+An arrival exactly at the cutoff waits for a later window. Missing,
+quarantined or mismatched evidence blocks the comparison; never substitute
+an older revision or a different reference. The [comparison](../src/agentic_trading_lab/event_research.py)
+retains the journal snapshot ID and both source events, including revision,
+hash and timing. This calculation alone does not start research or a paper trade.
+
+#### Manual event queue and recovery
+
+Use the [queue](../src/agentic_trading_lab/event_queue.py) only on an isolated
+fictional store. There is no startup job, timer or automatic replay. For a
+manual step, use `EventQueue(ingest_database, scope)` and call
+`submit(event, WorkSpec(cutoff=cutoff, kind="impact", rule_version="v1"))`.
+Use `kind="risk"` for held-risk work. Submit through the queue rather than
+writing the journal first: the delivery and eligible work commit together.
+
+- `JournalOnly` retains an ineligible delivery for audit without dispatch.
+  For example, resubmit an exact-cutoff observation at a later eligible step.
+  `Progress` includes the work ID, state, attempts, last error and saved report.
+  The work snapshot covers **one** eligible event, its first receipt, replay
+  scope and UTC cutoff, not the whole journal window. The kind and rule
+  version distinguish work on that snapshot.
+- Up to 21 ready or leased items share the database, at most 20 of them
+  impact items. `QueueFull` is retryable and includes the backlog; the
+  rejected submission rolls back. Drain work and retry the same input.
+  An existing job needs no free slot. Use a separate reader connection for
+  `backlog()` (total active rows) and `status(work_id)` (scoped result).
+  Neither read starts work or reclaims leases.
+- `await queue.consume(analyze)` runs one page of up to two async callbacks,
+  risk first within the scope. At most two valid leases can coexist across
+  consumers. The callback receives materialized `Work` with no open database
+  transaction. It must be side-effect-free and return a nonempty fictional
+  report of at most 4,096 characters. It must not post orders or ledger events.
+- Raise `RetryAnalysis` for a transient failure. The next manual claims may
+  retry after one and then two seconds. A crash, timeout or cancellation
+  leaves the lease to expire (at most 30 seconds). A subsequent claim
+  reclaims abandoned work. Three attempts or the original two-minute wall
+  deadline exhaust the job; a restart does not replenish either allowance.
+  Inspect `failed` and `last_error` rather than deleting or resetting rows.
+- Publication checks the lease, attempt, control generation, deadline and
+  eligible snapshot. A changed input fails closed. Saving the report and
+  marking it `published` are one database update. After a lost reply, look
+  up the original work ID in the same scope; a published row is the receipt.
+  Continue with another manual page only for unfinished work. A callback
+  interrupted **before** commit may run again; its report can commit only once.
+
+#### Upstox request contracts and offline verification
+
+Checked against public developer documentation on 20 December 2026.
+**All four routes remain unverified against the provider.** The tests use
+fictional payloads with `httpx.MockTransport`; no account, token, data file
+or live market access is evidence of acceptance here.
+
+| Published GET | What the collector checks | Still unverified |
+| --- | --- | --- |
+| [Instrument files](https://upstox.com/developer/api-documentation/instruments/) | `assets.upstox.com/market-quote/instruments/exchange/{NSE,BSE}.json.gz`, no bearer header. Decode gzip or HTTP-decoded JSON arrays; select supported cash segments and `EQ`, `A`, `B` series. Check exchange, segment, ISIN and instrument key agree. | Exchange coverage, other series, suspensions and historical listing periods. A current master is not a historical universe. |
+| [Historical candles V3](https://upstox.com/developer/api-documentation/v3/get-historical-candle-data/) | `/v3/historical-candle/{encoded_key}/{unit}/{interval}/{to_date}/{from_date}`. Both dates included, in that order. Validate `data.candles` arrays, IST session, OHLC range and volume. | Actual account entitlements, timestamp alignment, adjustments, reference prices and gaps. |
+| [Corporate actions](https://upstox.com/developer/api-documentation/get-corporate-actions/) | `/v2/fundamentals/{isin}/corporate-actions` once per ISIN. Reconcile split `expiry_date` with the local effective date. Share the same event ID across venues. | Ratio direction and time of effect are not established by an ex-date. Unknown actions, dividends, bonuses, rights, reverse or fractional splits stop this adapter rather than becoming guessed factors. |
+| [OHLC quotes V3](https://upstox.com/developer/api-documentation/get-market-quote-ohlc-v3/) | `/v3/market-quote/ohlc?instrument_key=...&interval=1d`, at most 500 keys per request. Use `instrument_token`, not the display key. Check `live_ohlc.ts` (milliseconds) against the IST session. Only a separately confirmed `live_ohlc.open` qualifies. | Official open semantics, publication latency, comparability and executable capacity. Neither last price, previous OHLC, volume nor a historical candle proves a fill. |
+
+The `bars` stdin specification includes `evidence`, an independently supplied
+map covered by the owner's digest of the whole request. Keys are computed by
+`market_evidence_key(kind, instrument, payload)` in
+[historical_market.py](../src/agentic_trading_lab/historical_market.py).
+The payload is one original JSON entry, not the response envelope. All entries
+require aware `published_at` and `received_at` times. A later `available_from`
+can delay use further. A missing or inconsistent match blocks publication.
+The map binds supplied evidence; it does not independently certify its truth.
+
+| Kind | Instrument / payload | Additional evidence |
+| --- | --- | --- |
+| `listing` | Instrument key / master row | `industry`, `valid_from`, optional `valid_until`, internal `code`, issuer, cost, liquidity and suspension status |
+| `candle:1d`, `candle:15m`, etc. | Instrument key / candle array | Positive integer `revision`; daily `opening_basis=official_open` |
+| `split` | ISIN / corporate-action event | `action_id`, `revision`, `effective_at`, `ratio_basis` (`new:old` or `old:new`) |
+| `opening` | Instrument key / quote object | `opening_basis=official_open`, integer `capacity`, boolean `comparable` |
+
+V3 OHLC has no historical `session` query. For a past `opening_sessions`
+date supply `opening_captures[YYYY-MM-DD]` with the archived V3 response
+and the corresponding evidence. No request substitutes today's quote.
+See [fictional examples](../tests/upstox_fixtures.py).
+
+Minute intervals `1m` through `300m` and hours `1h` through `5h` start
+in January 2022; daily `1d` starts in January 2000. `60m` stays `minutes/60`,
+not `hours/1`. Use the shorter of one calendar month and 30 days through
+15 minutes, three months and 90 days for longer intraday intervals, or
+ten years and 3,650 days for daily bars. Weekly/monthly bars are not
+implemented. The [standard limits](https://upstox.com/developer/api-documentation/rate-limiting/)
+are enforced together per limiter; share the limiter between collectors.
+HTTP 429 stops the attempt. Wait for the applicable limit to reset.
+
+When library resume is enabled, an interrupted request leaves only completed,
+checksummed candle windows in staging. Restart with the same authorized
+source, batch, API origin and windows. Cached data is checked again against
+permissions and evidence; a checksum mismatch stops the batch. Only files
+used in the successful attempt are removed. The CLI keeps staging disabled.
+These tests do not verify live rate enforcement, a real historical pilot,
+or storage recovery across a host failure.
+
 #### Deterministic Indian market and filing ingestion
 
 The Phase 2 collectors ([historical_market.py](../src/agentic_trading_lab/historical_market.py)
@@ -217,7 +699,7 @@ gather and stamp four source families before `09:00 IST` without LLM involvement
 
 1. **Local Parquet layout (`data/market/<batch_id>/`):** `UpstoxAnalyticsCollector`
    enforces Upstox sliding-window limits (`50/s`, `500/min`, `2,000/30 min`),
-   splits candle windows (`<= 30` days for `1m`–`15m`, `<= 90` days for `30m`/`60m`,
+   splits candle windows (`<= 30` days for `1m`–`15m`, `<= 90` days for longer intraday bars,
    `<= 3,650` days for `1d`), rejects any order/portfolio scope or URL segment
    before opening a socket, and writes atomic Parquet files (`instruments.parquet`,
    `bars.parquet`, `splits.parquet`, `notices.parquet`, `releases.parquet`,
@@ -245,6 +727,78 @@ gather and stamp four source families before `09:00 IST` without LLM involvement
    from `published_at`/`available_from` across RBI DBIE, FBIL, direct Federal
    Reserve, and US EIA feeds, leaves holiday values `null` (never forward-filled),
    and rejects intermediary FRED series when model training rights are required.
+
+#### Ingestion permission matrix
+
+All `ingest-market` commands require `RESEARCH_INGEST_URL` on the isolated
+Unix socket. The database owner records the actual source, data class, terms
+digest, permitted and prohibited uses and expiry in `research_v1.source_authorizations`.
+For `bars` and `evidence`, the stdin `source_policy` and `terms_sha256` must
+match those terms. `macro-csv` requires `--authorization-id` for
+`fed-board-h10-h15`; it does not infer rights from the feed name.
+
+The owner separately inserts one `research_v1.ingestion_grants` record per
+`authorization_id`, `batch_id`, `revision_sha256`, `purpose` and `destination`.
+Use the project's `market_digest` on the inputs below, not a hash of arbitrary
+JSON formatting. Review exact normalized inputs independently; include stable
+receipt times so repeated imports identify the same revisions.
+
+| Requested operation | Purpose / destination | Required revision |
+| --- | --- | --- |
+| Collect bars into local storage | `paper` / `local` | `market_digest({"bars": spec})` using the complete parsed stdin request, including any endpoint override |
+| Verify local Parquet | `paper` / `local` | `market_digest({"verify": manifest})` using the complete saved manifest, including file checksums |
+| Open a macro CSV | `paper` / `local` | `market_digest({"macro-csv": [resolved_absolute_path, start_date, end_date]})` using the worker path and ISO date strings |
+| Store evidence, notices or releases, or compute in-process test vectors | `paper` / `local` | Each normalized `IngestedDocument.revision_digest()` including its scope, timestamps and actual passages; also required after CSV parsing |
+| Send passages via HTTP (`--embed-from-env`) | `external_model` / `HttpEmbeddingAdapter.destination` **in addition to** local rights | The same digest for **each** document, bound to `market_digest((base_url, model_id, vector_version, dimensions))` |
+
+HTTP always needs its own `EMBEDDING_API_BASE` (without credentials, query
+or fragment), `EMBEDDING_MODEL`, `EMBEDDING_VECTOR_VERSION` and dedicated
+`EMBEDDING_API_KEY_FILE` or `EMBEDDING_API_KEY`. The base is trimmed of
+trailing slashes; dimensions default to 1024. Changing endpoint, model,
+version or dimensions changes the destination. Use a new vector version for
+a changed space. No reader credentials, local-mode label or model flag can
+substitute for approval. Local paper rights do not grant training, external
+research, redistribution or orders.
+
+Check time is current UTC, not the historical session cutoff. Source and
+grant expiry are exclusive. To withdraw an approval, the owner appends its
+`grant_id` to `research_v1.ingestion_revocations`; denial starts at `revoked_at`.
+Use a new authorization ID for renewed terms. Missing, conflicting, prohibited,
+expired or revoked rights block the whole requested batch. A separately
+permitted local import can be requested without embedding. The CLI rechecks
+bars before requests and publication, without staged resume. Evidence
+collectors return in-memory results; the writer checks every revision before
+embedding and again before committing. Optional Parquet merges follow a
+successful database write and require a matching batch policy. These are
+separate stores, not a distributed transaction. A revocation during a request
+can prevent storage but cannot recall already transmitted text.
+
+#### Research permissions and denial reasons
+
+The market manifest limits possible uses. It cannot authorize a passage,
+prior case, reviewed lesson or follow-up question. Each frozen excerpt keeps
+its source, batch, origin, revision, content hash and rights. Prior cases use
+their original manifest. A book review is not consent to send text elsewhere.
+Local fictional notes and lessons remain local-only.
+
+| Result | Reason and next step |
+| --- | --- |
+| Historical document absent from local results | It needs the exact normalized revision's current `paper` / `local` grant, as well as the existing role, scope and time checks. Legacy rows without the digest are ineligible. Revoking a correction does not restore an older version. |
+| Wrong vector space | Specify the registered query `vector_model_id` and `vector_version` together. An unknown version, missing vector for a selected space, model mismatch (even with equal dimensions), or wrong length fails before ranking. There is no retry using synthetic vectors or text alone. Explicit local text-only search remains available. |
+| Missing provenance or conflicting permissions | Each question intersects uses across its inputs, including lessons and open questions. One restricted input blocks the entire external investigation before any specialist sends data. Old checkpoints can replay locally but cannot authorize a new send. |
+| Missing, expired or revoked reader grant | The owner must independently authorize the exact revisions for the selected route and model. An ingestion, embedding or different model grant is not enough. Changing text also invalidates the approval. |
+| Reader required but unavailable | The worker does not replace an explicitly requested external reader with a local one. A separately permitted local investigation is a separate request. |
+
+For offline rehearsals the owner fixture uses the existing grant registry:
+`purpose=external_model`, `destination=market_digest(("research-reader-v1",
+route_class, base_url, model_id))`. `Question.reader_inputs()` identifies
+the subject's screen revision and each excerpt revision. The latter includes
+the frozen source, actual content, citation and any vector model/version,
+not search ranks. Historical grants must match the source authorization ID.
+The reader checks every branch together, then rechecks the relevant inputs
+before each send or focused retry. No database transaction spans an HTTP
+call. Revocation cannot recall a message already sent. This procedure does
+not enable a provider or change the offline-only scenario gate.
 
 ### 2. Define a forecast, not a trading instruction
 
@@ -434,6 +988,132 @@ cluster setup described in the storage guide, run
 to include PostgreSQL ranking, cross-book exclusions and a restart after
 the retry reservation.
 
+#### Bounded research shortlist, held-risk review and deferred audit (`research-worklist.v1`)
+
+When screening larger fictional samples or event shocks,
+[build_research_worklist](../src/agentic_trading_lab/research_worklist.py)
+allocates deep specialist investigation budgets deterministically without
+changing canonical scanner rankings (`policy_status = "shadow_worklist_only"`):
+
+1. **Universe denominator and dual-listing deduplication (`WorklistBudget`).**
+   Records `expected_listings`, `active_listings`, `dual_listed_securities` and
+   unique `universe_securities`. A dual-listed company (`NSE` and `BSE`) is
+   evaluated once at the scanner's single `chosen_venue` (`available_venues`
+   retains both), never consuming two shortlist slots. Every security in
+   `universe_securities` is partitioned into `held_risk_review` (when held),
+   `exclusions`, or eligible shortlist candidates (`shortlist` + `deferred`).
+2. **Hard entry exclusions (`exclusions`).** Non-held securities failing hard
+   admission gates — exchange suspension, `ASM_STAGE_4`/`GSM` entry vetoes,
+   stale listings, missing mandatory filings, quarantined bar series, scenario
+   readiness blocks or fewer than 20 settled observations — are excluded before
+   scoring with exact per-security `reasons`.
+3. **Separate held-position risk review (`held_risk_review`).** Existing
+   holdings are reviewed **outside** the `shortlist_cap` (default `20` new
+   names) regardless of new-entry eligibility. Suspended (`NSE: suspended`) and
+   delisted (`not a current listing; review holding separately`) holdings are
+   retained for risk monitoring with `tradable_exit_venues = ()`, while
+   `ASM_STAGE_4` holdings remain exit-eligible (`tradable_exit_venues`
+   populated). Every `HeldRiskItem` sets `fill_promised = false`: risk review
+   never promises an exit fill without an executable opening quote and positive
+   simulator capacity.
+4. **Shortlist cap, priority score and tie-breaking (`shortlist` and `deferred`).**
+   Eligible non-held names are scored in `Decimal` quantized to `10^-6` across
+   `WorklistConfig` weights (`0.35` event relevance + `0.30` structural
+   exposure + `0.20` novelty + `0.15` unusual movement) and sorted by
+   `(-priority_score, code)`. At most `shortlist_cap` (`<= 20`) names enter
+   `shortlist`; all remaining eligible names enter `deferred` with an explicit
+   `deferral_reason` (noting either score distance below rank 20 or an exact
+   tie broken by ascending security `code`). Insufficient benchmark history
+   records `regime = "unknown"` without blocking worklist construction.
+5. **Deterministic audit sample of deferred names (`deferred_audit_sample`).**
+   Up to `audit_sample_size` (default `3`) deferred names are selected by
+   sorting `SHA-256("deferred-audit.v1", snapshot_hash, shock_signature, rules_version, code)`
+   ascending. Because the audit key depends only on canonical identifiers and
+   frozen digests, shuffling any input array produces the identical shortlist,
+   deferred list, audit sample and `worklist_id`, while flagging deferred names
+   that had window filings, news, shock pathways or anomalies (`missed_event_flags`).
+
+#### Selective specialist role routing and concurrency (`selective-routing.v1`)
+
+In an opt-in event-directed investigation,
+[attach_selective_plan](../src/agentic_trading_lab/research_worklist.py)
+attaches a `SelectiveResearchPlan` to `FrozenResearchContext` and routes all
+questions through the existing [supervisor](../src/agentic_trading_lab/supervised_research.py)
+and `StateGraph` fanout — without adding permanent agent services or changing
+canonical `finalize_market` rankings:
+
+| Role | Kind | Assignment rule & frozen inputs |
+| --- | --- | --- |
+| `company_ownership`, `sector_peers`, `macro_events`, `technical_liquidity`, `memory_cases` | Mandatory (`BRANCHES`) | Assigned to **every** shortlisted non-reused company on the run. Preserves existing citation checks, numeric bounds and aggregate-flow guards. |
+| `exposure_analysis` | Supplemental | Assigned when a shortlisted company has an active `direct` or `sector_channel` pathway in `ExposureReport` or disclosed fuel/FX/commodity exposure in `fundamental-event-features.v1`. Cites frozen pathway and disclosure excerpts and records missing hedge/debt evidence in `unknowns`. |
+| `governance_review` | Supplemental | Assigned when promoter pledge `> 0%`, institutional stake shifted by `>= 1.0 pp`, an eligible `ASM_STAGE_1` circular is active, or a governance excerpt is present. Cites dated ownership/surveillance excerpts and records undisclosed pledge gaps. |
+| `supply_chain` | Supplemental | Assigned when an `indirect_supply_chain` pathway or active `supply_chain` relationship reaches or originates from the company. Cites dated supplier-dependency excerpts. |
+
+- **Unchanged company reuse:** When `prior_steps` contains a completed
+  `challenged` run with the exact same `(snapshot_hash, policy_version)` and
+  identical frozen questions/excerpts/unknowns across all mandatory and
+  supplemental roles for a company, `reused_from_run_id` is recorded and zero
+  redundant specialist calls are dispatched for that company.
+- **Shared retry and unchanged deadlines:** Mandatory and supplemental branches
+  share the single run-wide retry allowance (`rechecks <= 1`) and the run's
+  original `deadline`. Pausing after reserving the sole retry rejects stale
+  worker generations (`IdempotencyConflictError`), preserves `rechecks = 1`
+  and the original `deadline` on resume, blocks unresolved new entries, and
+  retains eligible exit review on existing holdings.
+- **Bounded concurrency:** `supervise_concurrent` enforces at most
+  `RESEARCH_WORKERS` (`2`) investigations in flight simultaneously.
+- **Connected morning event supervision:** On window `0`,
+  `supervise_connected_research` and `supervise_connected_concurrent` in
+  [event_research.py](../src/agentic_trading_lab/event_research.py) derive
+  `OilComparison` from the published journal window, attach
+  `SelectiveResearchPlan` to `FrozenResearchContext` before saving the first
+  specialist `ResearchStep` checkpoint, and record a `'plan_frozen'`
+  `ConnectedStageReceipt` bound to `snapshot_hash`. Supervision enforces the
+  20-name shortlist cap, separate held-risk review on prior book positions, at
+  most `RESEARCH_WORKERS` (`2`) concurrent investigations, and the single
+  critic recheck (`rechecks <= 1`) with the offline reader; if any required
+  specialist or critic objection remains unresolved, a `'blocked'` stage
+  receipt is appended and advisory publication is prevented.
+
+#### Shadow advisory assessments vs. canonical policy (`advisory-assessment.v1`)
+
+[advisory_findings.py](../src/agentic_trading_lab/advisory_findings.py) persists
+shadow event explanations and supplemental specialist packets in
+`research_v1.advisory_assessments` (`0013_advisory_findings.sql`), strictly
+apart from `decisions`, `portfolio_steps` and `positions`:
+
+- Every `AdvisoryAssessment` carries `policy_status = "shadow_advisory_only"`
+  and binds `assessment_id` deterministically to `(experiment_id, book_id, run_id, cutoff, snapshot_hash, config_version, model_version, evidence_digest)`.
+- When a later event or correction reverses an earlier sector or company
+  outlook (for example, `Passenger airlines` shifting from `headwind` at
+  `09:00 IST` to `tailwind` at `11:31 IST`), a new timestamped assessment is
+  appended with `supersedes_assessment_id`, `outlook_reversed = true` and
+  explicit `disagreements`. Repeating the same correction returns `"duplicate"`
+  without inserting another row.
+- **Connected 3-window advisory timeline (`09:00`, `09:01`, `11:31` IST):**
+  `execute_connected_window` (and `run_connected_window`) in
+  [event_research.py](../src/agentic_trading_lab/event_research.py) links one
+  morning research run across up to three scenario windows without re-running
+  specialists or recomputing a trade:
+
+  | Window & cutoff (IST) | Eligible journal revision (`oil-research.v1`) | Evidence & run lineage | Advisory link & reversal flag |
+  | --- | --- | --- | --- |
+  | `0` · `09:00` | Revision `1` (`08:45`, `107.5`, `+7.5%`, `supersedes_revision = null`) | Freezes `09:00` `snapshot_hash` and `canonical_decision_id`; runs full selective specialist + critic supervision | `supersedes_assessment_id = null`, `sector_effect_direction = "headwind"`, `outlook_reversed = false` |
+  | `1` · `09:01` | Revision `2` (`09:00`, `100`, `0%`, `supersedes_revision = 1`) | Advances `journal_snapshot_id` (`< 09:01`); keeps `snapshot_hash`, `canonical_decision_id` and morning `ResearchStep` packets locked to `09:00` | `supersedes_assessment_id = window_0.assessment_id`, `sector_effect_direction = "neutral"`, `outlook_reversed = false` |
+  | `2` · `11:31` | Revision `3` (`11:30`, `95`, `-5%`, `supersedes_revision = 2`) | Advances `journal_snapshot_id` and relationship/evidence window (`< 11:31`); keeps `snapshot_hash` and `canonical_decision_id` locked to `09:00` | `supersedes_assessment_id = window_1.assessment_id`, `sector_effect_direction = "tailwind"`, `outlook_reversed = true` (compares across flat `09:01` update against `09:00` baseline) |
+
+  Connected windows remain strictly non-executable (`policy_status = "shadow_advisory_only"`):
+  they never create or advance a paper book, record a simulated fill, alter
+  risk limits, or change virtual INR cash, positions or transaction charges.
+  Identical window retries reuse the committed receipt (`status = "reused"`)
+  with zero duplicate queue, specialist or advisory writes.
+- Canonical `frozen_runs`, `decisions`, `portfolio_steps`, virtual INR cash,
+  simulated fills, share quantities and transaction charges remain unchanged.
+- **Blocked case and eligible exit:** A `blocked` research verdict sets
+  `decision_id = null` at `09:00` (blocking new entries), while `09:16` still
+  executes eligible exits on existing holdings (such as selling 12 Baywing
+  shares at ₹505 for ₹6,051 net unsettled proceeds and ₹1,00,042 total cash).
+
 #### Supervised fictional books
 
 The separate V2 path uses only the isolated `research_v1` tables. Pass
@@ -610,6 +1290,243 @@ specialist prompt revision, preregister `incumbent_prompt` (e.g.
 identical `policy_version` and frozen snapshots; `approve_paper` and
 `rollback` via `RESEARCH_REVIEW_URL` record both `previous_prompt_version`
 and `candidate_prompt_version` without retroactive edits or auto-activation.
+
+**Single-family shadow walk-forward and separate forecast ladder.** To test a
+Group 5 intelligence family without confounding attribution across multiple
+changes, set `shadow_feature_family` on `TrialPlan` to **at most one** family
+per registered comparison (`"market_breadth_v1"`,
+`"fundamental_exposure_v1"`, `"exposure_graph_v1"` or
+`"regime_anomaly_v1"`). Passing multiple families in one plan is rejected at
+registration. Each shadow feature vector is extracted strictly before `cutoff`
+(`known_at < cutoff`, `available_from < cutoff` and active relationship
+intervals), preserving explicit missingness flags (for example,
+`fuel_hedge_known = 0.0` vs an explicit `0%` hedge) and recording
+`feature_names`, `feature_hash`, `random_seed` and `dependency_versions` in
+each fold's `fit` receipt.
+
+For `exposure_graph_v1`, the oil and USD/INR features sum signed direct
+weights and products along eligible factor-to-sector-to-company membership
+paths. For example, a negative 0.80 factor weight and positive 0.90
+membership give -0.72. Ambiguous directions and missing strengths contribute
+no directional score; zero does not establish absence of exposure. Use a
+new trial for the corrected calculation rather than relabelling old results.
+
+Use `compare_forecast_models` in
+[skill_scores.py](../src/agentic_trading_lab/skill_scores.py) to compare
+`fictional-frequency-20-v1`, `scaled-logistic-sigmoid-v1` and
+`lightgbm-sigmoid-v1` **separately from simulated book returns**
+(`book_fills_used = false`):
+
+- **Forecast skill vs. book return:** `compare_forecast_models` and
+  `score_forecasts` evaluate probability calibration, Brier error and paired
+  session-block bootstrap intervals across **all** ranked candidates with
+  settled `SCORED` outcomes — including `SKIP` candidates that no book bought —
+  without reading or mutating `portfolio_steps`, fills, cash or fees.
+  `compare_books` separately measures continuous net portfolio return, fees,
+  slippage, concentration and INR drawdown under fixed-fill cost stresses.
+  Never credit forecast Brier gains to book equity or attribute book fills to a
+  shadow model that did not select trades.
+- **Date grouping, purging, holdout lock and no-refit inspection:** Whole
+  dates stay together; any late, missing or boundary-overlapping label purges
+  its entire session into `purged_dates`. `register_trial` locks `holdouts`
+  before execution so holdout tuning or reusing reserved dates under another
+  `trial_id` or `shadow_feature_family` fails with conflict. `inspect_trial`
+  reopens the immutable `trial_results` receipt in a `READ ONLY` transaction
+  without refitting scalers or models.
+- **Single MLflow receipt on retry:** `reconcile_trial_export` in
+  [tracking_exports.py](../src/agentic_trading_lab/tracking_exports.py)
+  publishes a saved trial result to MLflow under a session advisory lock and
+  records one row in `research_v1.trial_export_receipts`
+  (`0014_trial_export_receipts.sql`). Retrying after a partial `log_batch` or
+  interrupted receipt write completes missing step-0 fields on the same MLflow
+  run and leaves **one** confirmed receipt.
+
+#### Recurring-error drift diagnostics and deduplicated draft hypotheses (`drift-diagnostics.v1`)
+
+[error_drift.py](../src/agentic_trading_lab/error_drift.py) groups settled
+forecast outcomes by `(sector, regime)` (and sector rollups) using
+preregistered windows, minimum counts and thresholds, persisting frozen
+`drift_reports` and deduplicated `drift_drafts`
+(`0015_drift_reports_and_drafts.sql`) without altering active settings or
+reusing reserved evaluation periods:
+
+| Check / slice | Registered rule (`DriftRuleConfig`) | Fictional example | Saved outcome |
+| --- | --- | --- | --- |
+| Overall sample minimum | `minimum_overall_pairs = 30`, `min_brier_gain = 0.01` | `7` matched airline forecasts beat baseline (`0.18` vs `0.25` Brier) across 3 sessions | `overall_judgement = "inconclusive"`, `verdict = "engineering only"`, `incumbent_retained = true`, `reader_attributed = false` |
+| Sparse regime slice | `minimum_slice_count = 8` | `4` settled `Air cargo · volatile` observations with `3` misses (`75%` miss rate) | `status = "insufficient_sample"`; **no** draft emitted |
+| Qualifying recurring miss | `minimum_slice_count = 8`, `max_miss_rate = 0.55` or `max_brier_degradation = 0.03` | `10` settled `Passenger airlines · volatile` observations with `7` misses (`70% >= 55%` and `+0.085` excess Brier) | `status = "drift_alert"`; emits **one** `DraftHypothesis` (`policy_status = "draft_proposal_only"`, `activates_change = false`, `reuses_reserved_holdouts = false`) |
+| Unsettled / late evidence | `settled_at < as_of` required | `2` additional outcomes settle **after** `as_of` | Recorded in `exclusions` (`unsettled_at_cutoff`); earlier frozen `DriftReport` stays byte-for-byte unchanged, and later evaluation of the same `(scope, window, sector, regime, rule_version)` deduplicates to the single existing `draft_id` |
+
+#### Owner review procedure (`r2p_review`) and exclusion of unverified approvals
+
+Automated trials (`r2p_trial`), ingestion (`r2p_ingest`), checkpoints
+(`r2p_checkpoint`) and dashboard readers (`r2p_reader`) **cannot** insert rows
+into `trial_reviews`, `drift_reviews` or trusted `'lesson'` documents; both
+PostgreSQL grants and `guard_human_review_role()` reject automated callers with
+`42501` / `PermissionError`.
+
+1. **Inspect exact IDs first:** Read the saved `trial_id` + `result_hash` via
+   `agentic-lab paper-trial inspect <trial_id>` (or read `report_id` +
+   `draft_id` from `drift_review_receipt`), confirming sample counts,
+   uncertainty intervals, exclusions and settled supporting `review_id`s.
+2. **Submit through `RESEARCH_REVIEW_URL` (`r2p_review`):** Pipe one JSON
+   `TrialReview` to `agentic-lab paper-trial review` or one `DriftReview` to
+   `agentic-lab paper-trial drift-review`. Every review binds to the exact
+   `(trial_id, result_hash)` or `(report_id, draft_id)` and supporting settled
+   `review_id`. Duplicate submission of an identical review is idempotent and
+   returns the existing `review_id`; conflicting second verdicts raise
+   `IdempotencyConflictError`.
+3. **Quarantine of legacy and demonstration approvals:** Legacy rows migrated
+   before `0016_verified_human_reviews.sql` retain `review_origin = 'legacy_unverified'`
+   and `verified_review_id IS NULL`. Simulated or demonstration reviews
+   (`review_origin = "demonstration"` or free-text `"owner approved"` labels)
+   retain their audit history in `trial_reviews` / `drift_reviews` /
+   `evidence_documents`, but `_RESEARCH_FILTERS` in
+   [retrieval.py](../src/agentic_trading_lab/retrieval.py) excludes every
+   `'lesson'` lacking a `verified_review_id` backed by a `human_review` receipt
+   until an authorized reviewer independently approves it.
+4. **Settlement cutoff, book isolation and non-activating rollback:** Approved
+   lessons set `available_from = max(approved_at, settled_at, evaluated_at)`
+   and `scope = 'book'`. Queries at or before `available_from`, or from another
+   `experiment_id`, `book_id` or `batch_id`, return zero lessons. `rollback`
+   references the exact `approve_paper` `review_id` and records
+   `activates_change = false` without editing earlier receipts or `books`.
+
+#### Isolated diagnostics benchmark: Optuna, River and SHAP (`diagnostics-benchmark.v1`)
+
+`Optuna`, `River` and `SHAP` are **excluded from the default `market` and
+`worker` images** (`importlib.util.find_spec` returns `None`). Evaluate them
+only inside the separately hash-locked
+[Dockerfile.diagnostics](../Dockerfile.diagnostics) target
+([requirements-diagnostics.lock](../requirements-diagnostics.lock):
+`optuna==5.1.0`, `river==0.27.0`, `shap==0.54.1`), built offline with
+`--network=none --build-context staged=<wheel-dir>` and executed via
+[diagnostics_benchmark.py](../src/agentic_trading_lab/diagnostics_benchmark.py):
+
+| Capability | Simple baseline | Isolated challenger | Measured cost & stability (fictional benchmark) | Leakage check | Governance decision |
+| --- | --- | --- | --- | --- | --- |
+| Bounded parameter search (inner pre-cutoff dev split, 9 trials) | Deterministic 9-point `FixedGrid` | `Optuna 5.1.0` (`TPESampler`, seeds `0..2`) | Grid `193.3 ms`, `0.0` seed std, holdout Brier `0.2046`; Optuna `114.4 ms`, dev std `0.0029` (`param_agreement = false`), holdout Brier `0.2118` | Passed (`true`): inverting all holdout labels and features leaves inner trials and chosen parameters bit-for-bit identical | **Defer** (`defer_prefer_simple_baseline`): use deterministic `FixedGrid` for small discrete spaces; keep Optuna isolated for larger multi-parameter offline studies |
+| Settled error drift detection (`80`-case stream, shift at `40`) | Rolling 8-case threshold (`drift-diagnostics.v1`) | `River 0.27.0` (`ADWIN` & `PageHinkley`) | Simple `0.049 ms` (delay `6` cases, `0` pre-shift false alarms); `PageHinkley` `0.163 ms` (delay `13` cases); `ADWIN` `0.158 ms` (needs `>40` post-shift cases to alert) | Passed (`true`): appending `50` post-cutoff (`ts >= cutoff`) misses leaves alerts at `cutoff` unchanged | **Defer** (`defer_prefer_simple_baseline`): retain explicit `drift-diagnostics.v1` slice counts and thresholds for daily sessions; keep River isolated for high-volume replay streams |
+| Pre-cutoff feature attribution (LightGBM 4-feature fold) | Standardized leave-one-feature-out removal | `SHAP 0.54.1` (`TreeExplainer`) | Ablation `10.21 ms` vs SHAP `10.56 ms`; Spearman rank correlation `1.0` (`momentum_5_pct`, `last_pct` top-2 match); additivity max error `0.0`; repeat diff `0.0` | Passed (`true`): perturbing holdout rows leaves pre-cutoff SHAP values bit-for-bit identical | **Retain in isolated diagnostics only** (`retain_in_isolated_diagnostics_only`): use `TreeExplainer` for offline local additivity audits while keeping default `worker` dependency-free |
+
+#### Isolated CPU training harness (`cpu-training-job.v1`)
+
+Offline sequence, bandit and sequential policy experiments run exclusively in
+the separately locked [Dockerfile.training](../Dockerfile.training) /
+[compose.training.yaml](../compose.training.yaml) target through
+[cpu_training.py](../src/agentic_trading_lab/cpu_training.py):
+
+- **1 job, 2 threads, 2 GiB cap:** `_ACTIVE_JOB_LOCK` allows at most one CPU
+  training job concurrently (`limit_kind = "concurrent_jobs"` on contention),
+  sets `torch.set_num_threads(2)` and enforces `memory_limit_bytes <= 2 GiB`,
+  `max_wall_seconds` and `max_steps` on every step.
+- **Sampling, failure handling and cleanup:** `sample_resources()` records RSS,
+  cgroup v2 memory (`memory.current`, `memory.max`) and WSL `/proc/meminfo`
+  available RAM and swap before, at peak and after `gc.collect()` cleanup.
+  Cancellation or hitting any budget ceiling halts training immediately and
+  emits `status = "cancelled" | "budget_exceeded"` and
+  `judgement = "incomplete_evidence"` (`active_policy_changed = false`,
+  `operational_book_writes = 0`, `wsl_settings_changed = false`).
+
+#### PyTorch GRU sequence challenger experiment card (`gru-challenger-card.v1`)
+
+[gru_challenger.py](../src/agentic_trading_lab/gru_challenger.py) evaluates a
+small CPU-only `torch.nn.GRU` challenger (`pytorch-gru-sigmoid-v1`) against the
+matched `lightgbm-sigmoid-v1` and `fictional-frequency-20-v1` baselines on the
+same preregistered walk-forward folds inside
+[Dockerfile.training](../Dockerfile.training):
+
+| Experiment card field | Specification & measured fictional result |
+| --- | --- |
+| Architecture & inputs | 1-layer `nn.GRU(input_size=4, hidden_size=8)` + `nn.Linear(8, 1)` (`345` trainable parameters) over 5-session pre-cutoff windows `(return_pct, sector_return_pct, sector_excess_pp, abs_return_pct)`, standardized on `fit_dates` only and Platt-calibrated on `calibration_dates` |
+| Split boundaries & leakage | Identical whole-date `fit_dates < calibration_dates < test_date` grouping and `purged_dates` overlap purging as `walk_forward.py`; perturbing all labels/windows with `target_end >= test_sessions[0]` leaves fold 0 identical (`leakage_check_passed = true`) |
+| CPU determinism | Seed `7`, `2` CPU threads (`torch.use_deterministic_algorithms(True)`); preregistered tolerance `1e-7`, observed rerun max absolute probability difference `0.0` |
+| Forecast comparison (`7 / 30` pairs) | Frequency Brier `0.313214`, LightGBM Brier `0.264241`, GRU Brier `0.252251` (`+0.011990` vs LightGBM on `7` pairs) |
+| Compute & memory | `22.34 s` wall time (including determinism rerun and leakage check); peak RSS `489.47 MiB` within the `2,048 MiB` container ceiling |
+| Governance decision | `inconclusive_retain_lightgbm_incumbent` (`7 < 30` pairs, `verdict = "engineering only"`, `promoted = false`, `active_policy_changed = false`, `operational_book_writes = 0`); transformers and GNNs remain deferred |
+
+#### Disposable contextual bandit over fixed research choices (`contextual-bandit-card.v1`)
+
+[contextual_bandit.py](../src/agentic_trading_lab/contextual_bandit.py)
+evaluates a seeded disjoint Ridge `SeededLinUCB` contextual bandit strictly
+over **four fixed, simulator-governed research arms** inside a disposable
+in-memory simulation (`operational_book_writes = 0`):
+
+1. **Allowed fixed choices (`ALLOWED_BANDIT_ARMS`):**
+   - `hold_or_defensive_cash`: abstain from new entries (`entry_allowed = false`), preserving due exits only.
+   - `strict_buffer_single`: require `expected_net_inr > 220` at `INR 6,000` notional.
+   - `standard_research_single`: baseline `fictional-long-only-v1` selector (`expected_net_inr > 100`, `INR 6,000` notional).
+   - `tight_notional_single`: conservative sizing (`expected_net_inr > 100`, `INR 3,000` notional).
+   Unlisted arms (leverage, shorting, limit overrides or direct symbol selection)
+   are rejected with `ValidationError`.
+2. **Delayed observations and non-update on unresolved outcomes:** Because a
+   `Day t` opening fill settles its 1-session mark at `Day t+1 09:16 IST` (16
+   minutes **after** `Day t+1 09:00 IST`), `update_settled` enforces
+   `ready_at < decision_cutoff` so `Day t` never leaks into `Day t+1`'s arm
+   choice. When an outcome is missing or unpriced (`reward = None`, such as
+   session 9 in the 12-session benchmark), `(A_a, b_a)` remain bit-for-bit
+   unchanged (`unresolved_skipped` incremented; zero fabricated reward).
+3. **Limitations and baseline comparison:** Across seeds `(0, 1, 2)`,
+   `SeededLinUCB` achieved `0.003268` mean settled reward vs `0.002020` for
+   `fixed_standard_research_single` (`INR 100,277.50` terminal marked equity)
+   and `0.0` for `fixed_hold_or_defensive_cash`. Because the 12-session
+   fictional path is short and engineering-only, `decision` remains
+   `inconclusive_retain_fixed_selector` with `promoted = false`.
+
+#### Gymnasium paper-simulator environment (`gym-paper-env.v1`)
+
+[gym_paper_env.py](../src/agentic_trading_lab/gym_paper_env.py) wraps the
+`multi_position_v1` delivery accounting, slippage, T+1 settlement and risk
+vetoes inside a standard `gymnasium.Env` (`make_paper_trading_env`), verified
+against `gymnasium.utils.env_checker.check_env`:
+
+- **Observation space (`Box(-10, 10, shape=(12,), float32)`):** Pre-cutoff
+  `09:00 IST` features `[settled_cash_ratio, unsettled_cash_ratio,
+  invested_exposure_ratio, has_missing_mark, drawdown_ratio, risk_blocked,
+  cand0_expected_net_scaled, cand0_mom5_scaled, cand1_expected_net_scaled,
+  cand1_mom5_scaled, breadth_advancing_share, remaining_steps_fraction]`.
+- **Action space (`Discrete(5)`) and `action_masks()`:**
+  `0: HOLD_OR_SETTLE` (always legal), `1: BUY_CAND0_HALF` (`INR 5,000`),
+  `2: BUY_CAND0_FULL` (`INR 10,000`), `3: BUY_CAND1_HALF` (`INR 5,000`),
+  `4: REDUCE_HALF_OR_EXIT` (`50%` reduction / due exit). Even if an unmasked
+  policy proposes an invalid buy, the simulator independently vetoes breaches
+  of `ISSUER_CAP` (`INR 15,000`), `SECTOR_CAP` (`INR 25,000`), `T+1` unsettled
+  cash (`available = cash - unsettled - 1,000`), `DAILY_LOSS` (`INR 2,000`),
+  `DRAWDOWN` (`INR 3,000`) or missing marks, recording `info["vetoes"]` and
+  preserving reconciled balances (`_reconcile`).
+- **Rewards, penalties and missing marks:** When all open positions are priced,
+  `reward = (marked_equity - last_marked_equity) / INITIAL_CASH - dd_penalty - conc_penalty`,
+  where execution slippage and statutory/delivery charges are **already
+  embedded** in `marked_equity` and never subtracted twice; `dd_penalty` scales
+  incremental new drawdown (`weight 0.20`) and `conc_penalty` penalizes single
+  issuer exposure above `INR 12,000` (`weight 0.10`). When any held mark is
+  `None`, `reward = 0.0` (`reward_status = "unresolved_unpriced"`) without
+  inventing a price or updating `last_marked_equity`.
+- **Termination:** `terminated = true` at the final session of the episode;
+  `truncated = true` only when an explicit `max_episode_steps` cap stops early.
+
+#### Bounded Stable-Baselines3 PPO challenger (`ppo-challenger-card.v1`)
+
+[ppo_challenger.py](../src/agentic_trading_lab/ppo_challenger.py) runs a CPU-only
+`stable_baselines3.PPO` (`MlpPolicy`, `net_arch=[16, 16]`, `device="cpu"`, seed
+`11`) on earlier training episodes (`variants 0..2`), monitors validation
+episodes (`variants 3..4`) via `BoundedEarlyStopCallback`, and evaluates once on
+disjoint held-out episodes (`variants 5..8`) against `fixed_hold_cash`,
+`fixed_rule_selector` and `contextual_bandit_linucb`:
+
+- **Early stop, repeatability and veto logs:** `BoundedEarlyStopCallback`
+  halted training cleanly at `128 / 256` timesteps (`early_stopped = true`).
+  Repeated deterministic evaluation on the 4 held-out episodes matched
+  bit-for-bit (`repeatable_eval_verified = true`), logging `8` independent
+  simulator vetoes (`limit_veto:Issuer cap`) with zero balance discrepancies.
+- **Held-out uncertainty and non-activating decision:** Held-out mean episode
+  net-equity rewards were `0.0` (`fixed_hold_cash`), `+0.001045`
+  (`fixed_rule_selector`), `+0.003893` (`contextual_bandit_linucb`) and
+  `-0.001641` (`sb3_ppo_challenger`, peak RSS `348.40 MiB`). Paired 95%
+  bootstrap intervals (`[-0.004234, -0.001302]` vs fixed rule;
+  `[-0.007182, -0.003927]` vs bandit) were strictly negative after delivery
+  charges, recording `decision = "reject"`, `activated = false`,
+  `active_policy_changed = false` and `operational_book_writes = 0`.
 
 #### Evidence and limits of the pre-decision rule
 

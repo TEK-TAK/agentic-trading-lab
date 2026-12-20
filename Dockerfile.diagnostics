@@ -1,0 +1,17 @@
+# Isolated offline research diagnostics image (Optuna, River, SHAP).
+# Leaves the default market and worker images untouched.
+ARG WORKER_IMAGE=agentic-trading-lab-worker:r2p-supervised-v4
+FROM scratch AS staged
+
+FROM ${WORKER_IMAGE} AS research-diagnostics
+USER root
+COPY requirements-diagnostics.lock /tmp/requirements-diagnostics.lock
+RUN --network=none --mount=type=bind,from=staged,target=/staged \
+    python -m pip install --no-index --find-links=/staged --only-binary=:all: \
+        --no-cache-dir --no-compile --require-hashes --no-deps \
+        -r /tmp/requirements-diagnostics.lock \
+    && python -m pip check \
+    && rm -f /tmp/requirements-diagnostics.lock
+USER 10001:10001
+ENTRYPOINT ["agentic-lab"]
+CMD ["--help"]

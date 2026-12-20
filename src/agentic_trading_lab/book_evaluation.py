@@ -230,6 +230,61 @@ def _information(row: dict, limitations: list[str], *, expected_class: str = "fi
                           sorted(evidence)))
 
 
+def _apply_receipt(account: _Account, row: dict, previous: dict | None) -> None:
+    if row["step"] % 2:
+        if previous is None:
+            raise ReconciliationError("Missing plan for opening.")
+        account.execute(row["as_of"], _orders(previous), row["fills"])
+    else:
+        if row["fills"]:
+            raise ReconciliationError("A plan cannot contain executions.")
+        account.unsettled = _ZERO
+    account.check(row)
+
+
+def _observe_receipt(account: _Account, row: dict) -> None:
+    equity = Decimal(row["equity"]) if row["equity"] is not None else None
+    missing = []
+    if row["book_mode"] == _MULTI:
+        missing = [_key(p) for p in row["positions"] if p.get("mark") is None]
+        if not missing and equity is not None:
+            marked = sum(p["shares"] * Decimal(p["mark"]) for p in row["positions"])
+            if _q2(account.cash + marked) != equity:
+                raise ReconciliationError("Holding marks do not reconcile to equity.")
+    account.observe(row["as_of"], equity, missing)
+
+
+def checkpoint_performance(rows: list[dict]) -> list[dict]:
+    """Reconcile a committed book prefix without running quotes, research or a benchmark simulation."""
+    if not rows:
+        return []
+    account = _Account(Decimal(rows[0]["cash"]))
+    peak = account.start
+    for index, row in enumerate(rows):
+        _apply_receipt(account, row, rows[index - 1] if index else None)
+        # A 09:00 plan can retain yesterday's risk inputs. It has no new opening mark.
+        if index % 2 == 0 and account.lots:
+            account.observe(row["as_of"], None, list(account.lots))
+        else:
+            _observe_receipt(account, row)
+        point = account.marks[-1]
+        equity = point["net_equity"]
+        if equity is not None:
+            peak = max(peak, equity)
+            if row["book_mode"] == _MULTI:
+                # The simulator also marks after exits, before paying for new entries.
+                saved_peak = Decimal(row["peak_equity"])
+                if saved_peak < peak or Decimal(row["drawdown"]) != saved_peak - equity:
+                    raise ReconciliationError("Saved drawdown does not reconcile to the book peak.")
+                peak = saved_peak
+        point.update(
+            settled_cash=account.cash - account.unsettled,
+            net_pnl=equity - account.start if equity is not None else None,
+            drawdown=peak - equity if equity is not None else None,
+        )
+    return account.marks
+
+
 def _measure(
     rows: list[dict], listings: dict[_Key, Listing], limitations: list[str], *, data_class: str = "fictional",
 ) -> tuple[_Account, dict]:
@@ -257,9 +312,6 @@ def _measure(
         if (row["book_mode"], row["policy_version"], row["market"]) != (mode, policy, market):
             limitations.append("Market or portfolio policy changed within a book.")
         if step % 2 == 0:
-            if row["fills"]:
-                raise ReconciliationError("A plan cannot contain executions.")
-            account.unsettled = _ZERO
             if data_class == "historical":
                 if row.get("pre_decision"):
                     information.append(_information(row, limitations, expected_class="historical"))
@@ -281,19 +333,10 @@ def _measure(
                     schedule = multi._schedule(day, fill["venue"], "SELL" if "EXIT" in fill["action"] else "BUY")
                     if not schedule or fill["schedule_version"] != schedule.version:
                         limitations.append("Execution cost schedule differs from the fictional fixture.")
-            account.execute(at, _orders(rows[step - 1]), row["fills"])
-        account.check(row)
+        _apply_receipt(account, row, rows[step - 1] if step else None)
         # The intervening 09:00 single-position plan has no new mark by design.
         if step % 2 or step == len(rows) - 1:
-            equity = Decimal(row["equity"]) if row["equity"] is not None else None
-            missing = []
-            if mode == _MULTI:
-                missing = [_key(p) for p in row["positions"] if p.get("mark") is None]
-                if not missing and equity is not None:
-                    marked = sum(p["shares"] * Decimal(p["mark"]) for p in row["positions"])
-                    if _q2(account.cash + marked) != equity:
-                        raise ReconciliationError("Holding marks do not reconcile to equity.")
-            account.observe(at, equity, missing)
+            _observe_receipt(account, row)
     audit = first.get("pre_decision") or {}
     return account, {
         "experiment_id": scope[0], "book_id": scope[1], "book_mode": mode, "policy_version": policy,

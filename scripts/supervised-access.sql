@@ -33,6 +33,13 @@ GRANT USAGE ON SCHEMA public TO r2p_reader;
 GRANT USAGE ON SCHEMA research_v1 TO r2p_reader, r2p_checkpoint;
 GRANT SELECT ON
     research_v1.evidence_documents, research_v1.evidence_passages,
+    research_v1.readiness_observations, research_v1.market_events,
+    research_v1.event_work, research_v1.replay_controls, research_v1.replay_steps,
+    research_v1.exposure_relationships, research_v1.advisory_assessments,
+    research_v1.trials, research_v1.holdouts, research_v1.trial_results,
+    research_v1.trial_reviews, research_v1.trial_export_receipts,
+    research_v1.drift_reports, research_v1.drift_drafts, research_v1.drift_reviews,
+    research_v1.active_research_grants,
     research_v1.source_authorizations, research_v1.book_classes,
     research_v1.vector_models, research_v1.passage_embeddings
 TO r2p_reader;
@@ -41,23 +48,36 @@ GRANT SELECT ON
     research_v1.books, research_v1.runs, research_v1.frozen_runs,
     research_v1.run_controls, research_v1.run_checkpoints, research_v1.research_packets,
     research_v1.decisions, research_v1.reviews, research_v1.portfolio_steps,
-    research_v1.positions, research_v1.pending_exports, research_v1.export_receipts
+    research_v1.positions, research_v1.pending_exports, research_v1.export_receipts,
+    research_v1.connected_run_links, research_v1.connected_stage_receipts
 TO r2p_reader, r2p_checkpoint;
 GRANT INSERT ON
     research_v1.books, research_v1.book_classes, research_v1.runs, research_v1.frozen_runs,
     research_v1.run_controls, research_v1.run_checkpoints, research_v1.research_packets,
     research_v1.decisions, research_v1.reviews, research_v1.portfolio_steps,
-    research_v1.positions, research_v1.pending_exports, research_v1.export_receipts
+    research_v1.positions, research_v1.pending_exports, research_v1.export_receipts,
+    research_v1.connected_run_links, research_v1.connected_stage_receipts
 TO r2p_checkpoint;
+GRANT SELECT, INSERT ON research_v1.replay_controls, research_v1.advisory_assessments TO r2p_checkpoint;
 
 DO $$
 BEGIN
     IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'r2p_ingest') THEN
         GRANT CONNECT ON DATABASE postgres TO r2p_ingest;
         GRANT USAGE ON SCHEMA public, research_v1 TO r2p_ingest;
-        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA research_v1 TO r2p_ingest;
+        GRANT USAGE, SELECT ON SEQUENCE research_v1.evidence_documents_document_id_seq TO r2p_ingest;
+        GRANT SELECT ON research_v1.book_classes, research_v1.source_authorizations,
+            research_v1.ingestion_grants, research_v1.ingestion_revocations TO r2p_ingest;
+        GRANT INSERT ON research_v1.readiness_observations TO r2p_ingest;
+        GRANT SELECT ON research_v1.event_work, research_v1.replay_controls TO r2p_ingest;
+        GRANT INSERT (work_id, scope_id, snapshot_id, event_id, content_hash, cutoff, kind, rule_version,
+                      queued_at, deadline, available_at),
+              UPDATE (state, attempts, available_at, generation, lease_until, last_error, report, published_at)
+            ON research_v1.event_work TO r2p_ingest;
         GRANT SELECT, INSERT ON
-            research_v1.source_authorizations, research_v1.evidence_documents,
+            research_v1.market_events, research_v1.replay_steps,
+            research_v1.exposure_relationships, research_v1.advisory_assessments,
+            research_v1.evidence_documents,
             research_v1.evidence_passages, research_v1.vector_models, research_v1.passage_embeddings
         TO r2p_ingest;
     END IF;
@@ -72,21 +92,29 @@ BEGIN
             research_v1.run_controls, research_v1.run_checkpoints, research_v1.research_packets,
             research_v1.decisions, research_v1.reviews, research_v1.portfolio_steps,
             research_v1.positions, research_v1.pending_exports, research_v1.export_receipts,
-            research_v1.trials, research_v1.holdouts, research_v1.trial_results, research_v1.trial_reviews
+            research_v1.trials, research_v1.holdouts, research_v1.trial_results,
+            research_v1.trial_reviews, research_v1.trial_export_receipts,
+            research_v1.drift_reports, research_v1.drift_drafts, research_v1.drift_reviews
         TO r2p_trial;
-        GRANT INSERT ON research_v1.trials, research_v1.holdouts, research_v1.trial_results TO r2p_trial;
+        GRANT INSERT ON
+            research_v1.trials, research_v1.holdouts, research_v1.trial_results,
+            research_v1.trial_export_receipts,
+            research_v1.drift_reports, research_v1.drift_drafts
+        TO r2p_trial;
     END IF;
     IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'r2p_review') THEN
         GRANT CONNECT ON DATABASE postgres TO r2p_review;
         GRANT USAGE ON SCHEMA public, research_v1 TO r2p_review;
-        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA research_v1 TO r2p_review;
+        GRANT USAGE, SELECT ON SEQUENCE research_v1.evidence_documents_document_id_seq TO r2p_review;
         GRANT SELECT ON
-            research_v1.source_authorizations, research_v1.book_classes,
+            research_v1.books, research_v1.source_authorizations, research_v1.book_classes,
             research_v1.trials, research_v1.holdouts, research_v1.trial_results, research_v1.trial_reviews,
+            research_v1.drift_reports, research_v1.drift_drafts, research_v1.drift_reviews,
             research_v1.reviews, research_v1.evidence_documents, research_v1.evidence_passages
         TO r2p_review;
         GRANT INSERT ON
-            research_v1.trial_reviews, research_v1.evidence_documents, research_v1.evidence_passages
+            research_v1.trial_reviews, research_v1.drift_reviews,
+            research_v1.evidence_documents, research_v1.evidence_passages
         TO r2p_review;
     END IF;
 END

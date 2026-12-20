@@ -68,17 +68,23 @@ frozen snapshots and portfolio policies (`verdict: "historical paper"`).
 
 ### Deterministic Indian market & filing ingestion (`ingest-market`)
 
-Before `09:00 IST`, authorized read-only collectors run offline via the full
-worker (never inside an LLM tool call and never with order/portfolio tokens):
+These command shapes require the full worker and the isolated research
+socket. The owner must first record [separate grants for each operation](docs/market-data-and-paper-trading.md#ingestion-permission-matrix).
+Both stdin specifications require `source_policy` and `terms_sha256`.
+`bars` also requires [independently dated observation evidence](docs/market-data-and-paper-trading.md#upstox-request-contracts-and-offline-verification)
+and archived quotes for past openings. The command requires a provider
+connection; only the mock transport has been tested.
+Never run collectors inside an LLM tool call or with order/portfolio tokens.
 
 ```bash
+export RESEARCH_INGEST_URL="postgresql://r2p_ingest@/postgres?host=/run/r2p-pg"
+
 # Collect read-only Upstox Analytics candles/instruments into data/market/<batch_id>/
 agentic-lab ingest-market bars --batch-dir data/market/pilot-2025-11 \
   --token-path /run/secrets/upstox_readonly_token < batch-spec.json
 
 # Ingest corporate/XBRL/shareholding/Bulk-Block-SAST/ASM-GSM, FII/DII flows & RBI/Fed/EIA macro
-RESEARCH_INGEST_URL="postgresql://r2p_ingest@/research?host=/run/r2p-pg" \
-  agentic-lab ingest-market evidence --batch-dir data/market/pilot-2025-11 < evidence-spec.json
+agentic-lab ingest-market evidence --batch-dir data/market/pilot-2025-11 < evidence-spec.json
 
 # Verify < 09:00 IST DuckDB/Parquet snapshot integrity offline
 agentic-lab ingest-market verify --batch-dir data/market/pilot-2025-11 --session 2025-11-18
@@ -88,6 +94,121 @@ Feeds carrying `virtual_trading_prohibited` (such as restricted retail APIs),
 expired authorizations, or order/portfolio scopes fail closed before reading
 secrets or opening network sockets. See
 [collector rules and layout](docs/market-data-and-paper-trading.md#deterministic-indian-market-and-filing-ingestion).
+
+## Investor dashboard: local fixture preview
+
+The [dashboard](dashboard/) is a separate React, TypeScript and Vite project.
+It does not replace Streamlit or require Docker, a database, an account,
+provider credentials or the development gateway. Use Node.js 22.13 or newer
+and npm in the **same environment** (for example, both installed in WSL).
+From the checkout root:
+
+```bash
+cd dashboard
+npm ci --ignore-scripts --no-audit --no-fund
+npm run typecheck
+npm test
+npm run build
+npm run preview
+```
+
+Open [the local preview](http://127.0.0.1:4173/) while the command runs.
+Stop it with Ctrl+C. For editing, `npm run dev` uses
+[port 5173](http://127.0.0.1:5173/). Both commands bind only to loopback
+and stop if their port is occupied. The first install needs the public npm
+registry or a populated cache (`npm ci --offline --ignore-scripts --no-audit --no-fund`).
+Production assets include ECharts, icons and fonts locally. If another
+preview is running, do not bypass its lock or overwrite its build. To
+preview a separate build from `dashboard/` on a free port instead:
+
+```bash
+npm run build -- --outDir dist-saved
+python3 -m http.server 4174 --bind 127.0.0.1 --directory dist-saved
+```
+
+### Reading your fictional book
+
+The default view uses [21 saved checkpoint summaries](dashboard/src/receipts.json)
+from [a disposable fictional run](tests/investor_fixtures.py), not a live
+feed or the working database. **Three analysts** remains a coverage-only
+example; all six destinations (**Home**, **Markets**, **AI Research**,
+**Portfolio**, **Learning Centre** and **Advanced**) are populated for saved
+books.
+Use Tab, Enter and the arrow keys, or open **Navigation menu** on a small
+screen. **About this preview** shows the selection. Escape closes it.
+
+1. **Home:** choose **Five analysts**, **18 Dec 2026**, **09:16 · Opening**.
+   Four of six securities passed screening at 09:00. The later checkpoint
+   shows the simulated sale of Baywing and purchase of Dawn Skies. The chart
+   also has a labelled table. Eligibility is not a recommendation.
+2. **Portfolio:** of ₹90,087 total cash, ₹6,051 is waiting to settle. The
+   remaining ₹84,036 is settled. Do not add unsettled money to the total.
+   The 39 shares at ₹255 bring the book to ₹1,00,032. A ₹60 gain on sales
+   plus ₹0 change on open shares minus ₹28 fees leaves a ₹32 net gain.
+   Fees and results are cumulative, but the fills table shows this run only.
+3. **Multiple holdings:** the same date and time show two remaining positions.
+   “Below peak” is the drop in rupees from the highest recorded value, which
+   can occur between a sale and the next purchase. Choose **21 Dec** and
+   **09:16 · Exit day** to see the following day's missing opening prices.
+   “Not priced” means no reliable value is available, not a loss of everything.
+4. **Advanced:** choose **Delayed fuel data**. At the 09:00 cutoff, the
+   08:58 receipt was exactly 120 seconds old and therefore stale. Currency
+   evidence was optional. The missing benchmark is not a zero return.
+   These are saved observations, not a current service-health check.
+5. **Blocked entry vs. eligible exit:** when a session's research run is
+   `blocked` (for example, an unresolved specialist challenge or expired
+   deadline on 18 Dec after buying 12 Baywing shares at ₹500 on 17 Dec for
+   ₹93,991 settled cash after ₹9 charges), the 09:00 plan records
+   `decision_id = null` and forbids any new purchase. The 09:16 opening still
+   executes the eligible exit of the 12 Baywing shares at ₹505 (₹6,060 gross
+   minus ₹9 charges = ₹6,051 unsettled proceeds, ₹1,00,042 total cash, ₹18
+   cumulative fees and 0 shares held). Later shadow advisory explanations
+   append separately without altering earlier hashes, cash, fills or fees.
+6. **Markets and AI Research:** follow **Explore market impact** from a
+   warning on **Home** to **Markets**, then **Inspect AI Research** while
+   keeping the exact selected book, session and checkpoint. **Markets**
+   displays sample breadth (`priced / universe`), descriptive regime, SVG
+   opening price history (leaving unpriced openings such as 09:00 pre-open or
+   22 Dec exit day blank and unconnected rather than `₹0`), an SVG sector
+   heatmap, gainers/decliners with explicit text direction labels (`Up`,
+   `Down`, `Flat`, `Not priced`), a dated IST event timeline (oil, currency,
+   filings and shadow advisories) and keyboard-focusable table alternatives.
+   **AI Research** separates affected holdings, critic disagreements (such as
+   the 17 Dec oil reversal and 18 Dec rupee lease risk on Baywing), observed
+   prior price moves, structural hypotheses, contrary evidence, missing inputs,
+   conditions that would change the view and frozen citations.
+7. **Learning Centre:** choose **Five analysts**, **18 Dec 2026**, **09:16 ·
+   Opening** to see `3 / 30` settled pairs (`Engineering only · Inconclusive`),
+   `Insufficient sessions` for paired bootstrap uncertainty, `4` unresolved
+   18 Dec forecasts awaiting the next open, one `Draft · Proposal only`
+   hypothesis and one `Quarantined · Demo label` entry (both marked
+   `Excluded` from trusted context). Switch to **21 Dec 2026**, **09:16 · Exit
+   day** to see `7 / 30` settled pairs (`5` scored skips), forecast Brier
+   error `0.3132`, paired 95% gain interval `[-0.0783, -0.0519]`, measured
+   `50% – 75%` calibration (`60.71%` predicted vs `42.86%` observed) alongside
+   `Insufficient sample` empty bands, diagnostic misses (`Missed opportunity ·
+   skipped rise`, `Considered decline`, `Directional miss`), `4` unresolved
+   21 Dec forecasts, the human-verified Baywing lesson (`Approved · Human
+   review`, `Trusted after cutoff`) beside the remaining unapproved cargo
+   `Draft · Proposal only`, and book-wide MLflow outbox `pending` steps. The
+   viewer has no approve, replay or strategy-change controls.
+8. **Connected event research (no portfolio transaction):** choose **Connected
+   event research**, **17 Dec 2026**, and open **AI Research**. At **09:00 ·
+   Plan**, window `#0` (`Offline mock reader (fictional)`, `Shadow advisory
+   only`) shows `fixture-statistics` revision `1` (`+7.50%` oil rise,
+   `Headwind`), critic outcome `Passed (0/1 rechecks)`, affected companies and
+   disclosed/missing currency-lease unknowns. Switch to **09:01 · Update**
+   (`Rev 2 (replaces Rev 1)`, `Flat 0.00%`, `Neutral`) and then **11:31 ·
+   Correction** (`Rev 3 (replaces Rev 2)`, `Down -5.00%`, `Tailwind ·
+   Reversed`) while linked to the unchanged `09:00 IST` decision reference.
+   Open **Portfolio** on any of these three windows to verify `No portfolio
+   checkpoint` (`Research was saved without a book step. Balances are unknown,
+   not zero`).
+
+Reloading keeps the selected book, session, checkpoint and section. Only
+selection identifiers are stored in the browser. For an explicitly connected
+read-only deployment, see the [viewer API](docs/local-service-api.md#investor-dashboard-reads-supervised-v2-only).
+An unavailable viewer never silently switches to sample numbers.
 
 ## Research before a portfolio decision
 

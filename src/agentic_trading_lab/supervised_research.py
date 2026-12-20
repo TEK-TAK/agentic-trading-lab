@@ -1,19 +1,22 @@
 """Supervise one fictional research run. A research verdict is not a paper fill."""
 
 import asyncio
-from dataclasses import asdict
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Callable, Self
 
 from pydantic import model_validator
 
+from .llm_reader import ReaderPermissionError
 from .market import finalize_market
 from .offline_research import Estimate, estimate
 from .pre_decision import PlanReview
 from .research_context import FrozenResearchContext
 from .research_contracts import RunCheckpoint, Text
+from .research_pool import RESEARCH_WORKERS
 from .simulator import ValidationError
-from .specialists import Finding, ReaderPort, dispatch, investigate, join_research
+from .specialists import Finding, MockReader, ReaderPort, dispatch, investigate, join_research
 
 
 class ResearchStep(RunCheckpoint):
@@ -32,7 +35,8 @@ class ResearchStep(RunCheckpoint):
             raise ValueError("Attempt belongs to another run or exceeds the recorded budget.")
         if self.stage not in ("researching", "challenged", "blocked"):
             raise ValueError("Not a research checkpoint.")
-        if self.estimates and (self.stage != "challenged" or not self.attempts):
+        has_pending = any(self.context.questions(r) for r in self.context.active_roles())
+        if self.estimates and (self.stage != "challenged" or (has_pending and not self.attempts)):
             raise ValueError("Only a completed challenge can publish a forecast.")
         return self
 
@@ -66,7 +70,7 @@ class ResearchStep(RunCheckpoint):
         )
         data_class = manifest.data_class
         evaluation = "historical paper" if data_class == "historical" else "engineering only"
-        return PlanReview(decision, {
+        audit = {
             "version": self.context.run.graph_version, "reader": reader_mode, "simulated": reader_mode == "mock",
             "data_class": data_class, "evaluation": evaluation, "stages": stages,
             "status": "BLOCKED" if decision is None else "COMPLETE", "reason": self.blocked_reason,
@@ -78,7 +82,10 @@ class ResearchStep(RunCheckpoint):
                                                              for r in self.attempts],
             "estimates": [asdict(e) for e in self.estimates], "warnings": list(self.warnings),
             "rechecks": self.rechecks, "deadline": self.deadline.isoformat(),
-        })
+        }
+        if self.context.selective_plan is not None:
+            audit["selective_plan"] = self.context.selective_plan.model_dump(mode="json")
+        return PlanReview(decision, audit)
 
 
 async def supervise(
@@ -109,7 +116,12 @@ async def supervise(
 
     if remaining() <= 0:
         return record("research deadline expired")
-    if not attempts:
+    if context.run.manifest.readiness:
+        if not isinstance(reader, MockReader):
+            return record("Fictional readiness scenarios require the offline reader")
+        if not context.screen().ranked:
+            return record("No eligible entries after scenario screening")
+    if not attempts and any(context.questions(r) for r in context.active_roles()):
         if rechecks:
             return record("research recheck already reserved")
         if check_active:
@@ -119,6 +131,8 @@ async def supervise(
                 attempts = await dispatch(context, reader)
         except TimeoutError:
             return record("specialist deadline expired")
+        except ReaderPermissionError as exc:
+            return record(str(exc))
 
     if check_active:
         check_active()
@@ -161,3 +175,33 @@ async def supervise(
     if remaining() <= 0:
         return record("forecast deadline expired")
     return record(forecasts=forecasts)
+
+
+@dataclass(frozen=True)
+class InvestigationJob:
+    step: ResearchStep
+    save: Callable[[ResearchStep], None]
+    check_active: Callable[[], None] | None = None
+
+
+async def supervise_concurrent(
+    jobs: Sequence[InvestigationJob],
+    reader: ReaderPort,
+    *,
+    max_concurrent: int = RESEARCH_WORKERS,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> tuple[ResearchStep, ...]:
+    """Run multiple investigations with at most `max_concurrent` (default 2) in flight."""
+    if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or not (1 <= max_concurrent <= RESEARCH_WORKERS):
+        raise ValidationError(f"Concurrent investigations must be between 1 and {RESEARCH_WORKERS}.")
+    gate = asyncio.Semaphore(max_concurrent)
+
+    async def _run_one(job: InvestigationJob) -> ResearchStep:
+        async with gate:
+            return await supervise(
+                job.step, reader, job.save, clock=clock, check_active=job.check_active,
+            )
+
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(_run_one(job)) for job in jobs]
+    return tuple(task.result() for task in tasks)

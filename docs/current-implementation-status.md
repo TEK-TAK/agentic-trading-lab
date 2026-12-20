@@ -169,3 +169,46 @@ complete tool stack was deployed to a hosted cloud runtime.
 5. Update this status only when new implementation or runtime evidence is
    actually observed; keep OpenSpec task boxes aligned with their acceptance
    evidence.
+
+## Adaptive Market Intelligence snapshot (20 December 2026)
+
+On branch `dev/offline-market-decision` at base SHA
+`689ae8bfac1be3d4ead8cf6f4558eb31c7f4dae6` (uncommitted local implementation),
+all **36 of 36** tasks in
+[openspec/changes/adaptive-market-intelligence/tasks.md](../openspec/changes/adaptive-market-intelligence/tasks.md)
+have been implemented, verified in isolated `--network none` containers and
+disposable RAM-only PostgreSQL 17 clusters (`migrations 0001..0016`), and
+strictly validated (`openspec validate adaptive-market-intelligence --strict`).
+
+### Design gates vs. measured bottlenecks
+
+| Design gate (`design.md`) | Target / cap | Measured result | Decision |
+| --- | --- | --- | --- |
+| PostgreSQL event journal & bounded work queue | `21` queue slots (`20` impact + `1` risk), `2` concurrent workers, `0` lost events, `0` duplicates | `10,000` events across `5,000` securities replayed (`547.51 s`, `18.26 events/s`); `0` lost, `0` duplicate effects across `500` duplicate retries; queue delay `p50 = 556.2 ms`, `p95 = 814.2 ms` | **Retain PostgreSQL queue**; defer Redis / Redpanda until an intraday workload requires sustained `> 50 events/s` |
+| Status & viewer responsiveness under load | `p95 < 1,000 ms`, manual refresh, read-only viewer relay | `250` concurrent status polls under full queue load: `p50 = 6.24 ms`, `p95 = 11.21 ms`, `max = 18.76 ms`; all 6 React/TypeScript/Vite/ECharts destinations (`Home`, `Markets`, `AI Research`, `Portfolio`, `Learning Centre`, `Advanced`) verified | **Retain manual refresh & single ECharts SVG bundle**; defer SSE/WebSocket streaming, Lightweight Charts and Cytoscape.js |
+| Selective specialist research & shadow advisories | `<= 20` shortlist cap, separate held-risk review, `2` concurrent investigations, `<= 1` retry | `20` shortlisted + `4,980` deferred across `5,000` names; reversing oil/FX events update only `advisory_assessments` while leaving canonical hashes, cash, fills and fees byte-for-byte unchanged | **Retain existing LangGraph supervisor & shadow persistence**; zero permanent extra agent services |
+| Rust native acceleration (`atl_rust_core`) | Exact `Decimal` paise/rupee parity with Python fallback | `0` difference across all boundary turnovers and all 8 `multi_position_v1` book checkpoints (`fee_traces["rust"] == fee_traces["python_fallback"]`) | **Retain optional `atl_rust_core` with pure-Python fallback** |
+| Isolated diagnostics (`Dockerfile.diagnostics`) | Evaluate `Optuna`, `River` and `SHAP` outside default worker | Fixed 9-point grid (`0.2046` holdout Brier, `0` seed std) beat `Optuna` (`0.2118`); rolling thresholds (`6`-case delay) beat `River ADWIN` on short windows; `SHAP TreeExplainer` (`10.56 ms`, `0.0` additivity error) matched ablation (`Spearman 1.0`) | **Exclude all three from default `worker`**; retain `SHAP` in `Dockerfile.diagnostics` only, defer `Optuna` and `River` for short daily series |
+| Isolated CPU learning (`Dockerfile.training`) | `1` job, `2` threads, `2 GiB` cap, zero book writes, honest negative results | Peak RSS: GRU `489.5 MiB`, PPO `348.4 MiB`, 10k replay `301.1 MiB` (`+0 B` WSL swap delta); GRU (`7/30` pairs) -> `inconclusive`; LinUCB -> `inconclusive`; SB3 PPO (`-0.00164` vs `+0.00105` rule / `+0.00389` bandit, `8` logged vetoes) -> `reject` | **Retain existing WSL memory settings** (no `.wslconfig` change); keep `PyTorch` / `Gymnasium` / `SB3` strictly isolated and non-activating (`promoted = false`) |
+
+### Rollback, unobserved checks and next decision
+
+- **Non-activating approval and rollback:** Verified in
+  `tests/test_evaluation.py` and `tests/test_human_review_governance.py` via
+  `r2p_review`: `approve_paper` followed by `rollback` records exact version
+  lineage with `activates_change = false` and `0` mutations to `books`,
+  `decisions` or `portfolio_steps`. Legacy and demonstration approvals remain
+  preserved in audit tables while excluded from trusted `_research_passages`
+  retrieval.
+- **Explicitly unobserved checks:** Interactive Windows desktop UI responsiveness
+  during the 9-minute `10,000`-event container benchmark was `UNOBSERVED` from
+  the headless WSL2 test runner (WSL `/proc/meminfo` available memory stayed
+  between `2.92 GiB` and `3.19 GiB` with `+0 kB` swap change). Real broker
+  feeds, live schedules, external model providers and Hugging Face were
+  intentionally **not** enabled or contacted.
+- **Next decision for the owner:** Review the local uncommitted changes and
+  git-ignored `handoff/REPORT-689ae8b-ami-*-01.txt` artifacts on
+  `dev/offline-market-decision` before deciding whether to commit or archive the
+  `adaptive-market-intelligence` OpenSpec change. Keep the authorized one-month
+  historical pilot, forward paper validation and any WSL maintenance window
+  strictly separate and sequential.

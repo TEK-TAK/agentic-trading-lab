@@ -4,18 +4,38 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from math import prod
+from statistics import fmean, pstdev
 from typing import Literal, Self
 
+import sklearn
 from pydantic import Field, model_serializer, model_validator
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
-from .fictional_market import SESSIONS, market_day
-from .market import MarketScreen, market_digest
+from .exposure_graph import RelationshipPack, build_exposure_graph
+from .fictional_market import A, B, C, D, E, F, SESSIONS, market_day
+from .fundamental_features import FundamentalMacroPack, normalize_pct
+from .market import NOTIONAL_INR, MarketScreen, Move, market_digest
 from .offline_research import Indicators, indicators
 from .research_contracts import Identifier, Probability, Text, _Contract, _Record
 from .retrieval import session_cutoff_ist
 from .simulator import ValidationError
+
+SHADOW_FEATURE_FAMILIES = (
+    "market_breadth_v1",
+    "fundamental_exposure_v1",
+    "exposure_graph_v1",
+    "regime_anomaly_v1",
+)
+ShadowFeatureFamily = Literal[
+    "market_breadth_v1",
+    "fundamental_exposure_v1",
+    "exposure_graph_v1",
+    "regime_anomaly_v1",
+]
+_SECURITIES = (A, B, C, D, E, F)
+ISSUER_BY_CODE = {sec.code: sec.issuer for sec in _SECURITIES}
 
 
 class BookRef(_Record):
@@ -34,6 +54,7 @@ class TrialPlan(_Contract):
     baseline: Literal["fictional-frequency-20-v1"]
     candidate: Literal["scaled-logistic-sigmoid-v1", "lightgbm-sigmoid-v1"]
     features: Literal["five-session-indicators-v1"]
+    shadow_feature_family: ShadowFeatureFamily | None = None
     training_start: date
     calibration_sessions: int = Field(ge=1)
     test_sessions: tuple[date, ...] = Field(min_length=1)
@@ -80,10 +101,128 @@ class TrialPlan(_Contract):
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
-        for key in ("authorization_id", "reader_mode", "incumbent_prompt", "challenger_prompt"):
+        for key in (
+            "authorization_id",
+            "reader_mode",
+            "incumbent_prompt",
+            "challenger_prompt",
+            "shadow_feature_family",
+        ):
             if getattr(self, key) is None:
                 data.pop(key, None)
         return data
+
+
+def shadow_features_at_cutoff(
+    family: ShadowFeatureFamily | None,
+    *,
+    code: str,
+    moves: tuple[Move, ...],
+    universe_moves: dict[str, tuple[Move, ...]],
+    market_moves: tuple[Move, ...],
+    cutoff: datetime,
+    fundamentals_pack: FundamentalMacroPack | None = None,
+    relationships: RelationshipPack | None = None,
+) -> tuple[tuple[str, float], ...]:
+    """Compute a single leak-free shadow feature family strictly before cutoff."""
+    if family is None:
+        return ()
+
+    eligible_own = [m for m in moves if m.end_session < cutoff.date() and m.known_at < cutoff]
+    if not eligible_own:
+        raise ValidationError(f"No settled moves strictly before cutoff for {code}.")
+    prev_day = eligible_own[-1].end_session
+
+    if family == "market_breadth_v1":
+        prior_signs: list[bool] = []
+        for series_moves in universe_moves.values():
+            m_last = next(
+                (m for m in reversed(series_moves) if m.end_session == prev_day and m.known_at < cutoff),
+                None,
+            )
+            if m_last is not None:
+                prior_signs.append(m_last.change_inr > 0)
+        breadth_share = sum(prior_signs) / len(prior_signs) if prior_signs else 0.0
+
+        win5 = [m.end_session for m in eligible_own[-5:]]
+        mkt_map = {
+            m.end_session: float(m.change_inr / NOTIONAL_INR)
+            for m in market_moves
+            if m.end_session < cutoff.date() and m.known_at < cutoff
+        }
+        if len(win5) == 5 and all(d in mkt_map for d in win5):
+            own_g = prod(1.0 + float(m.change_inr / NOTIONAL_INR) for m in eligible_own[-5:])
+            mkt_g = prod(1.0 + mkt_map[d] for d in win5)
+            mkt_known = 1.0
+            mkt_excess = 100.0 * (own_g - mkt_g)
+        else:
+            mkt_known = 0.0
+            mkt_excess = 0.0
+        return (
+            ("breadth_advancing_share", float(breadth_share)),
+            ("market_benchmark_known", mkt_known),
+            ("market_excess_5_pct", float(mkt_excess)),
+        )
+
+    if family == "fundamental_exposure_v1":
+        issuer = ISSUER_BY_CODE.get(code, code)
+        fuel_known = 0.0
+        fuel_ratio = 0.0
+        fx_known = 0.0
+        if fundamentals_pack is not None:
+            admitted = [
+                f for f in fundamentals_pack.fundamentals
+                if f.issuer == issuer and f.kind == "reported"
+                and f.published_at < cutoff and f.received_at < cutoff and f.available_from < cutoff
+            ]
+            if admitted:
+                admitted.sort(key=lambda r: (r.period_end, r.revision, r.available_from))
+                latest_f = admitted[-1]
+                if latest_f.fuel_hedge is not None and latest_f.fuel_hedge.value is not None:
+                    fh, _ = normalize_pct(latest_f.fuel_hedge.value, latest_f.fuel_hedge.unit)
+                    if fh is not None and Decimal("0") <= fh <= Decimal("100"):
+                        fuel_known = 1.0
+                        fuel_ratio = float(fh) / 100.0
+                if latest_f.fx_hedge is not None and latest_f.fx_hedge.value is not None:
+                    fxh, _ = normalize_pct(latest_f.fx_hedge.value, latest_f.fx_hedge.unit)
+                    if fxh is not None and Decimal("0") <= fxh <= Decimal("100"):
+                        fx_known = 1.0
+        return (
+            ("fuel_hedge_known", fuel_known),
+            ("fuel_hedge_ratio", fuel_ratio),
+            ("fx_hedge_known", fx_known),
+        )
+
+    if family == "exposure_graph_v1":
+        graph = build_exposure_graph(relationships, cutoff) if relationships is not None else None
+        return (
+            ("direct_oil_sensitivity", graph.factor_sensitivity("oil", code) if graph else 0.0),
+            ("direct_fx_sensitivity", graph.factor_sensitivity("usdinr", code) if graph else 0.0),
+        )
+
+    if family == "regime_anomaly_v1":
+        recent5 = [100.0 * float(m.change_inr / NOTIONAL_INR) for m in eligible_own[-5:]]
+        if len(recent5) >= 5:
+            base4 = recent5[:-1]
+            sigma = pstdev(base4)
+            z_val = (recent5[-1] - fmean(base4)) / sigma if sigma > 1e-12 else 0.0
+        else:
+            z_val = 0.0
+        cross_rets: list[float] = []
+        for series_moves in universe_moves.values():
+            m_last = next(
+                (m for m in reversed(series_moves) if m.end_session == prev_day and m.known_at < cutoff),
+                None,
+            )
+            if m_last is not None:
+                cross_rets.append(100.0 * float(m_last.change_inr / NOTIONAL_INR))
+        disp = pstdev(cross_rets) if len(cross_rets) >= 2 else 0.0
+        return (
+            ("pre_spike_return_zscore", float(z_val)),
+            ("cross_sectional_dispersion_pct", float(disp)),
+        )
+
+    raise ValidationError(f"Unsupported shadow_feature_family: {family}")
 
 
 @dataclass(frozen=True)
@@ -94,21 +233,28 @@ class TrainingRow:
     target_end: date
     known_at: datetime | None
     rose: bool | None
+    shadow_features: tuple[tuple[str, float], ...] = ()
 
 
 def training_sample(
-    plan: TrialPlan, *, screens: dict[date, MarketScreen] | None = None,
+    plan: TrialPlan,
+    *,
+    screens: dict[date, MarketScreen] | None = None,
+    fundamentals_pack: FundamentalMacroPack | None = None,
+    relationships: RelationshipPack | None = None,
 ) -> list[TrainingRow]:
     """A label ending at open i cannot contribute to features at the preceding 09:00."""
     if plan.data_class == "fictional":
         history = market_day(plan.test_sessions[-1].isoformat()).history
         sector = tuple(m for m in history if m.series == "sector")
+        market_bench = tuple(m for m in history if m.series == "market")
         by_code = {code: tuple(m for m in history if m.series == code) for code in plan.universe}
     else:
         if not screens:
             raise ValidationError("Historical training_sample requires frozen screens.")
         latest_screen = screens[plan.test_sessions[-1]]
         sector = tuple(latest_screen.benchmarks.get("sector", ()))
+        market_bench = tuple(latest_screen.benchmarks.get("market", ()))
         by_code = {}
         for row in (*latest_screen.ranked, *latest_screen.excluded):
             code = row.candidate.security.code
@@ -122,16 +268,41 @@ def training_sample(
             if day < plan.training_start:
                 continue
             cutoff = session_cutoff_ist(day.isoformat(), "09:00")
+            prefix_universe = {
+                other: tuple(m for m in u_moves if m.end_session < day and m.known_at < cutoff)
+                for other, u_moves in by_code.items()
+            }
+            shadow = shadow_features_at_cutoff(
+                plan.shadow_feature_family,
+                code=code,
+                moves=moves[:i - 1],
+                universe_moves=prefix_universe,
+                market_moves=market_bench,
+                cutoff=cutoff,
+                fundamentals_pack=fundamentals_pack,
+                relationships=relationships,
+            )
             rows.append(TrainingRow(day, code, indicators(moves[:i - 1], sector, cutoff),
-                                    moves[i].end_session, moves[i].known_at, moves[i].change_inr > 0))
+                                    moves[i].end_session, moves[i].known_at, moves[i].change_inr > 0, shadow))
     return rows
 
 
-def _values(features: Indicators) -> list[float]:
-    return list(asdict(features).values())
+def _values(features: Indicators, shadow: tuple[tuple[str, float], ...] = ()) -> list[float]:
+    return [*asdict(features).values(), *(val for _, val in shadow)]
 
 
-def walk_forward(plan: TrialPlan, rows: list[TrainingRow], screens: dict[date, MarketScreen]) -> list[dict]:
+def _feature_names(features: Indicators, shadow: tuple[tuple[str, float], ...] = ()) -> list[str]:
+    return [*asdict(features).keys(), *(name for name, _ in shadow)]
+
+
+def walk_forward(
+    plan: TrialPlan,
+    rows: list[TrainingRow],
+    screens: dict[date, MarketScreen],
+    *,
+    fundamentals_pack: FundamentalMacroPack | None = None,
+    relationships: RelationshipPack | None = None,
+) -> list[dict]:
     """Fit a fresh scaler, model and later sigmoid for each preregistered test date."""
     by_date: dict[date, list[TrainingRow]] = defaultdict(list)
     for row in sorted(rows, key=lambda r: (r.session, r.code)):
@@ -173,9 +344,11 @@ def walk_forward(plan: TrialPlan, rows: list[TrainingRow], screens: dict[date, M
             fold["reason"] = "insufficient settled training or calibration labels"
             continue
         scale = StandardScaler()
-        x = scale.fit_transform([_values(r.features) for r in train])
-        cal_x = scale.transform([_values(r.features) for r in calibrate])
+        x = scale.fit_transform([_values(r.features, r.shadow_features) for r in train])
+        cal_x = scale.transform([_values(r.features, r.shadow_features) for r in calibrate])
+        f_names = _feature_names(train[0].features, train[0].shadow_features)
         if plan.candidate == "lightgbm-sigmoid-v1":
+            import lightgbm
             from lightgbm import LGBMClassifier
 
             model = LGBMClassifier(
@@ -194,6 +367,7 @@ def walk_forward(plan: TrialPlan, rows: list[TrainingRow], screens: dict[date, M
                 "calibration_slope": float(sigmoid.coef_[0, 0]),
                 "calibration_intercept": float(sigmoid.intercept_[0]),
             }
+            dep_versions = {"scikit_learn": sklearn.__version__, "lightgbm": lightgbm.__version__}
         else:
             model = LogisticRegression(solver="lbfgs", max_iter=500).fit(x, [r.rose for r in train])
             scores = model.decision_function(cal_x).reshape(-1, 1)
@@ -205,20 +379,44 @@ def walk_forward(plan: TrialPlan, rows: list[TrainingRow], screens: dict[date, M
                 "coefficients": model.coef_[0].tolist(), "intercept": float(model.intercept_[0]),
                 "calibration_slope": float(sigmoid.coef_[0, 0]), "calibration_intercept": float(sigmoid.intercept_[0]),
             }
+            dep_versions = {"scikit_learn": sklearn.__version__}
+        if plan.shadow_feature_family is not None:
+            fitted["shadow_feature_family"] = plan.shadow_feature_family
+            fitted["feature_names"] = f_names
+            fitted["feature_hash"] = market_digest((plan.features, plan.shadow_feature_family, f_names))
+            fitted["random_seed"] = 0
+            fitted["dependency_versions"] = dep_versions
         fold["fit"] = fitted
         fold["fit_id"] = market_digest(fitted)
+        screen_universe_moves = {
+            item.candidate.security.code: item.candidate.history
+            for item in (*screen.ranked, *screen.excluded)
+            if item.candidate.security.code in plan.universe
+        }
+        screen_market_moves = tuple(screen.benchmarks.get("market", ()))
         for ranked in screen.ranked:
             candidate = ranked.candidate
             if candidate.security.code not in plan.universe:
                 continue
             features = indicators(candidate.history, screen.benchmarks["sector"], screen.cutoff)
-            scaled_feat = scale.transform([_values(features)])
+            shadow = shadow_features_at_cutoff(
+                plan.shadow_feature_family,
+                code=candidate.security.code,
+                moves=candidate.history,
+                universe_moves=screen_universe_moves,
+                market_moves=screen_market_moves,
+                cutoff=screen.cutoff,
+                fundamentals_pack=fundamentals_pack,
+                relationships=relationships,
+            )
+            scaled_feat = scale.transform([_values(features, shadow)])
             if plan.candidate == "lightgbm-sigmoid-v1":
                 raw = model.predict(scaled_feat, raw_score=True).reshape(-1, 1)
             else:
                 raw = model.decision_function(scaled_feat).reshape(-1, 1)
+            pred_features = {**asdict(features), **dict(shadow)}
             fold["predictions"][candidate.security.code] = {
-                "features": asdict(features), "venue": candidate.chosen_venue,
+                "features": pred_features, "venue": candidate.chosen_venue,
                 "baseline": float(ranked.forecast.probability),
                 "candidate": float(sigmoid.predict_proba(raw)[0, 1]),
             }

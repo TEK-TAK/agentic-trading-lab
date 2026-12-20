@@ -1291,7 +1291,15 @@ agentic-lab migrate-research
 ```
 
 Expect `0001_runs.sql`, `0002_evidence.sql`, `0003_portfolio.sql`,
-`0004_evaluation.sql` and `0005_historical_and_embeddings.sql`, then `{"applied": []}`. A transaction-scoped lock serializes upgrades. The
+`0004_evaluation.sql`, `0005_historical_and_embeddings.sql`,
+`0006_readiness_observations.sql`, `0007_ingestion_grants.sql`,
+`0008_research_provenance.sql`, `0009_market_events.sql`,
+`0010_event_work.sql`, `0011_replay_steps.sql`,
+`0012_exposure_relationships.sql`, `0013_advisory_findings.sql`,
+`0014_trial_export_receipts.sql`, `0015_drift_reports_and_drafts.sql`,
+`0016_verified_human_reviews.sql` and
+`0017_connected_event_research.sql`, then
+`{"applied": []}`. A transaction-scoped lock serializes upgrades. The
 runner checks the entire applied prefix in `research_v1.schema_migrations`
 before committing the pending files together. Stop on missing, reordered
 or changed history. Restore the matching package; add a new numbered file
@@ -1305,16 +1313,141 @@ do not rewrite old steps. Every evidence revision must declare its scope:
 only, and `book` has both. Cases and lessons are book-only. The schema
 does not grant runtime access or deliver pending exports.
 
+The [sixth migration](src/agentic_trading_lab/research_migrations/0006_readiness_observations.sql)
+adds `research_v1.readiness_observations` without backfilling results from old
+receipts. Each source, adapter version, data class, purpose and destination
+can record one observation per instant. Use timezone-aware timestamps and a
+SHA-256 evidence reference, not a URL, credential or raw response. A repeated
+key is rejected; record a later check as a new row. Updates, deletes and
+truncation are forbidden.
+
+The [seventh migration](src/agentic_trading_lab/research_migrations/0007_ingestion_grants.sql)
+adds append-only ingestion grants and revocations. It preserves old terms but
+creates no approvals. On an already bootstrapped test store it replaces the
+ingest role's source registration privilege with read access to these records.
+Only the owner records terms, grants and revocations; `r2p_ingest` can read
+all three, never issue them. See the [purpose and destination matrix](docs/market-data-and-paper-trading.md#ingestion-permission-matrix).
+
+The [eighth migration](src/agentic_trading_lab/research_migrations/0008_research_provenance.sql)
+records the normalized revision digest on new historical documents and
+exposes current grants through `research_v1.active_research_grants`. The
+reader can select this view, not the underlying grant or revocation tables.
+Old rows are not rewritten or implicitly authorized. Use a newly reviewed
+revision for fresh historical retrieval. See [research denial reasons](docs/market-data-and-paper-trading.md#research-permissions-and-denial-reasons).
+
+Configuration, authentication and permission are separate observations, not
+grants. Record expected cadence and maximum age in positive seconds. Complete
+or partial coverage requires a valid receipt no later than the observation.
+A failed check may retain an earlier receipt with a categorized failure;
+neither the receipt nor installing the table verifies current readiness.
+This migration starts no collectors and does not change the dashboard.
+
+The [ninth migration](src/agentic_trading_lab/research_migrations/0009_market_events.sql)
+adds the append-only [fictional event journal](docs/market-data-and-paper-trading.md#fictional-event-journal).
+Only `r2p_ingest` can append and read back deliveries; `r2p_reader` can
+only read them. The other runtime roles have no journal access. On upgrade,
+the corresponding role must already have its evidence document privilege
+to receive the journal grant. No event starts a worker or advances a book.
+
+The [tenth migration](src/agentic_trading_lab/research_migrations/0010_event_work.sql)
+adds `event_work` and append-only `replay_controls`. `r2p_ingest` can insert
+work inputs and update only processing fields, not deadlines or identities.
+`r2p_reader` can inspect progress and reports. Only `r2p_checkpoint` among
+runtime roles can append control generations. On upgrade these grants
+require the corresponding pre-existing journal or run-control privileges.
+Terminal work cannot be rewritten. This migration starts no consumer;
+see [manual recovery](docs/market-data-and-paper-trading.md#manual-event-queue-and-recovery).
+
+The [eleventh migration](src/agentic_trading_lab/research_migrations/0011_replay_steps.sql)
+adds append-only `replay_steps` for the fictional oil and currency scenario.
+The ingest role saves replay receipts and a separate, non-executable morning
+plan; the reader can inspect them. Neither gets new book permissions. On
+upgrade these grants require the corresponding queue privileges.
+
+The [twelfth migration](src/agentic_trading_lab/research_migrations/0012_exposure_relationships.sql)
+adds append-only `exposure_relationships` for the [dated NetworkX exposure graph](docs/market-data-and-paper-trading.md#dated-exposure-graph-and-explanation-format-exposure-graphv1).
+Only `r2p_ingest` can append and read back versioned relationship deliveries;
+`r2p_reader` can read them, and the other runtime roles have no access. On
+upgrade these grants require the corresponding `market_events` privileges.
+
+The [thirteenth migration](src/agentic_trading_lab/research_migrations/0013_advisory_findings.sql)
+adds append-only `advisory_assessments` for shadow explanations and supplemental
+findings, kept separate from canonical `decisions` and `portfolio_steps`.
+`r2p_checkpoint` and `r2p_ingest` can append and read assessments; `r2p_reader`
+can read them. Updates, deletes and truncation are rejected.
+
+The [fourteenth migration](src/agentic_trading_lab/research_migrations/0014_trial_export_receipts.sql)
+adds append-only `trial_export_receipts` for crash-safe MLflow reconciliation of
+preregistered walk-forward trials. `r2p_trial` can append and read trial export
+receipts; `r2p_reader` can read trials, holdouts, results, reviews and export
+receipts. Updates, deletes and truncation are rejected.
+
+The [fifteenth migration](src/agentic_trading_lab/research_migrations/0015_drift_reports_and_drafts.sql)
+adds append-only `drift_reports` and deduplicated `drift_drafts` for recurring
+forecast-miss diagnostics grouped by regime and sector. `r2p_trial` can append
+and read reports and drafts; `r2p_review` and `r2p_reader` can read them.
+Updates, deletes and truncation are rejected.
+
+The [sixteenth migration](src/agentic_trading_lab/research_migrations/0016_verified_human_reviews.sql)
+adds `review_origin` and `recorded_by_role` provenance to `trial_reviews`,
+`verified_review_id` to `evidence_documents`, and append-only `drift_reviews`
+with database triggers blocking automated worker roles (`r2p_trial`,
+`r2p_checkpoint`, `r2p_ingest`, `r2p_reader`, `r2p_tracking`) from recording
+human reviews. Legacy records are preserved, while unverified or demonstration
+lesson approvals are excluded from trusted retrieval.
+
+The [seventeenth migration](src/agentic_trading_lab/research_migrations/0017_connected_event_research.sql)
+adds append-only `connected_run_links` and `connected_stage_receipts` to bind
+scoped fictional event-research runs and window stages without mutating books or
+replay receipts. `r2p_checkpoint` has `SELECT, INSERT` on both tables;
+`r2p_reader` has `SELECT` only, and the other runtime roles (`r2p_ingest`,
+`r2p_trial`, `r2p_review` and `r2p_tracking`) are denied access. Updates,
+deletes and truncation are rejected. Restarting the API performs no automatic
+connected work: pause and resume explicitly to reclaim unfinished stages, or
+cancel pending connected runs and omit `replay_dsn` to roll back admission
+while preserving all committed receipts and applied migrations.
+
+### Isolated CPU learning target (`cpu-training`, opt-in)
+
+`PyTorch` (`torch==2.16.0+cpu`), `Gymnasium` (`gymnasium==1.4.0`) and
+`Stable-Baselines3` (`stable-baselines3==2.9.2`) are **excluded from the
+default `market` and `worker` targets** so lightweight CLI commands keep pure
+stdlib startup. Build and run them only via
+[Dockerfile.training](Dockerfile.training),
+[requirements-training.lock](requirements-training.lock) and
+[compose.training.yaml](compose.training.yaml) (`--profile cpu-training`):
+
+- **Resource caps:** `network_mode: none`, `read_only: true`, `cpus: 2.0`,
+  `mem_limit: 2g`, `memswap_limit: 2g`, `pids_limit: 128`, `OMP_NUM_THREADS=2`,
+  `TORCH_NUM_THREADS=2` and `ATL_TRAINING_MAX_JOBS=1`. Do **not** alter host
+  `.wslconfig` or desktop memory settings.
+- **No gateway or book-write access:** [cpu_training.py](src/agentic_trading_lab/cpu_training.py)
+  rejects `DATABASE_URL`, `RESEARCH_CHECKPOINT_URL`, `RESEARCH_INGEST_URL`,
+  `RESEARCH_REVIEW_URL`, `OMNIROUTE_URL`, `READER_API_URL` and any role holding
+  `INSERT/UPDATE/DELETE` on `books`, `portfolio_steps`, `decisions` or review
+  tables.
+- **Resource sampling and cleanup:** `run_bounded_cpu_job` captures
+  `before_resources`, `peak_resources` and `after_resources` (`process_rss_bytes`,
+  `cgroup_current_bytes`, `cgroup_max_bytes`, `guest_mem_total_bytes`,
+  `guest_mem_available_bytes`, `guest_swap_used_bytes` from `/proc/meminfo` and
+  `/sys/fs/cgroup/memory.*`). On cancellation or a memory, wall-time or step
+  ceiling, training stops immediately, runs `gc.collect()`, releases the
+  single-job lock and returns `judgement = "incomplete_evidence"` with
+  `active_policy_changed = false`. Remove ephemeral containers with `--rm` (or
+  `docker compose -f compose.training.yaml --profile cpu-training down`) and
+  delete temporary wheel directories after building.
+
 For the [migration tests](tests/test_research_migrations.py) use a fresh
 network-disabled, RAM-only cluster named `r2p-migration-test` with listening
 addresses disabled and an isolated socket at `/run/r2p-test`. The test
 fixture uses the image's `www-data` OS identity for peer authentication as
 the disposable cluster owner, not as proof of application-role privileges.
-Mount the checkout's `src`, `tests` and three legacy `scripts/research-*.sql`
-files read-only in the test worker. Run from the project root:
+Mount the checkout's `src`, `tests`, `fixtures`, three legacy `scripts/research-*.sql`
+files and `scripts/supervised-access.sql` read-only in the test worker.
+Run from the project root:
 
 ```bash
-R2P_MIGRATION_TEST=1 PYTHONPATH=src python -B -m unittest discover -s tests -p test_research_migrations.py
+R2P_MIGRATION_TEST=1 PYTHONPATH=src python -B -m unittest discover -s tests -k test_research_migrations -k test_event_journal
 ```
 
 The tests refuse a different cluster name or TCP listener and create
@@ -1332,6 +1465,14 @@ listeners too (`Get-NetTCPConnection -State Listen` in PowerShell). Never
 stop another listener. Use the [offline build](#reproducible-offline-worker)
 with the current source, a verified stage and an unused tag. The API and
 both UIs must resolve to the same image ID.
+
+Manual replay is **off by default**. For a new isolated exercise only,
+use an image built from this checkout, the optional `r2p_ingest` peer and
+the mock reader. Set `R2P_REPLAY=oil-fx.v1` in that project's shell before
+rendering the supervised overlay. The API opens a separate socket pool using
+`RESEARCH_V2_REPLAY_URL`; only the operator UI gets the replay controls.
+Do not point this at a running project or mix it with a live reader.
+See the [three-step walkthrough](docs/local-service-api.md#manual-oil-and-currency-replay).
 
 ```bash
 project=lab-r2p-example  # replace with the fresh test project's name
@@ -1352,8 +1493,9 @@ ss -ltn
 Require `r2p-supervised-test||t` and network mode `none`. The database
 image supplies the PostgreSQL bootstrap identity (UID 999). Use it only
 for isolated maintenance, never to run the API. The [peer rules](scripts/supervised-hba.conf)
-and [identity map](scripts/supervised-ident.conf) accept the two API roles
-from UID 33 and the tracker from UID 65534. Only the API and optional
+and [identity map](scripts/supervised-ident.conf) accept the checkpoint and
+reader roles and the optional offline peers from UID 33, and the tracker
+from UID 65534. Only the API and optional
 tracker mount the runtime socket. No TCP, database password or fallback
 connection is used. Do **not** run the older research SQL or D1 setup.
 If Docker reports exhausted address pools, stop before starting more
@@ -1373,7 +1515,7 @@ migrate=(docker run --rm --pull never --network none --read-only --user 999:999 
 "${migrate[@]}" && "${migrate[@]}"
 ```
 
-**Owner only, once**, after the five checksums match and before any book
+**Owner only, once**, after the thirteen checksums match and before any book
 exists: create the passwordless, non-owner logins (three runtime service
 roles plus optional offline `r2p_ingest`, `r2p_trial`, and `r2p_review`
 roles) and apply [restricted grants](scripts/supervised-access.sql) in one
@@ -1395,6 +1537,12 @@ or approve trials. Offline `r2p_ingest`, `r2p_trial` and `r2p_review`
 roles isolate batch ingestion, trial evaluation and human review from
 book execution. Only the tracking role owns `mlflow_tracking`; it cannot
 access the book.
+
+For readiness observations only, `r2p_ingest` has `INSERT` only and
+`r2p_reader` has `SELECT` only. The checkpoint, tracking, trial and review
+roles have no access to that table. If the optional ingest role is absent,
+no runtime role can append observations. Apply grants only in the fresh
+project above; do not rerun the bootstrap on a populated deployment.
 
 ```bash
 for pair in 33:r2p_reader 33:r2p_checkpoint 33:r2p_ingest 33:r2p_trial 33:r2p_review 65534:r2p_tracking; do
@@ -1427,9 +1575,10 @@ authorized test project, set `MARKET_READER=live_llm`, `READER_API_BASE`
 (approved OmniRoute, LiteLLM, or direct OpenAI-compatible URL; Hugging
 Face URLs are rejected), `READER_MODEL`, `READER_ROUTE_CLASS`
 (`omniroute`, `litellm`, or `direct_api`), `READER_PROMPT_VERSION`, and
-mount `READER_API_KEY_FILE` read-only from `.secrets/`. Every excerpt in
-the frozen context must carry `external_model` in `permitted_uses` before
-any outbound call is made; saved runs replay, advance, and export with
+mount `READER_API_KEY_FILE` read-only from `.secrets/`. Configuration cannot
+grant external use. The default fictional market is local-only. Reader
+settings are never defaults for embeddings. Each new reader request needs
+independent permission for every input; saved runs replay, advance, and export with
 the gateway stopped. Start the optional private tracker separately:
 `"${stack[@]}" --profile tracking up --no-recreate --no-build --pull never --wait --wait-timeout 150 mlflow`.
 Only retry a pending export for its original run. Do not replay a fill.

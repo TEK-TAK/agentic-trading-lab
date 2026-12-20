@@ -1,6 +1,10 @@
 **
 !Dockerfile
+!Dockerfile.diagnostics
+!Dockerfile.training
 !requirements.lock
+!requirements-diagnostics.lock
+!requirements-training.lock
 !pyproject.toml
 !src/
 !src/**
@@ -9,6 +13,13 @@
 !tests/
 !tests/**
 !scripts/init-d1-secrets.py
+!rust/
+!rust/atl_core/
+!rust/atl_core/Cargo.toml
+!rust/atl_core/pyproject.toml
+!rust/atl_core/src/
+!rust/atl_core/src/**
+!rust/atl_core/*.so
 !vault/
 !vault/Example.md
 **/__pycache__/

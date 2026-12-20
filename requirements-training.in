@@ -1,0 +1,5 @@
+# Isolated CPU-only learning experiments extras (Group 8).
+# Never install in the default market or worker targets; no CUDA packages.
+torch==2.16.0+cpu
+gymnasium==1.4.0
+stable-baselines3==2.9.2

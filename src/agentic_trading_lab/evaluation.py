@@ -141,7 +141,12 @@ def assess_trial(plan: TrialPlan, books: dict, forecasts: dict, evidence: dict, 
 
 
 def evaluate_trial(
-    dsn: str, trial_id: str, *, observations_override: dict | None = None,
+    dsn: str,
+    trial_id: str,
+    *,
+    observations_override: dict | None = None,
+    fundamentals_pack=None,
+    relationships=None,
 ) -> dict:
     plan, existing = inspect_trial(dsn, trial_id)
     if existing is not None:
@@ -168,8 +173,17 @@ def evaluate_trial(
         data_class=plan.data_class, listings_override=listings_override,
         observations_override=observations_override,
     )
-    rows = training_sample(plan, screens=screens if plan.data_class == "historical" else None)
-    folds = walk_forward(plan, rows, screens)
+    rows = training_sample(
+        plan,
+        screens=screens if plan.data_class == "historical" else None,
+        fundamentals_pack=fundamentals_pack,
+        relationships=relationships,
+    )
+    folds = walk_forward(
+        plan, rows, screens,
+        fundamentals_pack=fundamentals_pack,
+        relationships=relationships,
+    )
     as_of = max(datetime.fromisoformat(book[-1]["as_of"]) for book in (left, right)) + timedelta(seconds=1)
     forecasts = score_forecasts(plan, folds, reviews, as_of=as_of)
     evidence = {"incumbent": baseline_evidence, "challenger": candidate_evidence}
@@ -190,4 +204,6 @@ def evaluate_trial(
         **assess_trial(plan, books, forecasts, evidence, blocked),
         "attribution": attribution,
     }
+    if plan.shadow_feature_family is not None:
+        payload["shadow_feature_family"] = plan.shadow_feature_family
     return save_result(dsn, plan, payload)

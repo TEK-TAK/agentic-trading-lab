@@ -6,12 +6,17 @@ from typing import Literal, Self
 
 import psycopg
 from psycopg.types.json import Jsonb
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
+from .error_drift import DraftHypothesis, DriftReport
 from .market import market_digest, market_json
-from .research_contracts import Digest, Identifier, Text, _Contract, _Record
+from .research_contracts import Digest, Identifier, Instant, Text, _Contract, _Record
 from .simulator import IdempotencyConflictError, ValidationError
 from .walk_forward import TrialPlan
+
+AUTOMATED_WORKER_ROLES = frozenset({
+    "r2p_trial", "r2p_checkpoint", "r2p_ingest", "r2p_reader", "r2p_tracking",
+})
 
 
 def register_trial(dsn: str, plan: TrialPlan) -> str:
@@ -107,6 +112,7 @@ class TrialReview(_Contract):
     reason: Text
     draft: LessonDraft | None = None
     reference: Digest | None = None
+    review_origin: Literal["human_review", "demonstration"] = "human_review"
 
     @model_validator(mode="after")
     def validate_action(self) -> Self:
@@ -116,16 +122,36 @@ class TrialReview(_Contract):
             raise ValueError("Reference the original draft or paper approval.")
         return self
 
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.review_origin == "human_review":
+            data.pop("review_origin", None)
+        return data
+
+
+def _require_human_reviewer_role(conn: psycopg.Connection) -> str:
+    role_name, = conn.execute("SELECT current_user").fetchone()
+    if role_name in AUTOMATED_WORKER_ROLES:
+        raise PermissionError(f"Automated worker role {role_name!r} cannot record human reviews.")
+    return str(role_name)
+
 
 def _reviews(conn: psycopg.Connection, trial_id: str) -> dict[str, dict]:
     records = {}
-    for key, review, at in conn.execute("""
-        SELECT review_id, review, saved_at FROM research_v1.trial_reviews
+    for key, review, at, origin, role_name in conn.execute("""
+        SELECT review_id, review, saved_at, review_origin, recorded_by_role
+        FROM research_v1.trial_reviews
         WHERE trial_id=%s ORDER BY saved_at, review_id
     """, (trial_id,)):
         if market_digest(review) != key or review["trial_id"] != trial_id:
             raise IdempotencyConflictError("Changed trial review.")
-        records[key] = {**review, "saved_at": at}
+        records[key] = {
+            **review,
+            "saved_at": at,
+            "review_origin": origin,
+            "recorded_by_role": role_name,
+        }
     return records
 
 
@@ -155,14 +181,14 @@ def _publish_lesson(
             batch_id, scope, experiment_id, book_id, data_class, authorization_id, evidence_id, revision_id,
             evidence_type, issuer_id, trading_horizon, scope_level, granularity, source_path,
             title, document_sha256, publication_status, access_roles, published_at, received_at,
-            available_from, requires_settlement, settlement_status, settled_at
+            available_from, requires_settlement, settlement_status, settled_at, verified_review_id
         ) VALUES (%s,'book',%s,%s,%s,%s,%s,%s,'lesson',%s,'next_session','issuer',
                   'reviewed_context',%s,'Reviewed paper lesson',%s,'approved',ARRAY['paper_analyst'],
-                  %s,%s,%s,true,'settled',%s) RETURNING document_id
+                  %s,%s,%s,true,'settled',%s,%s) RETURNING document_id
     """, (draft.target_batch, scope.experiment_id, scope.book_id, plan.data_class, plan.authorization_id,
           key, key, draft.issuer,
           f"trial:{plan.trial_id}/{draft.supporting_review}", market_digest(draft.model_dump(mode="json")),
-          approved_at, approved_at, available, settled)).fetchone()
+          approved_at, approved_at, available, settled, key)).fetchone()
     passages = [("lesson", "Reviewed context", draft.lesson)]
     passages.extend((f"question-{i}", draft.lesson, text) for i, text in enumerate(draft.questions))
     for passage, heading, text in passages:
@@ -183,11 +209,14 @@ def record_review(dsn: str, command: TrialReview) -> str:
         payload["previous_prompt_version"] = plan.incumbent_prompt
         payload["candidate_prompt_version"] = plan.challenger_prompt
     key = market_digest(payload)
+    is_human = command.review_origin == "human_review"
     with psycopg.connect(dsn) as conn:
+        _require_human_reviewer_role(conn)
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (plan.trial_id,))
         prior = _reviews(conn, plan.trial_id)
         if key in prior:
             return key
+        human_prior = [r for r in prior.values() if r.get("review_origin") == "human_review"]
         if command.draft:
             draft = command.draft
             sources = result["evidence"]["challenger"]
@@ -199,7 +228,7 @@ def record_review(dsn: str, command: TrialReview) -> str:
             ):
                 raise ValidationError("A lesson needs a matched, eligible case from this challenger.")
         if command.action in ("approve_paper", "reject"):
-            if any(r["action"] in ("approve_paper", "reject") for r in prior.values()):
+            if is_human and any(r["action"] in ("approve_paper", "reject") for r in human_prior):
                 raise IdempotencyConflictError("A paper verdict is already recorded.")
             if command.action == "approve_paper" and result["judgement"] != "review required":
                 raise ValidationError("An inconclusive or rejected trial cannot be approved.")
@@ -208,13 +237,209 @@ def record_review(dsn: str, command: TrialReview) -> str:
             parent = prior.get(command.reference)
             if not parent or parent["action"] != required or parent["result_hash"] != command.result_hash:
                 raise ValidationError("The referenced review does not match the required prior action.")
-            if any(r["reference"] == command.reference for r in prior.values()):
+            if is_human and parent.get("review_origin") != "human_review":
+                raise ValidationError("Human approval cannot reference an unverified or demonstration parent.")
+            if is_human and any(r["reference"] == command.reference for r in human_prior):
                 raise IdempotencyConflictError("This review has already been acted on.")
         saved_at, = conn.execute("""
-            INSERT INTO research_v1.trial_reviews (trial_id,review_id,review,saved_at)
-            VALUES (%s,%s,%s,clock_timestamp()) RETURNING saved_at
-        """, (plan.trial_id, key, Jsonb(payload))).fetchone()
-        if command.action == "approve_lesson":
+            INSERT INTO research_v1.trial_reviews (trial_id, review_id, review_origin, review, saved_at)
+            VALUES (%s, %s, %s, %s, clock_timestamp()) RETURNING saved_at
+        """, (plan.trial_id, key, command.review_origin, Jsonb(payload))).fetchone()
+        if command.action == "approve_lesson" and is_human:
             _publish_lesson(conn, plan, result, LessonDraft.model_validate_json(market_json(parent["draft"])),
                             key, saved_at)
+    return key
+
+
+class DriftReview(_Record):
+    version: Literal["drift-review.v1"] = "drift-review.v1"
+    report_id: Digest
+    draft_id: Digest
+    action: Literal["reject", "approve_lesson", "approve_paper", "rollback"]
+    reason: Text
+    review_origin: Literal["human_review", "demonstration"] = "human_review"
+    issuer: Identifier | None = None
+    supporting_review: Digest | None = None
+    target_batch: Identifier | None = None
+    lesson: Text | None = None
+    questions: tuple[Text, ...] = ()
+    reference: Digest | None = None
+    authorization_id: Identifier | None = None
+    reviewed_at: Instant | None = None
+
+    @model_validator(mode="after")
+    def validate_drift_review(self) -> Self:
+        has_lesson_fields = all(
+            v is not None for v in (self.issuer, self.supporting_review, self.target_batch, self.lesson)
+        ) and 1 <= len(self.questions) <= 5
+        if self.action == "approve_lesson" and not has_lesson_fields:
+            raise ValueError("approve_lesson requires issuer, supporting_review, target_batch, lesson, and 1..5 questions.")
+        if self.action != "approve_lesson" and any(
+            v is not None for v in (self.issuer, self.supporting_review, self.target_batch, self.lesson)
+        ):
+            raise ValueError("Lesson fields are only allowed when action is approve_lesson.")
+        if (self.action == "rollback") != (self.reference is not None):
+            raise ValueError("rollback requires reference to the original approve_paper review_id.")
+        return self
+
+
+def _drift_reviews(conn: psycopg.Connection, draft_id: str) -> dict[str, dict]:
+    records = {}
+    for key, review, at, origin, role_name in conn.execute("""
+        SELECT review_id, review, saved_at, review_origin, recorded_by_role
+        FROM research_v1.drift_reviews
+        WHERE draft_id = %s ORDER BY saved_at, review_id
+    """, (draft_id,)):
+        if market_digest(review) != key or review["draft_id"] != draft_id:
+            raise IdempotencyConflictError("Changed drift review receipt.")
+        records[key] = {
+            **review,
+            "saved_at": at,
+            "review_origin": origin,
+            "recorded_by_role": role_name,
+        }
+    return records
+
+
+def drift_review_receipt(dsn: str, draft_id: str) -> dict:
+    if not dsn.strip():
+        raise ValidationError("An isolated review database is required.")
+    with psycopg.connect(dsn) as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        row = conn.execute("""
+            SELECT d.draft, r.report
+            FROM research_v1.drift_drafts d
+            JOIN research_v1.drift_reports r USING (report_id)
+            WHERE d.draft_id = %s
+        """, (draft_id,)).fetchone()
+        if row is None:
+            raise ValidationError("No saved drift draft matches draft_id.")
+        draft = DraftHypothesis.model_validate_json(market_json(row[0]))
+        report = DriftReport.model_validate_json(market_json(row[1]))
+        reviews = _drift_reviews(conn, draft_id)
+    return {
+        "draft": draft.model_dump(mode="json"),
+        "report_id": report.report_id,
+        "reviews": reviews,
+    }
+
+
+def record_drift_review(dsn: str, command: DriftReview) -> str:
+    """Human-only review bound to exact (report_id, draft_id) and settled supporting case."""
+    if not dsn.strip():
+        raise ValidationError("An isolated review database is required.")
+    is_human = command.review_origin == "human_review"
+    with psycopg.connect(dsn) as conn:
+        _require_human_reviewer_role(conn)
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"drift_review:{command.draft_id}",))
+        row = conn.execute("""
+            SELECT d.draft, r.report
+            FROM research_v1.drift_drafts d
+            JOIN research_v1.drift_reports r USING (report_id)
+            WHERE d.draft_id = %s AND d.report_id = %s
+        """, (command.draft_id, command.report_id)).fetchone()
+        if row is None:
+            raise IdempotencyConflictError("Review must bind to an exact saved (report_id, draft_id).")
+        draft = DraftHypothesis.model_validate_json(market_json(row[0]))
+        report = DriftReport.model_validate_json(market_json(row[1]))
+        if draft.draft_id != command.draft_id or report.report_id != command.report_id:
+            raise IdempotencyConflictError("Stored drift draft or report digest mismatch.")
+
+        payload = {
+            **command.model_dump(mode="json"),
+            "experiment_id": draft.experiment_id,
+            "book_id": draft.book_id,
+            "previous_version": draft.baseline_version,
+            "candidate_version": draft.model_version,
+            "proposed_shadow_family": draft.proposed_shadow_family,
+            "paper_only": True,
+            "activates_change": False,
+        }
+        key = market_digest(payload)
+        prior = _drift_reviews(conn, command.draft_id)
+        if key in prior:
+            return key
+        human_prior = [r for r in prior.values() if r.get("review_origin") == "human_review"]
+
+        settled_ts: datetime | None = None
+        if command.action == "approve_lesson":
+            assert command.issuer and command.supporting_review and command.target_batch and command.lesson
+            if not any(
+                c.code == command.issuer and c.review_id == command.supporting_review
+                for c in draft.affected_cases
+            ):
+                raise ValidationError("Supporting review must match an affected case in the exact drift draft.")
+            rev_row = conn.execute("""
+                SELECT result FROM research_v1.reviews
+                WHERE experiment_id = %s AND book_id = %s AND review_id = %s
+            """, (draft.experiment_id, draft.book_id, command.supporting_review)).fetchone()
+            if rev_row is None or market_digest(rev_row[0]) != command.supporting_review:
+                raise IdempotencyConflictError("Supporting settled review is missing or changed in this book.")
+            settled_ts = datetime.fromisoformat(rev_row[0]["as_of"])
+            if is_human and any(
+                r["action"] == "approve_lesson" and r.get("supporting_review") == command.supporting_review
+                for r in human_prior
+            ):
+                raise IdempotencyConflictError("A human lesson approval already exists for this draft case.")
+
+        if command.action in ("approve_paper", "reject"):
+            if is_human and any(r["action"] in ("approve_paper", "reject") for r in human_prior):
+                raise IdempotencyConflictError("A human paper verdict is already recorded for this draft.")
+
+        if command.action == "rollback":
+            assert command.reference is not None
+            parent = prior.get(command.reference)
+            if (
+                parent is None
+                or parent["action"] != "approve_paper"
+                or parent["report_id"] != command.report_id
+                or (is_human and parent.get("review_origin") != "human_review")
+            ):
+                raise ValidationError("rollback must reference a verified approve_paper review on this draft.")
+            if is_human and any(r.get("reference") == command.reference for r in human_prior):
+                raise IdempotencyConflictError("This approval has already been rolled back.")
+
+        saved_at, = conn.execute("""
+            INSERT INTO research_v1.drift_reviews (draft_id, report_id, review_id, review_origin, review, saved_at)
+            VALUES (%s, %s, %s, %s, %s, COALESCE(%s, clock_timestamp()))
+            RETURNING saved_at
+        """, (command.draft_id, command.report_id, key, command.review_origin, Jsonb(payload), command.reviewed_at)).fetchone()
+
+        if command.action == "approve_lesson" and is_human:
+            assert settled_ts is not None and command.target_batch and command.issuer and command.lesson
+            available = max(saved_at, settled_ts, report.as_of)
+            doc_hash = market_digest({
+                "draft_id": draft.draft_id,
+                "supporting_review": command.supporting_review,
+                "lesson": command.lesson,
+                "questions": command.questions,
+            })
+            doc_id, = conn.execute("""
+                INSERT INTO research_v1.evidence_documents (
+                    batch_id, scope, experiment_id, book_id, data_class, authorization_id,
+                    evidence_id, revision_id, evidence_type, issuer_id, trading_horizon,
+                    scope_level, granularity, source_path, title, document_sha256,
+                    publication_status, access_roles, published_at, received_at,
+                    available_from, requires_settlement, settlement_status, settled_at,
+                    verified_review_id
+                ) VALUES (
+                    %s, 'book', %s, %s, %s, %s,
+                    %s, %s, 'lesson', %s, 'next_session',
+                    'issuer', 'reviewed_context', %s, 'Reviewed drift lesson', %s,
+                    'approved', ARRAY['paper_analyst'], %s, %s,
+                    %s, true, 'settled', %s, %s
+                ) RETURNING document_id
+            """, (
+                command.target_batch, draft.experiment_id, draft.book_id, draft.data_class,
+                command.authorization_id, key, key, command.issuer,
+                f"drift:{draft.draft_id}/{command.supporting_review}", doc_hash,
+                saved_at, saved_at, available, settled_ts, key,
+            )).fetchone()
+            passages = [("lesson", "Reviewed context", command.lesson)]
+            passages.extend((f"question-{i}", command.lesson, text) for i, text in enumerate(command.questions))
+            for p_id, heading, text in passages:
+                conn.execute("""
+                    INSERT INTO research_v1.evidence_passages (document_id, passage_id, heading, passage)
+                    VALUES (%s, %s, %s, %s)
+                """, (doc_id, p_id, heading, text))
     return key

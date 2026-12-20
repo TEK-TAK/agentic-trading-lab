@@ -10,9 +10,11 @@ from psycopg.types.json import Jsonb
 from pydantic import Field
 
 from .fictional_market import PORTFOLIOS
+from .llm_reader import LiveLLMReader, ReaderPermissionError
 from .market import Policy, market_json
 from .market_snapshot import FictionalMarket, MarketSnapshotPort, preflight, read_snapshot
 from .pre_decision import PlanReview
+from .readiness import scenario_checks
 from .research_context import freeze_research
 from .research_contracts import ControlState, ResearchRunRequest, RunCheckpoint, _Record
 from .research_pool import Database, transaction
@@ -81,10 +83,38 @@ def change_control_in(conn: psycopg.Connection, command: ControlRequest) -> Cont
             or (command.action == "resume" and current.state != "paused")
             or (command.action == "pause" and current.state != "running")):
         raise IdempotencyConflictError("Stale or invalid control transition.")
+    next_gen = current.generation + 1
     conn.execute("""
         INSERT INTO research_v1.run_controls (experiment_id, book_id, run_id, generation, state, updated_at)
         VALUES (%s, %s, %s, %s, %s, now())
-    """, (request.experiment_id, request.book_id, request.run_id, current.generation + 1, target))
+    """, (request.experiment_id, request.book_id, request.run_id, next_gen, target))
+    if conn.execute("SELECT to_regclass('research_v1.connected_run_links')").fetchone()[0] is not None:
+        link_row = conn.execute(
+            """
+            SELECT replay_id, calendar_version
+            FROM research_v1.connected_run_links
+            WHERE experiment_id=%s AND book_id=%s AND run_id=%s
+            """,
+            (request.experiment_id, request.book_id, request.run_id),
+        ).fetchone()
+        if link_row is not None:
+            from .event_journal import ReplayScope
+
+            scope = ReplayScope(
+                experiment_id=request.experiment_id,
+                book_id=request.book_id,
+                replay_id=link_row[0],
+                calendar_version=link_row[1],
+            )
+            scope.lock(conn)
+            conn.execute(
+                """
+                INSERT INTO research_v1.replay_controls (scope_id, generation, state)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (scope_id, generation) DO NOTHING
+                """,
+                (scope.scope_id, next_gen, target),
+            )
     return read_control(conn, request)
 
 
@@ -282,24 +312,33 @@ async def research_run(
     require_external_model: bool = False, query: str = "fuel currency exchange flow",
     vector: tuple[float, ...] | None = (1.0, 0.0, 0.0),
     vector_version: str = "d1-synthetic-v1", at: datetime | None = None,
+    vector_model_id: str = "d1-synthetic-v1",
 ) -> PlanReview:
     log = ResearchLog(checkpoint_dsn, request)
     step = log.load(reader_dsn)
+    if (require_external_model and not isinstance(reader, LiveLLMReader)
+            and not (step and (step.estimates or step.stage == "blocked"))):
+        raise ReaderPermissionError("External reader required; no local substitution.")
     if step is None:
         now_at = at if at is not None else datetime.now(UTC)
         if log.requested:
             with transaction(reader_dsn, read_only=True) as conn:
                 generation = require_running(conn, request, expected_generation)
         active_port = port if port is not None else FictionalMarket(request.session)
+        readiness = ()
+        if request.scenario:
+            with transaction(reader_dsn, read_only=True) as conn:
+                readiness = scenario_checks(conn, request.scenario, request.cutoff, before_cutoff=True)
         snapshot = read_snapshot(
             request, active_port, at=now_at,
             policy=book_policy(request.policy_version),
             allow_historical=allow_historical,
             require_external_model=require_external_model,
+            readiness=readiness,
         )
         context = freeze_research(
             request, snapshot, reader_dsn, query=query,
-            vector=vector, vector_version=vector_version,
+            vector=vector, vector_version=vector_version, vector_model_id=vector_model_id,
             allow_historical=allow_historical,
         )
         span = timedelta(minutes=5) if os.getenv("MARKET_READER") == "live_llm" else timedelta(minutes=1)
@@ -316,10 +355,11 @@ async def research_run(
         with transaction(reader_dsn, read_only=True) as conn:
             require_running(conn, request, generation)
 
-    active_reader = (
-        reader.for_run()
-        if (reader is not None and hasattr(reader, "for_run"))
-        else (reader if reader is not None else MockReader())
-    )
+    if isinstance(reader, LiveLLMReader):
+        active_reader = reader.for_run(reader_dsn=reader_dsn)
+    elif reader is not None and hasattr(reader, "for_run"):
+        active_reader = reader.for_run()
+    else:
+        active_reader = reader if reader is not None else MockReader()
     result = await supervise(step, active_reader, log.save, check_active=check_active)
     return result.verdict()

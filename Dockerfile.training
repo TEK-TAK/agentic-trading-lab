@@ -1,0 +1,25 @@
+# Isolated offline CPU-only training image (PyTorch CPU, Gymnasium, Stable-Baselines3).
+# Leaves the default market and worker images untouched. Enforces 1 job, 2 threads, no network.
+ARG WORKER_IMAGE=agentic-trading-lab-worker:r2p-supervised-v4
+FROM scratch AS staged
+
+FROM ${WORKER_IMAGE} AS cpu-training
+ENV OMP_NUM_THREADS=2 \
+    OPENBLAS_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2 \
+    TORCH_NUM_THREADS=2 \
+    TORCH_NUM_INTEROP_THREADS=1 \
+    ATL_TRAINING_MAX_JOBS=1 \
+    ATL_TRAINING_MEMORY_LIMIT_BYTES=2147483648
+
+USER root
+COPY requirements-training.lock /tmp/requirements-training.lock
+RUN --network=none --mount=type=bind,from=staged,target=/staged \
+    python -m pip install --no-index --find-links=/staged --only-binary=:all: \
+        --no-cache-dir --no-compile --require-hashes --no-deps \
+        -r /tmp/requirements-training.lock \
+    && python -m pip check \
+    && rm -f /tmp/requirements-training.lock
+USER 10001:10001
+ENTRYPOINT ["python", "-B", "-m", "agentic_trading_lab"]
+CMD ["--help"]

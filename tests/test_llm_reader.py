@@ -27,7 +27,7 @@ from agentic_trading_lab.llm_reader import (
 )
 from agentic_trading_lab.market_snapshot import FictionalMarket, MarketSnapshotPort, read_snapshot
 from agentic_trading_lab.migration_runner import migrate_research_database
-from agentic_trading_lab.research_context import freeze_research
+from agentic_trading_lab.research_context import BRANCHES, freeze_research
 from agentic_trading_lab.research_contracts import ResearchRunRequest
 from agentic_trading_lab.research_runs import research_run
 from agentic_trading_lab.run_status import run_status, verified_export
@@ -93,6 +93,28 @@ def _valid_llm_payload_for_question(question_json: dict) -> dict:
 
 
 class LiveLLMReaderUnitTests(unittest.IsolatedAsyncioTestCase):
+    def test_embedding_has_no_reader_fallback_or_configuration_permission(self):
+        env = {"READER_API_BASE": "https://reader.invalid", "EMBEDDING_MODEL": "demo",
+               "EMBEDDING_VECTOR_VERSION": "demo-v1", "FICTIONAL_ALLOW_EXTERNAL_MODEL": "1"}
+        with patch.dict(os.environ, env, clear=True), \
+                patch("agentic_trading_lab.llm_reader.read_secret", return_value=None) as secret, \
+                patch("socket.socket.connect", side_effect=AssertionError("No network")):
+            self.assertNotIn("external_model", FictionalMarket(SESSIONS[0]).source.permitted_uses)
+            self.assertIsNone(HttpEmbeddingAdapter.from_env())
+            os.environ["EMBEDDING_API_BASE"] = "https://embedding.invalid"
+            adapter = HttpEmbeddingAdapter.from_env()
+            self.assertIsNotNone(adapter)
+            with self.assertRaises(ReaderPermissionError):
+                adapter.embed(["fictional"], permitted_uses=("paper",))
+            secret.assert_not_called()
+            with self.assertRaisesRegex(ReaderPermissionError, "dedicated"):
+                adapter.embed(["fictional"], permitted_uses=("paper", "external_model"))
+            secret.assert_called_once_with("EMBEDDING_API_KEY", required=False)
+            for mode in ("synthetic", "local_approved"):
+                os.environ["EMBEDDING_PROVIDER_MODE"] = mode
+                with self.assertRaises(ReaderPermissionError):
+                    HttpEmbeddingAdapter.from_env()
+
     def test_huggingface_urls_and_missing_external_model_permissions_fail_before_socket(self):
         for bad_url in ("https://huggingface.co/api/models", "https://api-inference.hf.co/v1"):
             with self.assertRaises(ReaderPermissionError):
@@ -219,7 +241,8 @@ class LiveLLMReaderUnitTests(unittest.IsolatedAsyncioTestCase):
             "control override or execution instruction rejected",
         )
 
-    async def test_critic_recheck_repairs_fabricated_quote_once_and_budget_exhaustion_blocks_safely(self):
+    @patch.object(LiveLLMReader, "_check_grants", return_value=None)
+    async def test_critic_recheck_repairs_fabricated_quote_once_and_budget_exhaustion_blocks_safely(self, grants):
         ctx = _permitted_context(include_external_model=True)
         calls = []
 
@@ -252,6 +275,7 @@ class LiveLLMReaderUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.rechecks, 1)
         self.assertEqual(len(result.attempts), 16)
         self.assertEqual(len(calls), 16)
+        self.assertEqual(grants.call_count, 17)  # Whole packet, 15 initial calls and the focused retry.
         rechecked = [a for a in result.attempts if (a.subject, a.role) == ("B", "company_ownership")]
         self.assertEqual([a.attempt for a in rechecked], [1, 2])
         self.assertEqual(rechecked[-1].model_audit.prompt_version, "rubric-v2")
@@ -282,6 +306,59 @@ class LiveLLMReaderPostgresReplayTests(unittest.TestCase):
         self.dsn = f"{socket} dbname={database}"
         migrate_research_database(self.dsn)
 
+    def approve_reader(self, ctx, reader, *, omit=None):
+        with psycopg.connect(self.dsn) as owner:
+            owner.execute("""
+                INSERT INTO research_v1.source_authorizations
+                    (authorization_id, source_id, data_class, permitted_uses, terms_sha256)
+                VALUES ('fixture-reader', %s, 'fictional', ARRAY['paper','external_model'], repeat('a',64))
+                ON CONFLICT DO NOTHING
+            """, (ctx.run.manifest.source_id,))
+            inputs = {pair for role in BRANCHES for q in ctx.questions(role) for pair in q.reader_inputs()}
+            for source, revision in inputs:
+                if revision != omit:
+                    owner.execute("""
+                        INSERT INTO research_v1.ingestion_grants
+                            (authorization_id, batch_id, revision_sha256, purpose, destination)
+                        VALUES ('fixture-reader',%s,%s,'external_model',%s) ON CONFLICT DO NOTHING
+                    """, (source.batch_id, revision, reader.destination))
+
+    def test_one_missing_revision_blocks_all_branches_and_cannot_be_rerouted(self):
+        ctx = _permitted_context()
+        reader = LiveLLMReader(api_base="https://fixture.invalid/v1", model_id="demo", reader_dsn=self.dsn)
+        item = next(e for e in ctx.excerpts if e.category == "ownership" and e.subject == "C")
+        self.approve_reader(ctx, reader, omit=item.reader_revision())
+        with patch("socket.socket.connect", side_effect=AssertionError("No network")), \
+                patch("agentic_trading_lab.llm_reader.read_secret", side_effect=AssertionError("No credentials")), \
+                patch("httpx.AsyncClient.post", side_effect=AssertionError("No dispatch")):
+            with self.assertRaisesRegex(ReaderPermissionError, "reader grant"):
+                asyncio.run(dispatch(ctx, reader))
+            self.approve_reader(ctx, reader)
+            question = next(q for q in ctx.questions("company_ownership") if q.subject == "C")
+            reader.validate_questions((question,))
+            altered = item.model_copy(update={"text": "Different passage"})
+            with self.assertRaisesRegex(ReaderPermissionError, "reader grant"):
+                asyncio.run(reader.read(question.model_copy(update={"excerpts": (altered,)}), objection=None))
+            other = LiveLLMReader(api_base="https://fixture.invalid/v1", model_id="other", reader_dsn=self.dsn)
+            with self.assertRaisesRegex(ReaderPermissionError, "destination"):
+                asyncio.run(other.read(question, objection=None))
+            with psycopg.connect(self.dsn) as owner:
+                owner.execute("""
+                    INSERT INTO research_v1.ingestion_revocations (grant_id)
+                    SELECT grant_id FROM research_v1.ingestion_grants WHERE revision_sha256=%s
+                """, (item.reader_revision(),))
+            with self.assertRaisesRegex(ReaderPermissionError, "revoked"):
+                asyncio.run(reader.read(question, objection="missing citation"))
+            self.assertEqual(reader.budget.requests_used, 0)
+
+    def test_required_external_reader_cannot_default_to_local_or_save_a_run(self):
+        request = _permitted_context().run.request
+        with patch("agentic_trading_lab.specialists.MockReader.read", side_effect=AssertionError("No fallback")), \
+                self.assertRaisesRegex(ReaderPermissionError, "no local substitution"):
+            asyncio.run(research_run(request, reader_dsn=self.dsn, checkpoint_dsn=self.dsn, require_external_model=True))
+        with psycopg.connect(self.dsn) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.runs").fetchone(), (0,))
+
     def test_completed_live_llm_run_persists_provenance_and_advances_with_gateway_offline(self):
         request = ResearchRunRequest(
             version="r2p.v1", run_id="live-llm-17", experiment_id="live-exp", book_id="standard",
@@ -309,6 +386,8 @@ class LiveLLMReaderPostgresReplayTests(unittest.TestCase):
             transport=httpx.MockTransport(gateway_handler),
         )
         with patch.object(FictionalMarket, "source", new_callable=lambda: property(lambda _self: permitted_source)):
+            snapshot = read_snapshot(request, base_port, at=request.cutoff)
+            self.approve_reader(freeze_research(request, snapshot, self.dsn), live_reader)
             verdict = asyncio.run(
                 research_run(request, reader_dsn=self.dsn, checkpoint_dsn=self.dsn, reader=live_reader)
             )

@@ -3,10 +3,17 @@ from datetime import date, timedelta
 from decimal import Decimal
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from pydantic import ValidationError as SchemaError
+
+from agentic_trading_lab.evidence_records import FictionalEvidence, SourceSuggestion
+from agentic_trading_lab.market import Move
+from agentic_trading_lab.market_features import market_features
 from agentic_trading_lab.market_observations import Bar, BarSeries, Release, Split, Vintage, check_series
+from agentic_trading_lab.market_records import FixtureMarket
 from agentic_trading_lab.market_snapshot import (
     FictionalMarket, MarketSnapshotPort, Surveillance, preflight, read_snapshot,
 )
@@ -15,6 +22,46 @@ from agentic_trading_lab.simulator import HoldingBasis, IdempotencyConflictError
 
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "fixtures" / "research-to-paper"
+
+
+class AcquisitionPreviewTests(unittest.TestCase):
+    def test_offline_preview_is_scoped_repeatable_and_operator_only(self):
+        from fastapi.testclient import TestClient
+        from agentic_trading_lab.connected_market import create_market_app
+
+        path = "/market/v2/collections/preview"
+        body = {"adapter": "evidence-v1", "cutoff": "2026-12-17T09:00:00+05:30"}
+        app = create_market_app(token="operator", viewer_token="viewer",
+                                supervised_dsn="host=/run/r2p-test dbname=unused")
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        self.addCleanup(app.state.manual_runs.executor.shutdown)
+        with patch("socket.socket.connect", side_effect=AssertionError("No network")), \
+                patch("psycopg.connect", side_effect=AssertionError("No database")):
+            self.assertEqual(client.post(path, json=body).status_code, 401)
+            client.headers["Authorization"] = "Bearer viewer"
+            self.assertEqual(client.post(path, json=body).status_code, 403)
+            client.headers["Authorization"] = "Bearer operator"
+            for invalid in ({"adapter": "../other"}, {"url": "https://example.invalid"},
+                            {"cutoff": "2026-12-17T09:00:00"}, {"data_class": "historical"}):
+                self.assertEqual(client.post(path, json={**body, **invalid}).status_code, 422)
+            result = client.post(path, json=body)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertNotIn("Baywing", result.text)
+            self.assertEqual(sum(result.json()["counts"].values()), 5)
+            self.assertFalse(result.json()["stored"])
+            self.assertEqual(client.post(path, json=body).json(), result.json())
+            early = client.post(path, json={**body, "cutoff": "2020-01-01T00:00:00Z"})
+            self.assertEqual(early.json()["status"], "empty")
+            markets = [client.post(path, json={**body, "adapter": name}).json()
+                       for name in ("generic-v1", "upstox-shaped-v1")]
+            self.assertEqual(markets[0]["counts"], markets[1]["counts"])
+            self.assertGreater(markets[0]["counts"]["listing"], 0)
+            self.assertNotEqual(markets[0]["digest"], markets[1]["digest"])
+            with patch.object(Path, "read_bytes", side_effect=FileNotFoundError("private")):
+                self.assertEqual(client.post(path, json=body).status_code, 503)
+            with patch.object(Path, "read_bytes", return_value=b"{}"):
+                self.assertEqual(client.post(path, json=body).status_code, 422)
 
 
 class MarketSnapshotTests(unittest.TestCase):
@@ -28,6 +75,277 @@ class MarketSnapshotTests(unittest.TestCase):
         port = Mock(spec=MarketSnapshotPort, source=self.port.source)
         port.read.return_value = batch
         return read_snapshot(self.request, port, at=self.at)
+
+    def feature_batch(self):
+        batch = self.port.read(self.request.session)
+        sessions = tuple(date(2026, 12, d) for d in (9, 10, 11, 14, 15, 16))
+        universe = replace(batch.universe, sessions=sessions + batch.universe.sessions[1:],
+                           listings=tuple(replace(p, valid_from=sessions[0]) for p in batch.universe.listings))
+
+        def series(code, venue, prices, volumes):
+            bars = []
+            for day, opening, volume in zip(sessions, prices, volumes, strict=True):
+                stamp = self.at.replace(day=day.day, hour=16)
+                vintage = Vintage("daily", 1, stamp, stamp, stamp)
+                price = Decimal(opening)
+                bars.append(Bar(day, vintage, price, price, price, price, volume))
+            return BarSeries(code, venue, sessions[0], sessions[-1], tuple(bars))
+
+        a = series("A", "NSE", [200] * 5 + [110], [50] * 5 + [150])
+        split = Split(replace(a.bars[-1].vintage, source="split-A"), self.at - timedelta(days=1), 2)
+        b = series("B", "BSE", [100, 90, 90, 90, 90, 81], [100] * 5 + [0])
+        c = series("C", "NSE", [100] * 6, [0] * 5 + [80])
+        history = tuple(
+            Move(name, day, self.at.replace(day=day.day, hour=16), Decimal(amount if day == sessions[-1] else 0))
+            for name, amount in (("sector", 200), ("market", -100)) for day in sessions[1:]
+        )
+        return replace(batch, day=replace(batch.day, history=history), universe=universe,
+                       bars=(replace(a, splits=(split,)), b, c))
+
+    def test_market_features_split_adjusted_price_volume_breadth_and_matched_strength(self):
+        snapshot = self.snapshot(self.feature_batch())
+        with patch("socket.socket.connect", side_effect=AssertionError("No network")), \
+                patch("psycopg.connect", side_effect=AssertionError("No database access")):
+            result = market_features(snapshot)
+        self.assertEqual(result.snapshot_hash, snapshot.screen.snapshot_hash)
+        self.assertEqual([d.day for d in result.sessions], [10, 11, 14, 15, 16])
+        self.assertEqual([(r.code, r.venue) for r in result.rows], [("A", "NSE"), ("B", "BSE"), ("C", "NSE")])
+        a, b, c = result.rows
+        # The split restates 200 INR and 50 shares to 100 INR and 100 shares.
+        self.assertEqual((a.last_open_inr, a.last_pct, a.volume_shares, a.relative_volume_5x), (110, 10, 150, 1.5))
+        self.assertAlmostEqual(a.momentum_5_pct, 10)
+        self.assertAlmostEqual(a.volatility_5_pct, 4)
+        self.assertAlmostEqual(a.sector_excess_5_pp, 8)
+        self.assertAlmostEqual(a.market_excess_5_pp, 11)
+        self.assertAlmostEqual(b.momentum_5_pct, -19)
+        self.assertAlmostEqual(b.volatility_5_pct, 24 ** 0.5)
+        self.assertEqual(b.relative_volume_5x, 0)
+        self.assertIsNone(c.relative_volume_5x)
+        self.assertIn("zero prior volume", c.gaps)
+        breadth = result.breadth
+        self.assertEqual((breadth.universe_size, breadth.eligible), (6, 3))
+        self.assertEqual((breadth.advancing, breadth.declining, breadth.unchanged), (1, 1, 1))
+        self.assertAlmostEqual(breadth.advancing_pct, 100 / 3)
+        self.assertEqual([x.code for x in result.exclusions], ["D", "E", "F"])
+
+    def test_market_features_do_not_pad_warm_up_or_shift_a_missing_benchmark(self):
+        batch = self.feature_batch()
+        a, b, c = batch.bars
+        short = replace(a, start=a.bars[1].session, bars=a.bars[1:])
+        early = market_features(self.snapshot(replace(batch, bars=(short,))))
+        self.assertFalse(early.rows)
+        self.assertIsNone(early.breadth.advancing_pct)
+        self.assertIn("five aligned", early.exclusions[0].reason)
+        history = tuple(m for m in batch.day.history if not (m.series == "sector" and m.end_session.day == 11))
+        gap = market_features(self.snapshot(replace(batch, day=replace(batch.day, history=history), bars=(short, b, c))))
+        self.assertEqual([r.code for r in gap.rows], ["B", "C"])
+        self.assertIsNone(gap.rows[0].sector_excess_5_pp)
+        self.assertIn("incomplete sector benchmark", gap.rows[0].gaps)
+        self.assertAlmostEqual(gap.rows[0].market_excess_5_pp, -18)
+
+        tape = self.port.read(self.request.session)
+        baseline = market_features(self.snapshot(tape))
+        self.assertIsNone(baseline.rows[0].volume_shares)
+        history = tuple(m for m in tape.day.history if not (m.series == "market" and m.end_session.day == 11))
+        missing = market_features(self.snapshot(replace(tape, day=replace(tape.day, history=history))))
+        self.assertEqual(missing.sessions, baseline.sessions)
+        self.assertIsNone(missing.rows[0].market_excess_5_pp)
+        self.assertEqual(missing.rows[0].momentum_5_pct, baseline.rows[0].momentum_5_pct)
+
+    def test_market_features_are_invariant_to_order_and_unavailable_revisions(self):
+        batch = self.feature_batch()
+        expected = market_features(self.snapshot(batch))
+        a, b, c = batch.bars
+        last = a.bars[-1]
+        late = replace(last, volume=9999, vintage=replace(last.vintage, revision=2, available_from=self.at))
+        future = replace(last, session=batch.day.session, vintage=replace(
+            last.vintage, available_from=self.at + timedelta(hours=7)))
+        later_split = replace(a.splits[0], effective_at=self.at, factor=10,
+                              vintage=replace(a.splits[0].vintage, source="another-split"))
+        changed = replace(a, bars=(future, late, *a.bars[::-1]), splits=(later_split, *a.splits))
+        extra = (replace(batch.day.history[-1], known_at=self.at, change_inr=Decimal(5000)),
+                 replace(batch.day.history[-1], end_session=batch.day.next_session, change_inr=Decimal(-5000)))
+        day = replace(batch.day, history=extra + batch.day.history[::-1])
+        universe = replace(batch.universe, listings=batch.universe.listings[::-1])
+        actual = market_features(self.snapshot(replace(batch, day=day, universe=universe, bars=(c, b, changed))))
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual.feature_id, expected.feature_id)
+        on_time = replace(late, vintage=replace(late.vintage, available_from=self.at - timedelta(microseconds=1)))
+        revised = market_features(self.snapshot(replace(batch, bars=(replace(a, bars=(*a.bars, on_time)), b, c))))
+        self.assertNotEqual(revised.feature_id, expected.feature_id)
+        self.assertEqual(revised.rows[0].volume_shares, 9999)
+
+    def test_fictional_evidence_revisions_respect_cutoff_and_keep_one_story(self):
+        pack = FictionalEvidence.model_validate_json((EXAMPLES / "evidence-v1.json").read_bytes())
+        morning = pack.at(self.at)
+        self.assertEqual(morning.coverage, {"filing": 1, "news": 1, "ownership": 1, "participant": 1, "economic": 1})
+        self.assertFalse(morning.quarantined)
+        self.assertEqual(morning, pack.model_copy(update={"records": pack.records[::-1] + pack.records}).at(self.at))
+        early = pack.model_copy(update={"records": tuple(row for row in pack.records if row.revision == 1)})
+        self.assertEqual(morning, early.at(self.at))
+        port = FixtureMarket(EXAMPLES / "generic-v1.json", "generic-v1", evidence=morning)
+        request = self.request.model_copy(update={"batch_id": port.source.batch_id})
+        snapshot = read_snapshot(request, port, at=self.at)
+        self.assertEqual(snapshot.manifest.coverage.participants, "partial")
+        excluded, = snapshot.screen.excluded
+        company = excluded.candidate
+        news, = [f for f in company.evidence if f.kind == "news"]
+        self.assertEqual(news.text, "Baywing revisits fuel contracts")
+        self.assertEqual({news.source, *(source for source, _ in news.other_publications)}, {
+            "fixture-wire:wire-7", "fixture-daily:daily-2", "fixture-report:report-5",
+        })
+        self.assertEqual({f.kind for f in company.evidence}, {"news", "ownership", "filing"})
+        self.assertEqual({f.kind for f in snapshot.screen.context}, {"participant", "macro"})
+        self.assertTrue(all(f.issuer == "GLOBAL" for f in snapshot.screen.context))
+        for minutes, expected in ((0, (1, 1, 1)), (1, (1, 2, 1)), (5, (1, 2, 1)),
+                                  (6, (2, 2, 1)), (150, (2, 2, 1)), (151, (2, 2, 2))):
+            window = pack.at(self.at + timedelta(minutes=minutes))
+            revisions = {group[0].data.family: group[0].revision for group in window.reports}
+            self.assertEqual((revisions["filing"], revisions["participant"], revisions["economic"]), expected)
+        self.assertEqual(read_snapshot(request, port, at=self.at), snapshot)
+        with self.assertRaisesRegex(ValidationError, "decision cutoff"):
+            port.read("2026-12-18")
+
+    def test_conflicting_copy_and_proposed_source_cannot_add_evidence_or_activate_collection(self):
+        pack = FictionalEvidence.model_validate_json((EXAMPLES / "evidence-v1.json").read_bytes())
+        copy = next(r for r in pack.records if r.source_id == "fixture-report")
+        conflict = copy.model_copy(update={"data": copy.data.model_copy(update={"headline": "Changed report"})})
+        proposed = copy.model_copy(update={"source_id": "proposed-local-paper", "origin_id": "new-story"})
+        with patch("socket.socket.connect", side_effect=AssertionError("No network")), \
+                patch("httpx.Client.get", side_effect=AssertionError("No collection")), \
+                patch("psycopg.connect", side_effect=AssertionError("No grants or writes")):
+            result = pack.model_copy(update={"records": (*pack.records, conflict, proposed)}).at(self.at)
+            self.assertEqual(result.coverage["news"], 1)
+            self.assertEqual({r.content_hash for r in result.quarantined}, {copy.content_hash, conflict.content_hash})
+            self.assertEqual(result.suggestions, pack.suggestions)
+            port = FixtureMarket(EXAMPLES / "generic-v1.json", "generic-v1", evidence=result)
+            request = self.request.model_copy(update={"batch_id": port.source.batch_id})
+            exceptions = read_snapshot(request, port, at=self.at).manifest.exceptions
+            self.assertIn("news: quarantined evidence", exceptions)
+            self.assertIn("news: suggested source proposed-local-paper not enabled", exceptions)
+            self.assertTrue(all("proposed" not in f.source for f in result.publications))
+            self.assertEqual(pack.model_copy(update={"records": (proposed,)}).at(self.at).coverage["news"], 0)
+            with self.assertRaises(SchemaError):
+                SourceSuggestion.model_validate({"family": "news", "source_id": "other", "enabled": True})
+        raw = json.loads((EXAMPLES / "evidence-v1.json").read_text())
+        flow = next(row for row in raw["records"] if row["data"]["family"] == "participant")
+        flow["data"]["issuer"] = "Baywing"
+        with self.assertRaises(SchemaError):
+            FictionalEvidence.model_validate_json(json.dumps(raw))
+
+    def test_fixture_adapters_agree_on_economics_without_sharing_source_identity(self):
+        facts = self.port.read(self.request.session).day.facts
+        providers = (
+            FixtureMarket(EXAMPLES / "generic-v1.json", "generic-v1", facts),
+            FixtureMarket(EXAMPLES / "upstox-shaped-v1.json", "upstox-shaped-v1", facts),
+        )
+        paired = []
+        with patch("socket.socket.connect", side_effect=AssertionError("Offline fixtures only")):
+            for port in providers:
+                snapshots = []
+                for session in ("2026-12-17", "2026-12-18", "2026-12-21"):
+                    request = self.request.model_copy(update={"session": session, "batch_id": port.source.batch_id})
+                    snapshots.append(read_snapshot(request, port, at=request.cutoff))
+                before, after, delisted = snapshots
+                self.assertEqual(before.screen.coverage["securities"], 1)
+                self.assertEqual(before.screen.coverage["dual_listed"], 1)
+                self.assertEqual([(p.listing.venue, p.symbol) for p in before.membership.listings],
+                                 [("BSE", "WING"), ("NSE", "WING")])
+                self.assertEqual([(p.listing.venue, p.symbol) for p in after.membership.listings],
+                                 [("BSE", "WING"), ("NSE", "BAYWING")])
+                self.assertEqual([p.listing.venue for p in delisted.membership.listings], ["NSE"])
+                self.assertEqual(delisted.membership.listings[0].listing.security.code, "INE000X01011")
+                self.assertFalse(any(s.splits for s in before.series))
+                nse = next(s for s in after.series if s.venue == "NSE")
+                self.assertEqual([b.opening for b in nse.raw], [500, 250])
+                self.assertEqual(nse.adjusted_opens, (250, 250))
+                self.assertEqual(nse.moves()[0].change_inr, 0)
+                self.assertTrue(next(s for s in after.series if s.venue == "BSE").issues)
+                self.assertFalse(port.window(self.at).opening_quotes(self.at.date()))
+                window = port.window(self.at + timedelta(days=1))
+                self.assertEqual(window.quarantined, ())
+                quotes = window.opening_quotes(self.at.date())
+                self.assertEqual(set(quotes), {("INE000X01011", "NSE")})
+                self.assertEqual(quotes["INE000X01011", "NSE"].price, 250)
+                paired.append({r.economics: r.provenance for r in window.records})
+        left, right = paired
+        self.assertEqual(len(left), 7)
+        self.assertEqual(left.keys(), right.keys())
+        for item, source in left.items():
+            self.assertNotEqual(source.source_id, right[item].source_id)
+            self.assertNotEqual(source.provider_key, right[item].provider_key)
+            self.assertNotEqual(source.payload_hash, right[item].payload_hash)
+            self.assertEqual(source.published_at, right[item].published_at)
+            self.assertNotEqual(source.received_at, right[item].received_at)
+
+    def test_fixture_retry_preserves_first_receipt_and_conflicts_fail_closed(self):
+        port = FixtureMarket(EXAMPLES / "generic-v1.json", "generic-v1")
+        cutoff = self.at + timedelta(days=1)
+        expected = port.window(cutoff)
+        payload = json.loads(port.path.read_text())
+        rows = payload["records"]
+        retry = [dict(row, received_at="2026-12-17T12:00:00Z", available_from="2026-12-17T12:00:00Z")
+                 for row in rows]
+        with TemporaryDirectory() as tmp:
+            replay = replace(port, path=Path(tmp) / "retry.json")
+            payload["records"] = retry + rows[::-1]
+            replay.path.write_text(json.dumps(payload))
+            self.assertEqual(replay.window(cutoff), expected)
+            retry[-1]["data"] = {**retry[-1]["data"], "price": "999"}
+            replay.path.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValidationError, "Conflicting source event"):
+                replay.window(cutoff)
+            retry[-1]["revision"] = 2
+            replay.path.write_text(json.dumps(payload))
+            self.assertEqual(replay.window(self.at + timedelta(hours=3)).opening_quotes(self.at.date())[
+                "INE000X01011", "NSE"].price, 250)
+            self.assertEqual(replay.window(cutoff).opening_quotes(self.at.date())["INE000X01011", "NSE"].price, 999)
+
+    def test_fixture_quarantine_never_substitutes_candle_or_guesses_an_open(self):
+        original = json.loads((EXAMPLES / "upstox-shaped-v1.json").read_text())
+        cutoff = self.at + timedelta(days=1)
+        with TemporaryDirectory() as tmp:
+            port = FixtureMarket(Path(tmp) / "invalid.json", "upstox-shaped-v1")
+            for field, value in (("opening_basis", "last_price"), ("ohlc", []),
+                                 ("instrument_key", "NSE_EQ|UNKNOWN"), ("currency", "USD")):
+                with self.subTest(field=field):
+                    quote = original["records"][-1]
+                    changed = {**quote, "data": {**quote["data"], field: value}}
+                    payload = {**original, "records": [*original["records"][:-1], changed]}
+                    port.path.write_text(json.dumps(payload))
+                    window = port.window(cutoff)
+                    self.assertEqual(len(window.quarantined), 1)
+                    self.assertFalse(any(r.economics.kind == "opening" for r in window.records))
+                    with self.assertRaisesRegex(ValidationError, "quarantined"):
+                        window.opening_quotes(self.at.date())
+            quote = original["records"][-1]
+            quote["available_from"] = cutoff.isoformat()
+            port.path.write_text(json.dumps(original))
+            self.assertEqual(port.window(cutoff).opening_quotes(self.at.date()), {})
+            self.assertTrue(port.window(cutoff + timedelta(microseconds=1)).opening_quotes(self.at.date()))
+            earlier = port.read("2026-12-18")
+            quote["data"]["ohlc"] = []
+            port.path.write_text(json.dumps(original))
+            self.assertEqual(port.read("2026-12-18"), earlier)
+            self.assertTrue(port.window(cutoff + timedelta(microseconds=1)).quarantined)
+            quote["data"]["ohlc"] = {"open": 250}
+            del quote["received_at"]
+            port.path.write_text(json.dumps(original))
+            self.assertTrue(port.window(cutoff).quarantined)
+
+    def test_provider_key_must_match_the_period_and_issuer(self):
+        with TemporaryDirectory() as tmp:
+            port = FixtureMarket(Path(tmp) / "dated.json", "generic-v1")
+            data = json.loads((EXAMPLES / "generic-v1.json").read_text())
+            opening = data["records"][-1]["data"]
+            opening["provider_key"] = "N-539"  # Key is not valid until the rename on the 18th.
+            port.path.write_text(json.dumps(data))
+            window = port.window(self.at + timedelta(days=1))
+            self.assertIn("no unique dated listing", window.quarantined[0])
+            data["records"][2]["data"]["issuer_id"] = "other"
+            port.path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValidationError, "Inconsistent issuer"):
+                port.window(self.at + timedelta(days=1))
 
     def test_preflight_precedes_payload_and_rejects_even_authorized_history(self):
         port = Mock(spec=MarketSnapshotPort)
@@ -68,6 +386,8 @@ class MarketSnapshotTests(unittest.TestCase):
         self.assertTrue(snapshot.readiness.historical_ready)
         self.assertEqual(snapshot.manifest.data_class, "historical")
         self.assertEqual(snapshot.manifest.authorization_id, "upstox-analytics-v1")
+        with self.assertRaisesRegex(ValidationError, "fictional"):
+            market_features(snapshot)
 
     def test_readiness_exposes_limits_and_both_versions_match_their_frozen_screens(self):
         for graph, name in (("predecision-v1", "original"), ("five-branch-v2", "candidate")):

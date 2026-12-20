@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 import sys
@@ -13,7 +13,7 @@ import sys
 from .db_config import connection_dsn, read_secret
 from .fictional_market import PORTFOLIOS, SESSIONS, market_day, opening_observations, render_workbench, verify_receipt
 from .macro import inspect_macro_csv
-from .market import market_json, review_decision, scan_market
+from .market import market_digest, market_json, review_decision, scan_market
 from .migration_runner import applied_migrations, migrate_database, migrate_research_database
 from .models import RunRequest
 from .retrieval import load_markdown_fixtures, search_evidence, session_cutoff_ist
@@ -66,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     actions.add_parser("evaluate", help="Freeze the comparison or reopen the existing result.").add_argument("trial_id")
     actions.add_parser("inspect", help="Read the registration, result and reviews without fitting.").add_argument("trial_id")
     actions.add_parser("review", help="Owner only: read an explicit versioned review from stdin.")
+    actions.add_parser("drift-review", help="Owner only: review a saved drift report and draft from stdin.")
     for command in (scan, research):
         command.add_argument("--session", choices=SESSIONS, default=SESSIONS[0] if command is scan else SESSIONS[-1])
         command.add_argument("--market", type=str.upper, choices=("BOTH", "NSE", "BSE"), default="BOTH")
@@ -129,6 +130,20 @@ def main(argv: list[str] | None = None) -> int:
         "evidence", help="Write authorized disclosures, flows and macro releases from stdin JSON via RESEARCH_INGEST_URL."
     )
     ingest_ev.add_argument("--batch-dir", type=Path, default=None, help="Optional Parquet batch dir for notices/releases.")
+    ingest_ev.add_argument("--embed-from-env", action="store_true", help="Compute passage_embeddings via EMBEDDING_MODEL.")
+    ingest_macro = ingest_actions.add_parser(
+        "macro-csv", help="Inspect exploratory H.10/H.15 schedules; a snapshot cannot establish release vintages."
+    )
+    ingest_macro.add_argument("--path", type=Path, default=Path("data/macro/2016-2025/macro.csv"))
+    ingest_macro.add_argument("--start-date", required=True, help="Start date YYYY-MM-DD.")
+    ingest_macro.add_argument("--end-date", required=True, help="End date YYYY-MM-DD.")
+    ingest_macro.add_argument("--batch-id", default="public-fed-macro-v1")
+    ingest_macro.add_argument("--authorization-id", required=True)
+    ingest_macro.add_argument("--batch-dir", type=Path, default=None)
+    ingest_macro.add_argument("--embed-from-env", action="store_true")
+    for action in (ingest_ev, ingest_macro):
+        action.add_argument("--macro-cutoff", type=datetime.fromisoformat,
+                            help="Aware ISO timestamp for the macro quality report, not an ingestion filter.")
     ingest_ver = ingest_actions.add_parser("verify", help="Verify a local Parquet market batch at < 09:00 IST.")
     ingest_ver.add_argument("--batch-dir", type=Path, required=True)
     ingest_ver.add_argument("--session", required=True, help="Session date YYYY-MM-DD.")
@@ -142,24 +157,44 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "ingest-market":
         try:
             import psycopg
-            from .historical_market import HistoricalMarket, UpstoxAnalyticsCollector, _policy_from_manifest
+            from .historical_market import (
+                HistoricalMarket, UpstoxAnalyticsCollector, _policy_from_manifest, merge_batch_notices,
+                merge_batch_releases,
+            )
             from .indian_ingestion import (
+                EmbeddingBatchSpec,
                 ExchangeDisclosureCollector,
                 MacroReleaseCollector,
                 ParticipantFlowCollector,
                 ResearchEvidenceWriter,
+                registered_policy,
+                require_ingestion_grants,
             )
-            from .market_snapshot import read_snapshot
-            from .research_pool import require_research_socket
+            from .llm_reader import HttpEmbeddingAdapter, ReaderPermissionError, ReaderUnavailableError
+            from .market_snapshot import FamilyCoverage, SourcePolicy, read_snapshot
+            from .public_feeds import load_fed_macro_csv
+            from .research_pool import require_research_socket, transaction
             from .simulator import IdempotencyConflictError, ValidationError
         except ImportError as exc:
             parser.error(f"Use the full research worker with the pinned dependencies: {exc}")
 
         try:
+            dsn = connection_dsn("RESEARCH_INGEST", required=False)
+            if not dsn:
+                parser.error("Set RESEARCH_INGEST_URL for the isolated authorization registry.")
+            require_research_socket(dsn)
             if args.ingest_action == "verify":
                 from .research_contracts import ResearchRunRequest
                 port = HistoricalMarket(args.batch_dir)
                 src = port.source
+                with transaction(dsn, read_only=True) as conn:
+                    _, terms = registered_policy(
+                        conn, authorization_id=src.authorization_id or "", source_id=src.source_id,
+                        batch_id=src.batch_id, coverage=src.coverage, universe=src.universe, at=datetime.now(UTC),
+                    )
+                    manifest = json.loads((args.batch_dir / "manifest.json").read_text(encoding="utf-8"))
+                    require_ingestion_grants(conn, src, terms, at=datetime.now(UTC),
+                                             revisions={market_digest({"verify": manifest})})
                 req = ResearchRunRequest(
                     version="r2p.v1",
                     run_id=f"verify-{args.session}",
@@ -172,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
                     policy_version="fictional-long-only-v1",
                 )
                 snap = read_snapshot(
-                    req, port, at=req.cutoff, allow_historical=(src.data_class == "historical")
+                    req, port, at=datetime.now(UTC), allow_historical=True
                 )
                 print(market_json({
                     "manifest": snap.manifest.model_dump(mode="json"),
@@ -183,18 +218,63 @@ def main(argv: list[str] | None = None) -> int:
                 }))
                 return 0
 
-            spec = json.loads(sys.stdin.read())
-            policy = _policy_from_manifest(spec["source_policy"])
+            def _build_embed_spec(enabled: bool, policy: SourcePolicy) -> EmbeddingBatchSpec | None:
+                if not enabled:
+                    return None
+                adapter = HttpEmbeddingAdapter.from_env()
+                if adapter is None:
+                    raise ValidationError("Set EMBEDDING_MODEL and EMBEDDING_API_BASE for --embed-from-env.")
+                return EmbeddingBatchSpec(
+                    vector_version=adapter.vector_version,
+                    dimensions=adapter.dimensions,
+                    provider_mode=adapter.provider_mode,
+                    model_id=f"http-{adapter.destination}",
+                    destination=adapter.destination,
+                    embed_fn=lambda texts: adapter.embed(texts, permitted_uses=policy.permitted_uses),
+                )
+
+            if args.ingest_action == "macro-csv":
+                with transaction(dsn, read_only=True) as conn:
+                    policy, terms = registered_policy(
+                        conn, authorization_id=args.authorization_id, source_id="fed-board-h10-h15",
+                        batch_id=args.batch_id, at=datetime.now(UTC), universe="us-fed-board-public-domain",
+                        coverage=FamilyCoverage(market="missing", company="missing", participants="missing",
+                                                macro="complete"),
+                    )
+                    csv_request = market_digest({
+                        "macro-csv": [str(args.path.resolve()), args.start_date, args.end_date],
+                    })
+                    require_ingestion_grants(conn, policy, terms, at=datetime.now(UTC), revisions={csv_request})
+                spec = {}
+            else:
+                spec = json.load(sys.stdin)
+                policy = _policy_from_manifest(spec["source_policy"])
+                terms = spec["terms_sha256"]
 
             if args.ingest_action == "bars":
+                request_digest = market_digest({"bars": spec})
+
+                def check_bars() -> None:
+                    with transaction(dsn, read_only=True) as conn:
+                        require_ingestion_grants(conn, policy, terms, at=datetime.now(UTC),
+                                                 revisions={request_digest})
+
+                check_bars()
+                if not isinstance(spec.get("evidence"), dict) or not spec["evidence"]:
+                    raise ValidationError("Historical collection requires independently dated observation evidence.")
+                if (args.batch_dir / "manifest.json").exists() and HistoricalMarket(args.batch_dir).source != policy:
+                    raise ValidationError("Target batch does not match the authorized source policy.")
                 collector = UpstoxAnalyticsCollector(
                     policy,
+                    check_grant=check_bars,
+                    evidence=spec.get("evidence"),
                     token_path=args.token_path,
                     base_url=spec.get("base_url", "https://api.upstox.com"),
                     scopes=tuple(spec.get("scopes", ("read_only_analytics",))),
                 )
                 manifest_out = collector.collect_batch(
                     args.batch_dir,
+                    resume=False,
                     start_date=spec["start_date"],
                     end_date=spec["end_date"],
                     sessions=spec["sessions"],
@@ -204,15 +284,23 @@ def main(argv: list[str] | None = None) -> int:
                     expected_listings=spec.get("expected_listings"),
                     include_corporate_actions=bool(spec.get("include_corporate_actions", True)),
                     opening_sessions=tuple(spec.get("opening_sessions", ())),
+                    opening_captures=spec.get("opening_captures"),
                 )
                 print(market_json(manifest_out))
                 return 0
 
-            dsn = connection_dsn("RESEARCH_INGEST", required=False)
-            if not dsn:
-                parser.error("Set RESEARCH_INGEST_URL for isolated evidence ingestion.")
-            require_research_socket(dsn)
+            embed_spec = _build_embed_spec(args.embed_from_env, policy)
+            with transaction(dsn, read_only=True) as conn:
+                require_ingestion_grants(conn, policy, terms, at=datetime.now(UTC),
+                                         destination=embed_spec.destination if embed_spec else None)
+            if args.ingest_action == "macro-csv":
+                spec["macro_releases"] = load_fed_macro_csv(
+                    args.path, start_date=args.start_date, end_date=args.end_date
+                )
             docs = []
+            notices = ()
+            releases = ()
+            macro_quality = None
             if any(spec.get(k) for k in (
                 "corporate_announcements", "xbrl_financials", "shareholding_disclosures",
                 "deal_disclosures", "surveillance_circulars",
@@ -233,9 +321,8 @@ def main(argv: list[str] | None = None) -> int:
                 if spec.get("deal_disclosures"):
                     docs.extend(exch.collect_deal_disclosures(spec["deal_disclosures"]))
                 if spec.get("surveillance_circulars"):
-                    surv = exch.collect_surveillance_circulars(
-                        spec["surveillance_circulars"], batch_dir=args.batch_dir
-                    )
+                    surv = exch.collect_surveillance_circulars(spec["surveillance_circulars"])
+                    notices = surv.notices
                     docs.extend(surv.documents)
             if spec.get("participant_flows"):
                 part = ParticipantFlowCollector(
@@ -246,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
                     trading_horizon=spec.get("trading_horizon", "next_session"),
                 )
                 docs.extend(part.collect_flows(spec["participant_flows"]))
-            if spec.get("macro_releases"):
+            if "macro_releases" in spec:
                 mac = MacroReleaseCollector(
                     policy,
                     scope=spec.get("scope", "shared_fixture"),
@@ -254,16 +341,28 @@ def main(argv: list[str] | None = None) -> int:
                     book_id=spec.get("book_id"),
                     trading_horizon=spec.get("trading_horizon", "next_session"),
                 )
-                mac_res = mac.collect_releases(spec["macro_releases"], batch_dir=args.batch_dir)
+                mac_res = mac.collect_releases(spec["macro_releases"])
+                macro_quality = mac_res.quality_report(args.macro_cutoff)
+                releases = mac_res.releases
                 docs.extend(mac_res.documents)
+            if args.batch_dir and (notices or releases) and HistoricalMarket(args.batch_dir).source != policy:
+                raise ValidationError("Target batch does not match the authorized source policy.")
             receipt = ResearchEvidenceWriter(dsn).write(
                 source_policy=policy,
-                terms_sha256=spec["terms_sha256"],
+                terms_sha256=terms,
                 documents=docs,
+                embedding_spec=embed_spec if docs else None,
             )
-            print(market_json(asdict(receipt)))
+            if args.batch_dir and notices:
+                merge_batch_notices(args.batch_dir, notices)
+            if args.batch_dir and releases:
+                merge_batch_releases(args.batch_dir, releases)
+            result = asdict(receipt)
+            if macro_quality is not None:
+                result["macro_quality"] = macro_quality
+            print(market_json(result))
             return 0
-        except (KeyError, ValueError, ValidationError, IdempotencyConflictError) as exc:
+        except (KeyError, ValueError, ReaderPermissionError, ReaderUnavailableError, IdempotencyConflictError) as exc:
             parser.error(str(exc))
         except psycopg.Error:
             parser.error("Ingestion storage unavailable. Check RESEARCH_INGEST_URL and privileges.")
@@ -276,11 +375,18 @@ def main(argv: list[str] | None = None) -> int:
             from .evaluation import evaluate_trial
             from .research_pool import require_research_socket
             from .simulator import IdempotencyConflictError, ReconciliationError
-            from .trial_store import TrialReview, record_review, register_trial, trial_receipt
+            from .trial_store import (
+                DriftReview,
+                TrialReview,
+                record_drift_review,
+                record_review,
+                register_trial,
+                trial_receipt,
+            )
             from .walk_forward import TrialPlan
         except ImportError as exc:
             parser.error(f"Use the full research worker with the pinned dependencies: {exc}")
-        prefix = "RESEARCH_REVIEW" if args.action == "review" else "RESEARCH_TRIAL"
+        prefix = "RESEARCH_REVIEW" if args.action in ("review", "drift-review") else "RESEARCH_TRIAL"
         dsn = connection_dsn(prefix, required=False)
         if not dsn:
             parser.error(f"Set {prefix}_URL for the isolated paper trial.")
@@ -292,13 +398,20 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "review":
                 review = TrialReview.model_validate_json(sys.stdin.read())
                 result = {"trial_id": review.trial_id, "review_id": record_review(dsn, review)}
+            elif args.action == "drift-review":
+                d_review = DriftReview.model_validate_json(sys.stdin.read())
+                result = {
+                    "draft_id": d_review.draft_id,
+                    "report_id": d_review.report_id,
+                    "review_id": record_drift_review(dsn, d_review),
+                }
             elif args.action == "evaluate":
                 result = evaluate_trial(dsn, args.trial_id)
             else:
                 result = trial_receipt(dsn, args.trial_id)
         except SchemaError:
             parser.error("Invalid plan, review or stored trial record.")
-        except (ValueError, IdempotencyConflictError, ReconciliationError) as exc:
+        except (ValueError, PermissionError, IdempotencyConflictError, ReconciliationError) as exc:
             parser.error(str(exc))
         except psycopg.Error:
             parser.error("Paper trial storage unavailable. Check the isolated socket and privileges.")

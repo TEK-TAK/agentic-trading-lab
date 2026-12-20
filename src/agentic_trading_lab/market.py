@@ -15,7 +15,7 @@ from .simulator import (
     Opening, PAISE, PaperStep, ValidationError, WindowResult, closed_window_result, simulate_opening_window,
 )
 
-FactKind = Literal["filing", "ownership", "challenge", "case", "macro"]
+FactKind = Literal["filing", "ownership", "challenge", "case", "macro", "news", "participant", "participant_final"]
 NOTIONAL_INR = 10_000
 SINGLE_NAME_LIMIT = "One candidate limit; a higher-ranked candidate qualified"
 

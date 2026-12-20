@@ -1,17 +1,19 @@
 """Measure source grounding and paired forecasts independently of simulated fills."""
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from itertools import pairwise
 from random import Random
 from statistics import fmean
 
-from .market import Decision, Review
+from .exposure_graph import RelationshipPack
+from .fundamental_features import FundamentalMacroPack
+from .market import Decision, MarketScreen, Review
 from .retrieval import session_cutoff_ist
 from .simulator import ValidationError
 from .specialists import claim_error
 from .supervised_research import ResearchStep
-from .walk_forward import TrialPlan
+from .walk_forward import ShadowFeatureFamily, TrialPlan, training_sample, walk_forward
 
 
 # Labels refer to the fixed fictional airline pack, not to a model-generated answer.
@@ -162,4 +164,89 @@ def score_forecasts(
         "brier": {k: fmean(r[f"{k}_error"] for r in pairs) if pairs else None for k in ("baseline", "candidate")},
         "bands": {k: _bands(plan, pairs, k) for k in ("baseline", "candidate")},
         "gain_interval_95": _paired_interval(pairs), "uncertainty": plan.uncertainty,
+    }
+
+
+def compare_forecast_models(
+    base_plan: TrialPlan,
+    screens: dict[date, MarketScreen],
+    reviews: list[tuple[Decision, Review | None]],
+    *,
+    as_of: datetime,
+    shadow_feature_family: ShadowFeatureFamily | None = None,
+    fundamentals_pack: FundamentalMacroPack | None = None,
+    relationships: RelationshipPack | None = None,
+) -> dict:
+    """Compare frequency, logistic, and LightGBM forecasts strictly apart from book returns and fills."""
+    logistic_plan = base_plan.model_copy(update={
+        "candidate": "scaled-logistic-sigmoid-v1",
+        "shadow_feature_family": shadow_feature_family,
+    })
+    lgbm_plan = base_plan.model_copy(update={
+        "candidate": "lightgbm-sigmoid-v1",
+        "shadow_feature_family": shadow_feature_family,
+    })
+
+    hist_screens = screens if base_plan.data_class == "historical" else None
+    rows = training_sample(
+        logistic_plan,
+        screens=hist_screens,
+        fundamentals_pack=fundamentals_pack,
+        relationships=relationships,
+    )
+    log_folds = walk_forward(
+        logistic_plan, rows, screens,
+        fundamentals_pack=fundamentals_pack, relationships=relationships,
+    )
+    lgb_folds = walk_forward(
+        lgbm_plan, rows, screens,
+        fundamentals_pack=fundamentals_pack, relationships=relationships,
+    )
+    log_scored = score_forecasts(logistic_plan, log_folds, reviews, as_of=as_of)
+    lgb_scored = score_forecasts(lgbm_plan, lgb_folds, reviews, as_of=as_of)
+
+    verdict = "historical paper" if base_plan.data_class == "historical" else "engineering only"
+
+    def _model_entry(scored: dict, role_key: str) -> dict:
+        brier = scored["brier"][role_key]
+        base_brier = scored["brier"]["baseline"]
+        gain = (base_brier - brier) if (brier is not None and base_brier is not None and role_key == "candidate") else (0.0 if brier is not None else None)
+        interval = scored["gain_interval_95"] if role_key == "candidate" else None
+        sufficient = (
+            scored["paired"] >= base_plan.minimum_pairs
+            and interval is not None
+            and gain is not None
+            and min(gain, interval[0]) >= float(base_plan.min_brier_gain)
+            and all(b["status"] == "measured" for b in scored["bands"][role_key])
+        )
+        return {
+            "paired": scored["paired"],
+            "skipped_scored": scored["skipped_scored"],
+            "excluded_count": len(scored["excluded"]),
+            "brier": brier,
+            "bands": scored["bands"][role_key],
+            "gain_vs_frequency": gain,
+            "gain_interval_95": interval,
+            "judgement": "review required" if sufficient else "inconclusive",
+            "verdict": verdict,
+        }
+
+    return {
+        "purpose": "forecast_only_separate_from_book_returns",
+        "book_fills_used": False,
+        "data_class": base_plan.data_class,
+        "verdict": verdict,
+        "features": base_plan.features,
+        "shadow_feature_family": shadow_feature_family,
+        "minimum_pairs": base_plan.minimum_pairs,
+        "as_of": as_of.isoformat(),
+        "models": {
+            "fictional-frequency-20-v1": _model_entry(log_scored, "baseline"),
+            "scaled-logistic-sigmoid-v1": _model_entry(log_scored, "candidate"),
+            "lightgbm-sigmoid-v1": _model_entry(lgb_scored, "candidate"),
+        },
+        "folds": {
+            "scaled-logistic-sigmoid-v1": log_folds,
+            "lightgbm-sigmoid-v1": lgb_folds,
+        },
     }

@@ -5,13 +5,15 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, date, datetime, time as clock_time, timedelta
 from decimal import Decimal
+import gzip
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -19,12 +21,16 @@ import duckdb
 import httpx
 import psycopg
 from psycopg import sql
+from upstox_fixtures import candle_evidence, instrument_file, opening_capture
 
+from agentic_trading_lab.cli import main
 from agentic_trading_lab.historical_market import (
     HistoricalMarket,
     PARQUET_FILES,
     RateLimiter,
     UpstoxAnalyticsCollector,
+    market_evidence_key,
+    merge_batch_notices,
     split_candle_windows,
 )
 from agentic_trading_lab.indian_ingestion import (
@@ -35,9 +41,12 @@ from agentic_trading_lab.indian_ingestion import (
     ResearchEvidenceWriter,
     chunk_document,
 )
-from agentic_trading_lab.market import Fact, finalize_market, review_decision
+from agentic_trading_lab.llm_reader import HttpEmbeddingAdapter
+from agentic_trading_lab.market import Fact, finalize_market, market_digest, market_json, review_decision
+from agentic_trading_lab.market_observations import eligible_releases
 from agentic_trading_lab.market_snapshot import FamilyCoverage, SourcePolicy, read_snapshot
 from agentic_trading_lab.migration_runner import migrate_research_database
+from agentic_trading_lab.public_feeds import load_fed_macro_csv
 from agentic_trading_lab.research_context import Excerpt, freeze_research
 from agentic_trading_lab.research_contracts import EvidenceRef, FrozenRun, ResearchRunRequest
 from agentic_trading_lab.research_memory import read_research_memory
@@ -98,7 +107,162 @@ def _historical_policy(
     )
 
 
+class MacroVintageTests(unittest.TestCase):
+    def test_csv_lag_and_import_time_cannot_supply_missing_evidence(self):
+        imported = datetime(2026, 2, 12, 10, tzinfo=UTC)
+        collector = MacroReleaseCollector(
+            _historical_policy(permitted_uses=("paper", "training")), requested_uses=("paper", "training"),
+            clock=lambda: imported,
+        )
+        with patch("socket.socket.connect", side_effect=AssertionError("No network")):
+            result = collector.parse_csv_series(
+                "observation_date,value,revision,published_at,received_at\n"
+                "2026-02-02,11,1,,2026-02-03T15:00Z\n"
+                "2026-02-03,12,1,2026-02-04T14:00Z,\n"
+                "2026-02-04,13,,2026-02-05T14:00Z,2026-02-05T14:01Z\n"
+                "2026-02-05,ND,1,2026-02-06T14:00Z,2026-02-06T14:01Z\n"
+                "2026-02-04,14,2,2026-02-09T14:00Z,2026-02-09T14:01Z\n",
+                series_id="DEMO", provider="US_EIA", unit="fixture",
+            )
+        self.assertEqual((result.documents, result.releases), ((), ()))
+        self.assertEqual(result.imported_at, imported)
+        self.assertIsNone(result.observations[0].published_at)
+        self.assertIsNone(result.observations[1].received_at)
+        self.assertIsNone(result.observations[3].value)
+        self.assertTrue(all(row.available_from is None for row in result.observations))
+        report = result.quality_report(imported + timedelta(days=30))
+        self.assertEqual([row["reasons"] for row in report["excluded"]], [
+            ("estimated_publication",), ("missing_receipt",), ("unknown_vintage",), ("missing_value",),
+            ("missing_predecessor",),
+        ])
+        with self.assertRaisesRegex(ValidationError, "explicit timezone"):
+            result.quality_report(datetime(2026, 2, 12))
+
+    def test_declared_delay_and_later_availability_also_apply_to_research_documents(self):
+        cutoff = session_cutoff_ist("2026-02-11", "09:00")
+        collector = MacroReleaseCollector(_historical_policy(), declared_delay=timedelta(minutes=10),
+                                          clock=lambda: cutoff + timedelta(days=1))
+        row = {"series_id": "DEMO", "provider": "FBIL", "unit": "fixture", "revision": 1,
+               "observation_date": "2026-02-10", "value": "0", "published_at": cutoff - timedelta(minutes=10),
+               "received_at": cutoff - timedelta(minutes=8)}
+        for lag in (0, 5):
+            available = cutoff + timedelta(minutes=lag)
+            result = collector.collect_releases([{**row, "available_from": available}] if lag else [row])
+            self.assertEqual(result.observations[0].value, Decimal(0))
+            self.assertEqual(result.documents[0].available_from, available)
+            self.assertEqual(result.releases[0].vintage.available_from, available)
+            self.assertEqual(result.quality_report(available)["eligible_at_cutoff"], 0)
+            self.assertEqual(result.quality_report(available + timedelta(microseconds=1))["eligible_at_cutoff"], 1)
+
+
 class Task21HistoricalMarketTests(unittest.TestCase):
+    def test_v3_quotes_only_accept_dated_official_opens_and_not_ltp_or_previous_session(self):
+        day = "2026-02-10"
+        now = session_cutoff_ist(day, "09:20")
+        key = "NSE_EQ|INE100A01010"
+        listings = [{"instrument_key": key, "isin": "INE100A01010", "venue": "NSE", "code": "A",
+                     "valid_from": date(2026, 1, 1), "valid_until": None}]
+        evidence = {}
+        capture = opening_capture(evidence, day, [("NSE_EQ:ALPHA", key, 252, 40)])
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.url.path, "/v3/market-quote/ohlc")
+            self.assertEqual(dict(request.url.params), {"instrument_key": key, "interval": "1d"})
+            return httpx.Response(200, json=capture)
+
+        collector = UpstoxAnalyticsCollector(
+            _historical_policy(), token="fixture", check_grant=Mock(return_value=None), clock=lambda: now,
+            transport=httpx.MockTransport(handler), evidence=evidence,
+        )
+        with self.assertRaisesRegex(ValidationError, "current only"):
+            collector.fetch_openings(["2026-02-09"], listings)
+        self.assertEqual(calls, [])
+        row, = collector.fetch_openings([day], listings)
+        self.assertEqual((row["price"], row["capacity"], row["venue"]), ("252", 40, "NSE"))
+        self.assertEqual(row["available_from"], session_cutoff_ist(day, "09:16"))
+        proof, = evidence.values()
+        proof["opening_basis"] = "first_trade"
+        with self.assertRaisesRegex(ValidationError, "unknown opening"):
+            collector.fetch_openings([day], listings)
+        raw = capture["data"]["NSE_EQ:ALPHA"]
+        raw["live_ohlc"]["ts"] -= 86_400_000
+        with self.assertRaisesRegex(ValidationError, "another session"):
+            collector.fetch_openings([day], listings)
+        del raw["live_ohlc"]
+        with self.assertRaisesRegex(ValidationError, "without live OHLC"):
+            collector.fetch_openings([day], listings)
+
+    def test_split_requires_independent_direction_and_applies_to_both_venues_once(self):
+        isin = "INE100A01010"
+        listings = [{"isin": isin, "code": "A", "venue": venue} for venue in ("BSE", "NSE")]
+        action = {"name": "Split", "expiry_date": "10 Feb 2026", "ratio": "2:1",
+                  "event_details": [{"name": "Announcement date", "value": "02 Feb 2026"}]}
+        proof = {"published_at": "2026-02-02T04:00Z", "received_at": "2026-02-02T04:01Z",
+                 "effective_at": "2026-02-10T09:15+05:30", "action_id": "split-1", "revision": 1}
+        requests = []
+
+        def handler(request):
+            requests.append((request.method, request.url.path))
+            return httpx.Response(200, json={"status": "success", "data": [action]})
+
+        collector = UpstoxAnalyticsCollector(
+            _historical_policy(expires_at=None), token="fixture", check_grant=Mock(return_value=None),
+            transport=httpx.MockTransport(handler), evidence={market_evidence_key("split", isin, action): proof},
+        )
+        with self.assertRaisesRegex(ValidationError, "unresolved split"):
+            collector.fetch_corporate_actions(listings)
+        proof["ratio_basis"] = "new:old"
+        rows = collector.fetch_corporate_actions(listings)
+        self.assertEqual(requests, [("GET", "/v2/fundamentals/INE100A01010/corporate-actions")] * 2)
+        self.assertEqual([(r["venue"], r["source"], r["factor"]) for r in rows],
+                         [("BSE", "split-1", 2), ("NSE", "split-1", 2)])
+        action["name"] = "Bonus"
+        with self.assertRaisesRegex(ValidationError, "unsupported corporate action"):
+            collector.fetch_corporate_actions(listings)
+
+    def test_hourly_v3_paths_short_quarter_and_rejected_response_not_cached(self):
+        paths = []
+        replies = [
+            httpx.Response(200, json={"status": "success", "data": {"candles": []}}),
+            httpx.Response(429),
+            httpx.Response(200, json={"status": "success", "data": {"candles": [["2026-05-02T09:15:00+05:30",
+                                                                              30, 31, 29, 30, 10, 0]]}}),
+            httpx.Response(200, json={"status": "success", "data": {"candles": []}}),
+        ]
+
+        def handler(request):
+            self.assertEqual(request.method, "GET")
+            paths.append(request.url.raw_path)
+            return replies.pop(0)
+
+        collector = UpstoxAnalyticsCollector(
+            _historical_policy(expires_at=None), token="fixture", check_grant=Mock(return_value=None),
+            transport=httpx.MockTransport(handler),
+        )
+        with TemporaryDirectory() as tmp:
+            def collect():
+                return collector.fetch_candles(
+                    "NSE_EQ|INE100A01010", code="A", venue="NSE", isin="INE100A01010",
+                    start_date="2026-02-01", end_date="2026-05-01", interval="2h", staging_dir=Path(tmp),
+                )
+
+            with self.assertRaisesRegex(ValidationError, "429"):
+                collect()
+            with self.assertRaisesRegex(ValidationError, "outside requested window"):
+                collect()
+            self.assertEqual(collect(), [])
+            self.assertEqual(paths, [
+                b"/v3/historical-candle/NSE_EQ%7CINE100A01010/hours/2/2026-04-30/2026-02-01",
+                *[b"/v3/historical-candle/NSE_EQ%7CINE100A01010/hours/2/2026-05-01/2026-05-01"] * 3,
+            ])
+            staged = next(Path(tmp).glob("*.json"))
+            staged.write_text('{"payload": {}, "checksum": "wrong"}')
+            with self.assertRaisesRegex(ValidationError, "checksum"):
+                collect()
+
     def test_rate_limiter_enforces_per_second_per_minute_and_per_30_min_ceilings(self) -> None:
         clock = _FakeClock()
         limiter = RateLimiter(
@@ -141,12 +305,13 @@ class Task21HistoricalMarketTests(unittest.TestCase):
         self.assertEqual(len(spy_sleeps), 1)
         self.assertAlmostEqual(spy_sleeps[0], 1.0)
 
-        # Check default Upstox ceilings
-        default_limiter = RateLimiter()
-        self.assertEqual(
-            (default_limiter.per_second, default_limiter.per_minute, default_limiter.per_30_minutes),
-            (50, 500, 2_000),
-        )
+        standard_clock = _FakeClock(0)
+        default_limiter = RateLimiter(clock=standard_clock, sleep=standard_clock.sleep)
+        sent = []
+        for _ in range(2001):
+            default_limiter.acquire()
+            sent.append(standard_clock())
+        self.assertEqual((sent[49], sent[50], sent[500], sent[2000]), (0, 1, 60, 1800))
 
     def test_split_candle_windows_enforces_upstox_interval_limits(self) -> None:
         for interval in ("1m", "5m", "15m"):
@@ -171,8 +336,15 @@ class Task21HistoricalMarketTests(unittest.TestCase):
 
         with self.assertRaises(ValidationError):
             split_candle_windows(date(2026, 2, 1), date(2026, 1, 1), "1d")
-        with self.assertRaises(ValidationError):
-            split_candle_windows(date(2026, 1, 1), date(2026, 1, 5), "2h")
+        self.assertEqual(split_candle_windows("2026-02-01", "2026-03-01", "15m"), (
+            (date(2026, 2, 1), date(2026, 2, 28)), (date(2026, 3, 1), date(2026, 3, 1)),
+        ))
+        self.assertEqual(split_candle_windows("2026-02-01", "2026-05-01", "2h")[0][1], date(2026, 4, 30))
+        for interval in ("6h", "301m", "0m", "2d"):
+            with self.assertRaises(ValidationError):
+                split_candle_windows("2026-01-01", "2026-01-05", interval)
+        with self.assertRaisesRegex(ValidationError, "availability"):
+            split_candle_windows("2021-12-31", "2022-01-01", "5m")
 
     def test_prohibited_feeds_expired_licences_and_order_paths_fail_before_network_or_token_read(self) -> None:
         now_utc = datetime(2026, 2, 10, 2, 0, tzinfo=UTC)
@@ -218,14 +390,19 @@ class Task21HistoricalMarketTests(unittest.TestCase):
                         )
 
                 # 5. Order/portfolio URLs or non-GET methods on a valid collector
+                with self.assertRaisesRegex(ValidationError, "grant check"):
+                    UpstoxAnalyticsCollector(valid_policy, token_path=secret_file, transport=transport, at=now_utc)
                 collector = UpstoxAnalyticsCollector(
                     valid_policy,
+                    check_grant=Mock(side_effect=ValidationError("grant revoked")),
                     token_path=secret_file,
                     transport=transport,
                     clock=lambda: now_utc,
                     at=now_utc,
                 )
                 self.assertNotIn("SUPER-SECRET", repr(collector))
+                with self.assertRaisesRegex(ValidationError, "grant revoked"):
+                    collector.fetch_instruments()
                 for method, bad_path in (
                     ("POST", "/v2/order/place"),
                     ("GET", "/v2/order/retrieve-all"),
@@ -244,13 +421,14 @@ class Task21HistoricalMarketTests(unittest.TestCase):
 
             order_tok_collector = UpstoxAnalyticsCollector(
                 valid_policy,
+                check_grant=Mock(return_value=None),
                 token_path=bad_token_file,
                 transport=transport,
                 clock=lambda: now_utc,
                 at=now_utc,
             )
             with self.assertRaisesRegex(ValidationError, "Forbidden order/portfolio"):
-                order_tok_collector.fetch_instruments()
+                order_tok_collector.request_json("GET", "/v3/market-quote/ohlc")
 
     def test_multi_window_collection_resume_idempotency_cutoff_splits_and_quarantine(self) -> None:
         # 24 weekday sessions across > 30 calendar days:
@@ -342,6 +520,37 @@ class Task21HistoricalMarketTests(unittest.TestCase):
 
         requested_urls: list[str] = []
         fail_state = {"drop_second_15m_window_once": True}
+        evidence = {}
+        master = {
+            "NSE": instrument_file(instruments_nse, evidence),
+            "BSE": instrument_file(instruments_bse, evidence),
+        }
+        captures = {
+            day.isoformat(): opening_capture(evidence, day.isoformat(), [
+                ("NSE_EQ:ALPHA", "NSE_EQ|INE100A01010", 296, 500),
+                ("BSE_EQ:BETA", "BSE_EQ|INE200B01020", 348, 400),
+            ]) for day in (decision_session, sessions[23])
+        }
+        effects = (
+            (split_session, "split-alpha-2for1", 2, "09:00", "08:15"),
+            (decision_session, "split-alpha-late", 3, "09:05", "09:05"),
+        )
+        actions = []
+        for day, action_id, factor, effective, published in effects:
+            raw = {"name": "Split", "expiry_date": day.strftime("%d %b %Y"), "ratio": f"1:{factor}",
+                   "amount": None, "event_details": [{"name": "Record date", "value": day.strftime("%d %b %Y")}]}
+            actions.append(raw)
+            publication = session_cutoff_ist(day.isoformat(), published)
+            evidence[market_evidence_key("split", "INE100A01010", raw)] = {
+                "action_id": action_id, "revision": 1, "ratio_basis": "old:new",
+                "effective_at": session_cutoff_ist(day.isoformat(), effective),
+                "published_at": publication, "received_at": publication,
+            }
+        for items in master.values():
+            for item in items:
+                key = item["instrument_key"]
+                for interval in ("1d", "15m"):
+                    candle_evidence(evidence, key, interval, build_candles(key, interval, sessions[0], sessions[-1]))
 
         def handler(request: httpx.Request) -> httpx.Response:
             self.assertEqual(request.method, "GET")
@@ -351,13 +560,18 @@ class Task21HistoricalMarketTests(unittest.TestCase):
             requested_urls.append(url_str)
 
             path = request.url.path
-            if path == "/v2/market-quote/instruments":
-                seg = request.url.params.get("segment")
-                data = instruments_nse if seg == "NSE_EQ" else instruments_bse
-                return httpx.Response(200, json={"status": "success", "data": data})
-
-            if path.startswith("/v2/historical-candle/"):
-                _, _, _, inst_key, interval, to_s, from_s = path.split("/", 6)
+            if request.url.host == "assets.upstox.com":
+                self.assertNotIn("authorization", request.headers)
+                venue = path.split("/")[-1].split(".")[0]
+                self.assertEqual(path, f"/market-quote/instruments/exchange/{venue}.json.gz")
+                rows = [*master[venue], {"segment": "NSE_FO", "instrument_type": "FUT"}]
+                return httpx.Response(200, content=gzip.compress(json.dumps(rows).encode()))
+            self.assertEqual(request.url.host, "api.upstox.com")
+            self.assertIn("authorization", request.headers)
+            if path.startswith("/v3/historical-candle/"):
+                _, _, _, inst_key, unit, count, to_s, from_s = path.split("/")
+                interval = {("days", "1"): "1d", ("minutes", "15"): "15m"}[unit, count]
+                self.assertIn(b"%7C", request.url.raw_path)
                 w_start = date.fromisoformat(from_s)
                 w_end = date.fromisoformat(to_s)
                 if interval == "15m":
@@ -368,75 +582,22 @@ class Task21HistoricalMarketTests(unittest.TestCase):
                 candles = build_candles(inst_key, interval, w_start, w_end)
                 return httpx.Response(200, json={"status": "success", "data": {"candles": candles}})
 
-            if path == "/v2/corporate-actions":
-                eff = datetime.combine(split_session, clock_time(9, 0), tzinfo=IST)
-                pub = datetime.combine(split_session - timedelta(days=2), clock_time(18, 0), tzinfo=IST)
-                late_eff = datetime.combine(decision_session, clock_time(9, 5), tzinfo=IST)
-                return httpx.Response(200, json={
-                    "status": "success",
-                    "data": [
-                        {
-                            "code": "INE100A01010",
-                            "venue": "NSE_EQ",
-                            "action_id": "split-alpha-2for1",
-                            "revision": 1,
-                            "effective_at": eff.isoformat(),
-                            "factor": 2,
-                            "published_at": pub.isoformat(),
-                        },
-                        # Post-cutoff corporate action on decision_session (09:05 IST >= 09:00 IST) must be ignored at T
-                        {
-                            "code": "INE100A01010",
-                            "venue": "NSE_EQ",
-                            "action_id": "split-alpha-late",
-                            "revision": 1,
-                            "effective_at": late_eff.isoformat(),
-                            "factor": 3,
-                            "published_at": late_eff.isoformat(),
-                        },
-                    ],
-                })
-
-            if path == "/v2/market-quote/openings":
-                sess_param = date.fromisoformat(request.url.params["session"])
-                pub = datetime.combine(sess_param, clock_time(9, 16), tzinfo=IST)
-                return httpx.Response(200, json={
-                    "status": "success",
-                    "data": [
-                        {
-                            "session": sess_param.isoformat(),
-                            "code": "INE100A01010",
-                            "venue": "NSE_EQ",
-                            "price": "296.00",
-                            "capacity": 500,
-                            "comparable": True,
-                            "published_at": pub.isoformat(),
-                        },
-                        {
-                            "session": sess_param.isoformat(),
-                            "code": "INE200B01020",
-                            "venue": "BSE_EQ",
-                            "price": "348.00",
-                            "capacity": 400,
-                            "comparable": True,
-                            "published_at": pub.isoformat(),
-                        },
-                    ],
-                })
+            if path == "/v2/fundamentals/INE100A01010/corporate-actions":
+                return httpx.Response(200, json={"status": "success", "data": actions})
+            if path == "/v2/fundamentals/INE200B01020/corporate-actions":
+                return httpx.Response(200, json={"status": "success", "data": []})
 
             return httpx.Response(404, json={"status": "error"})
 
         fake_clock = _FakeClock()
         limiter = RateLimiter(per_second=4, per_minute=50, per_30_minutes=200, clock=fake_clock, sleep=fake_clock.sleep)
-        collector = UpstoxAnalyticsCollector(
-            policy,
-            token="readonly-analytics-token",
-            declared_delay=timedelta(minutes=5),
-            rate_limiter=limiter,
-            transport=httpx.MockTransport(handler),
-            clock=lambda: fetch_clock,
-            at=fetch_clock,
-        )
+
+        def new_collector():
+            return UpstoxAnalyticsCollector(
+                policy, check_grant=Mock(return_value=None), token="readonly-analytics-token",
+                evidence=evidence, declared_delay=timedelta(minutes=5), rate_limiter=limiter,
+                transport=httpx.MockTransport(handler), clock=lambda: fetch_clock, at=fetch_clock,
+            )
 
         with TemporaryDirectory() as tmp:
             resumed_dir = Path(tmp) / "resumed_batch"
@@ -444,18 +605,24 @@ class Task21HistoricalMarketTests(unittest.TestCase):
 
             # Attempt 1 interrupts mid-batch during the second 15m window; active manifest must not exist yet
             with self.assertRaises(ConnectionError):
-                collector.collect_batch(
+                new_collector().collect_batch(
                     resumed_dir,
                     start_date=sessions[0],
                     end_date=sessions[-1],
                     sessions=sessions,
                     intervals=("1d", "15m"),
                     opening_sessions=(decision_session, sessions[23]),
+                    opening_captures=captures,
                     received_at=fetch_clock,
                 )
             self.assertFalse((resumed_dir / "manifest.json").exists())
+            completed_windows = [url for url in requested_urls if "historical-candle" in url][:-1]
+            self.assertTrue(completed_windows)
+            unrelated = resumed_dir / ".staging" / "other-batch.json"
+            unrelated.write_text("{}")
 
             # Attempt 2 resumes and completes cleanly
+            collector = new_collector()
             manifest_resumed = collector.collect_batch(
                 resumed_dir,
                 start_date=sessions[0],
@@ -463,8 +630,12 @@ class Task21HistoricalMarketTests(unittest.TestCase):
                 sessions=sessions,
                 intervals=("1d", "15m"),
                 opening_sessions=(decision_session, sessions[23]),
+                opening_captures=captures,
                 received_at=fetch_clock,
             )
+            self.assertTrue(all(requested_urls.count(url) == 1 for url in completed_windows))
+            self.assertEqual(list(unrelated.parent.iterdir()), [unrelated])
+            self.assertEqual(sum("/INE200B01020/corporate-actions" in url for url in requested_urls), 1)
             for fname in PARQUET_FILES:
                 self.assertTrue((resumed_dir / fname).exists())
 
@@ -476,6 +647,7 @@ class Task21HistoricalMarketTests(unittest.TestCase):
                 sessions=sessions,
                 intervals=("1d", "15m"),
                 opening_sessions=(decision_session, sessions[23]),
+                opening_captures=captures,
                 received_at=fetch_clock + timedelta(minutes=2),
             )
             manifest_clean = collector.collect_batch(
@@ -485,11 +657,13 @@ class Task21HistoricalMarketTests(unittest.TestCase):
                 sessions=sessions,
                 intervals=("1d", "15m"),
                 opening_sessions=(decision_session, sessions[23]),
+                opening_captures=captures,
                 received_at=fetch_clock,
             )
             self.assertEqual(manifest_resumed["content_hash"], manifest_rerun["content_hash"])
             self.assertEqual(manifest_resumed["content_hash"], manifest_clean["content_hash"])
             self.assertGreater(len(fake_clock.sleeps), 0)
+            self.assertEqual(limiter.total_calls, len(requested_urls))
 
             # Verify zero duplicate (code, venue, interval, session, revision) rows in bars.parquet
             con = duckdb.connect(":memory:")
@@ -511,6 +685,7 @@ class Task21HistoricalMarketTests(unittest.TestCase):
             prior_bytes = (resumed_dir / "bars.parquet").read_bytes()
             bad_collector = UpstoxAnalyticsCollector(
                 policy,
+                check_grant=Mock(return_value=None),
                 token="readonly-analytics-token",
                 transport=httpx.MockTransport(lambda req: httpx.Response(200, content=b"{truncated-json")),
                 clock=lambda: fetch_clock,
@@ -622,6 +797,255 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
         self.dsn = f"{socket} dbname={self.db_name}"
         migrate_research_database(self.dsn)
         self.terms_sha = sha256(b"authorized-exchange-and-macro-terms-v1").hexdigest()
+
+    def _approve(self, policy, docs, *, destination="local", expires=None):
+        with psycopg.connect(self.dsn) as owner:
+            owner.execute("""
+                INSERT INTO research_v1.source_authorizations
+                    (authorization_id, source_id, data_class, permitted_uses, prohibited_uses,
+                     expires_at, terms_sha256, recorded_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,'2025-01-01 00:00:00+00') ON CONFLICT DO NOTHING
+            """, (policy.authorization_id, policy.source_id, policy.data_class, list(policy.permitted_uses),
+                  list(policy.prohibited_uses), policy.expires_at, self.terms_sha))
+            for doc in docs:
+                owner.execute("""
+                    INSERT INTO research_v1.ingestion_grants
+                        (authorization_id, batch_id, revision_sha256, purpose, destination, granted_at, expires_at)
+                    VALUES (%s,%s,%s,%s,%s,'2025-01-01 00:00:00+00',%s)
+                """, (policy.authorization_id, policy.batch_id, doc.revision_digest(),
+                      "paper" if destination == "local" else "external_model", destination, expires))
+
+    def test_each_revision_requires_local_and_exact_destination_grants_before_dispatch(self):
+        at = datetime(2026, 2, 10, 3, tzinfo=UTC)
+        policy = _historical_policy(source_id="fictional-filings", permitted_uses=("paper", "external_model"))
+        docs = ExchangeDisclosureCollector(policy, clock=lambda: at).collect_corporate_announcements([
+            {"venue": "NSE", "issuer_id": "A", "evidence_id": name, "title": "Fictional release",
+             "body": name, "published_at": at, "received_at": at} for name in ("first", "second")
+        ])
+        callback = Mock(side_effect=AssertionError("No unauthorized embeddings"))
+        spec = EmbeddingBatchSpec("demo-4d", 4, "external_model", "demo", callback, destination="b" * 64)
+        writer = ResearchEvidenceWriter(self.dsn)
+
+        def denied(reason, *, source=policy, embedding=spec, records=docs):
+            with patch("socket.socket.connect", side_effect=AssertionError("No network")), \
+                    self.assertRaisesRegex(ValidationError, reason):
+                writer.write(source_policy=source, terms_sha256=self.terms_sha, documents=records,
+                             embedding_spec=embedding, at=at)
+            callback.assert_not_called()
+            with psycopg.connect(self.dsn) as conn:
+                self.assertEqual(conn.execute("""
+                    SELECT (SELECT count(*) FROM research_v1.evidence_documents),
+                           (SELECT count(*) FROM research_v1.evidence_passages),
+                           (SELECT count(*) FROM research_v1.passage_embeddings),
+                           (SELECT count(*) FROM research_v1.vector_models WHERE vector_version='demo-4d')
+                """).fetchone(), (0, 0, 0, 0))
+
+        denied("authorization")
+        self._approve(policy, docs[:1])
+        denied("paper", embedding=None)
+        self._approve(policy, docs[1:])
+        denied("external_model")
+        self._approve(policy, docs[:1], destination=spec.destination)
+        denied("external_model")
+        self._approve(policy, docs[1:], destination=spec.destination, expires=at)
+        denied("expired")
+        denied("destination", embedding=replace(spec, destination="c" * 64), records=docs[:1])
+        denied("Prohibited", source=replace(policy, prohibited_uses=("external_model",)))
+        denied("authorization", source=replace(policy, source_id="other-source"))
+        denied("conflict", source=replace(policy, permitted_uses=(*policy.permitted_uses, "training")))
+        denied("duplicate", records=(docs[0], docs[0]))
+        altered = replace(docs[0], chunks=(replace(docs[0].chunks[0], passage="changed text"),))
+        denied("revision", records=(altered,))
+        with psycopg.connect(self.dsn) as owner:
+            owner.execute("""
+                INSERT INTO research_v1.ingestion_revocations (grant_id, revoked_at)
+                SELECT grant_id, %s FROM research_v1.ingestion_grants WHERE purpose='external_model'
+            """, (at,))
+        denied("revoked", records=docs[:1])
+        local = writer.write(source_policy=policy, terms_sha256=self.terms_sha, documents=docs, at=at)
+        self.assertEqual((local.inserted_documents, local.inserted_embeddings), (2, 0))
+
+    def test_revocation_during_embedding_rolls_back_without_local_writes(self):
+        at = datetime(2026, 2, 10, 3, tzinfo=UTC)
+        policy = _historical_policy(permitted_uses=("paper", "external_model"))
+        docs = ExchangeDisclosureCollector(policy, clock=lambda: at).collect_corporate_announcements([
+            {"venue": "BSE", "issuer_id": "B", "evidence_id": "demo", "title": "Fictional",
+             "body": "Fictional release", "published_at": at, "received_at": at}
+        ])
+        self._approve(policy, docs)
+        self._approve(policy, docs, destination="d" * 64)
+
+        def revoke(texts):
+            with psycopg.connect(self.dsn) as owner:
+                owner.execute("""
+                    INSERT INTO research_v1.ingestion_revocations (grant_id, revoked_at)
+                    SELECT grant_id, %s FROM research_v1.ingestion_grants WHERE purpose='external_model'
+                """, (at,))
+            return [[1.0, 0.0] for _ in texts]
+
+        with self.assertRaisesRegex(ValidationError, "revoked"):
+            ResearchEvidenceWriter(self.dsn).write(
+                source_policy=policy, terms_sha256=self.terms_sha, documents=docs, at=at,
+                embedding_spec=EmbeddingBatchSpec("demo-2d", 2, "external_model", "demo", revoke, "d" * 64),
+            )
+        with psycopg.connect(self.dsn) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.evidence_documents").fetchone(), (0,))
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM research_v1.vector_models WHERE vector_version='demo-2d'"
+            ).fetchone())
+
+    def test_ingestion_cli_flags_cannot_self_authorize_or_write_a_batch(self):
+        policy = _historical_policy(permitted_uses=("paper", "external_model"))
+        spec = market_json({"source_policy": {**vars(policy), "coverage": policy.coverage.model_dump()},
+                            "terms_sha256": self.terms_sha, "macro_releases": [{"provider": "FED_BOARD"}]})
+        env = {"RESEARCH_INGEST_URL": self.dsn, "EMBEDDING_MODEL": "fixture",
+               "EMBEDDING_API_BASE": "https://fixture.invalid", "EMBEDDING_VECTOR_VERSION": "fixture-v1"}
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True), \
+                patch("socket.socket.connect", side_effect=AssertionError("No network")), \
+                patch("agentic_trading_lab.llm_reader.read_secret", side_effect=AssertionError("No credentials")), \
+                patch("agentic_trading_lab.public_feeds.load_fed_macro_csv", side_effect=AssertionError("No CSV")):
+            for action in (
+                ["macro-csv", "--start-date", "2026-02-10", "--end-date", "2026-02-11",
+                 "--authorization-id", "not-approved", "--embed-from-env"],
+                ["evidence", "--embed-from-env"], ["bars"],
+            ):
+                with self.subTest(action=action), patch("sys.stdin", StringIO(spec)), \
+                        patch("sys.stderr", new_callable=StringIO) as err, self.assertRaises(SystemExit) as exit_info:
+                    main(["ingest-market", *action, "--batch-dir", tmp])
+                self.assertEqual(exit_info.exception.code, 2)
+                self.assertIn("authorization", err.getvalue())
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+        with psycopg.connect(self.dsn) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.source_authorizations").fetchone(), (0,))
+
+    def test_macro_csv_needs_approved_read_scope_and_cannot_expand_local_rights(self):
+        policy = _historical_policy(source_id="fed-board-h10-h15", permitted_uses=("paper",), expires_at=None)
+        day = "2026-02-10"
+        env = {"RESEARCH_INGEST_URL": self.dsn, "EMBEDDING_MODEL": "demo",
+               "EMBEDDING_API_BASE": "https://fixture.invalid", "EMBEDDING_VECTOR_VERSION": "demo-v1"}
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True), \
+                patch("socket.socket.connect", side_effect=AssertionError("No network")), \
+                patch("agentic_trading_lab.llm_reader.read_secret", side_effect=AssertionError("No credentials")):
+            path = Path(tmp) / "fictional.csv"
+            path.write_text(f"observation_date,inr_per_usd,us_treasury_10y_pct\n{day},1.25,2.50\n")
+            self._approve(policy, ())
+            command = ["ingest-market", "macro-csv", "--path", str(path), "--start-date", day, "--end-date", day,
+                       "--authorization-id", policy.authorization_id, "--batch-id", policy.batch_id]
+            with patch("agentic_trading_lab.public_feeds.load_fed_macro_csv", side_effect=AssertionError("No CSV")), \
+                    patch("sys.stderr", new_callable=StringIO) as err, self.assertRaises(SystemExit):
+                main(command)
+            self.assertIn("paper grant", err.getvalue())
+            with psycopg.connect(self.dsn) as owner:
+                owner.execute("""
+                    INSERT INTO research_v1.ingestion_grants
+                        (authorization_id, batch_id, revision_sha256, purpose, destination)
+                    VALUES (%s,%s,%s,'paper','local')
+                """, (policy.authorization_id, policy.batch_id, market_digest({"macro-csv": [str(path), day, day]})))
+            with patch("sys.stderr", new_callable=StringIO) as err, self.assertRaises(SystemExit):
+                main([*command, "--embed-from-env"])
+            self.assertIn("external_model", err.getvalue())
+            with patch("sys.stdout", new_callable=StringIO) as out:
+                self.assertEqual(main([*command, "--macro-cutoff", "2026-02-18T09:00:00+05:30",
+                                       "--batch-dir", tmp]), 0)
+            receipt = json.loads(out.getvalue())
+            self.assertEqual(receipt["inserted_documents"], 0)
+            report = receipt["macro_quality"]
+            self.assertEqual((report["observations"], report["verified_releases"], report["eligible_at_cutoff"]),
+                             (2, 0, 0))
+            self.assertEqual(len(report["excluded"]), 2)
+            for row in report["excluded"]:
+                self.assertEqual(row["reasons"], ["unknown_vintage", "estimated_publication", "estimated_receipt"])
+                self.assertTrue(row["exploratory"])
+                self.assertIsNone(row["received_at"])
+                self.assertIsNone(row["available_from"])
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+            with psycopg.connect(self.dsn) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.evidence_documents").fetchone(), (0,))
+
+    def test_holiday_delay_and_exact_cutoff_revision_match_retrieval_and_quality_report(self):
+        policy = _historical_policy(source_id="fictional-weekly")
+        collector = MacroReleaseCollector(policy, clock=lambda: datetime(2026, 1, 23, tzinfo=UTC))
+        with TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError("No network")):
+            path = Path(tmp) / "fixture.csv"
+            path.write_text("observation_date,inr_per_usd,us_treasury_10y_pct\n2026-01-16,99.90,\n")
+            scheduled = load_fed_macro_csv(path)
+            original = {
+                "series_id": "RXI_N.B.IN", "provider": "FED_BOARD", "unit": "INR_per_USD",
+                "observation_date": "2026-01-16", "value": "11.25", "revision": 1,
+                "published_at": "2026-01-20T21:15:00Z", "received_at": "2026-01-20T21:16:00Z",
+            }
+            correction = {
+                **original, "value": "12.50", "revision": 2,
+                "supersedes_revision_id": "macro-RXI_N.B.IN-2026-01-16-r1",
+                "published_at": "2026-01-21T08:58:00+05:30", "received_at": "2026-01-21T09:00:00+05:30",
+            }
+            result = collector.collect_releases([*scheduled, correction, original])
+        self.assertEqual((len(result.observations), len(result.releases), len(result.documents)), (4, 2, 2))
+        self.assertIsNone(result.observations[1].value)
+        self.assertTrue(all("99.90" not in r.text for r in result.releases))
+        self._approve(policy, result.documents)
+        ResearchEvidenceWriter(self.dsn).write(source_policy=policy, terms_sha256=self.terms_sha,
+                                               documents=result.documents)
+        with psycopg.connect(self.dsn) as conn:
+            for session, revision, excluded in (
+                ("2026-01-20", None, ["at_or_after_cutoff", "at_or_after_cutoff"]),
+                ("2026-01-21", 1, ["at_or_after_cutoff"]),
+                ("2026-01-22", 2, ["superseded"]),
+            ):
+                request = self._run_request(session, policy.batch_id)
+                report = result.quality_report(request.cutoff)
+                self.assertLess(report["excluded"][0]["estimated_received_at"], request.cutoff)
+                self.assertEqual([r["reasons"][0] for r in report["excluded"] if not r["exploratory"]], excluded)
+                self.assertEqual(report["eligible_at_cutoff"], int(revision is not None))
+                facts = eligible_releases(result.releases, request.cutoff)
+                hits = _research_passages(conn, request, [], "FED_BOARD", None, 10, data_class="historical")
+                if revision is None:
+                    self.assertEqual((facts, hits), ((), []))
+                else:
+                    self.assertEqual([fact.revision for fact in facts], [revision])
+                    self.assertEqual([hit["revision_id"] for hit in hits], [f"macro-RXI_N.B.IN-2026-01-16-r{revision}"])
+                    self.assertIn("11.25" if revision == 1 else "12.5", facts[0].text)
+
+    def test_cli_mixed_revisions_leave_parquet_and_database_untouched_until_approved(self):
+        policy = _historical_policy(permitted_uses=("paper", "external_model"), expires_at=None)
+        manifest = {**vars(policy), "coverage": policy.coverage.model_dump(), "sessions": [], "files": {}}
+        rows = [
+            {"provider": "FBIL", "series_id": series, "observation_date": "2026-02-10", "revision": 1,
+             "value": "1.25", "unit": "fixture", "published_at": "2026-02-10T04:00:00Z",
+             "received_at": "2026-02-10T04:05:00Z"} for series in ("demo-a", "demo-b")
+        ]
+        spec = market_json({"source_policy": manifest, "terms_sha256": self.terms_sha, "macro_releases": rows})
+        documents = MacroReleaseCollector(policy).collect_releases(rows).documents
+        adapter = HttpEmbeddingAdapter(api_base="https://fixture.invalid/v1", model_id="demo/model",
+                                       vector_version="demo-v1", dimensions=2, api_key="fixture")
+        self._approve(policy, documents)
+        self._approve(policy, documents[:1], destination=adapter.destination)
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"RESEARCH_INGEST_URL": self.dsn}, clear=True), \
+                patch("socket.socket.connect", side_effect=AssertionError("No network")), \
+                patch.object(HttpEmbeddingAdapter, "from_env", return_value=adapter), \
+                patch.object(httpx.Client, "send") as send:
+            target = Path(tmp) / "manifest.json"
+            original = market_json(manifest)
+            target.write_text(original)
+            command = ["ingest-market", "evidence", "--embed-from-env"]
+            with patch("sys.stdin", StringIO(spec)), patch("sys.stderr", new_callable=StringIO) as err, \
+                    self.assertRaises(SystemExit):
+                main([*command, "--batch-dir", tmp])
+            self.assertIn("external_model grant", err.getvalue())
+            send.assert_not_called()
+            self.assertEqual(list(Path(tmp).iterdir()), [target])
+            self.assertEqual(target.read_text(), original)
+            with psycopg.connect(self.dsn) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.evidence_documents").fetchone(), (0,))
+
+            self._approve(policy, documents[1:], destination=adapter.destination)
+            send.return_value = httpx.Response(200, request=httpx.Request("POST", "https://fixture.invalid"),
+                                               json={"data": [{"index": i, "embedding": [1, 0]} for i in range(2)]})
+            with patch("sys.stdin", StringIO(spec)), patch("sys.stdout", new_callable=StringIO) as out:
+                self.assertEqual(main(command), 0)
+            send.assert_called_once()
+            self.assertEqual(str(send.call_args.args[0].url), "https://fixture.invalid/v1/embeddings")
+            self.assertEqual(json.loads(out.getvalue())["inserted_embeddings"], 2)
 
     def _run_request(self, session_str: str, batch_id: str) -> ResearchRunRequest:
         return ResearchRunRequest(
@@ -820,6 +1244,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
         self.assertEqual(surv_res.documents[0].granularity, "surveillance_circular")
 
         all_docs = (*corp_docs, *xbrl_docs, *ownership_docs, *deal_docs, *surv_res.documents)
+        self._approve(policy, all_docs)
         writer = ResearchEvidenceWriter(self.dsn)
 
         # External-model embedding callback must be blocked BEFORE calling embed_fn when external_model is not permitted
@@ -880,6 +1305,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
 
         # Mutating an existing revision_id fails closed with IdempotencyConflictError
         tampered = replace(corp_docs[0], document_sha256="f" * 64)
+        self._approve(policy, [tampered])
         with self.assertRaises(IdempotencyConflictError):
             writer.write(source_policy=policy, terms_sha256=self.terms_sha, documents=(tampered,), at=early_0810)
 
@@ -895,6 +1321,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
                 20,
                 data_class="historical",
                 vector_version="local-det-4d",
+                vector_model_id="hash-4d-v1",
             )
             revs_t = {row["revision_id"] for row in hits_t}
             self.assertNotIn("ann-orderbook-q3-r1", revs_t)  # 09:05 IST filing excluded at 09:00 IST on T!
@@ -912,9 +1339,22 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
                 20,
                 data_class="historical",
                 vector_version="local-det-4d",
+                vector_model_id="hash-4d-v1",
             )
             revs_t1 = {row["revision_id"] for row in hits_t1}
             self.assertIn("ann-orderbook-q3-r1", revs_t1)  # Eligible at 09:00 IST on T+1!
+            hit = next(row for row in hits_t1 if row["revision_id"] == "ann-orderbook-q3-r1")
+            self.assertEqual((hit["source_id"], hit["authorization_id"]), (policy.source_id, policy.authorization_id))
+            conn.execute("""
+                INSERT INTO research_v1.ingestion_revocations (grant_id)
+                SELECT grant_id FROM research_v1.ingestion_grants WHERE revision_sha256=%s AND purpose='paper'
+            """, (hit["ingestion_revision_sha256"],))
+            remaining = _research_passages(
+                conn, req_t1, ["INE100A01010", "INE200B01020"], "backlog Revenue Promoter Bharat surveillance",
+                [1.0, 0.5, 0.25, 1.0], 20, data_class="historical",
+                vector_version="local-det-4d", vector_model_id="hash-4d-v1",
+            )
+            self.assertEqual({row["revision_id"] for row in remaining}, revs_t1 - {"ann-orderbook-q3-r1"})
 
     def test_participant_flows_and_macro_releases_respect_clocks_revisions_holidays_and_fred_guard(self) -> None:
         session_t = "2026-02-10"
@@ -1009,6 +1449,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             macro_collector.collect_releases([
                 {
                     "provider": "FRED",
+                    "permitted_uses": ["training"],
                     "series_id": "DGS10",
                     "observation_date": session_t,
                     "value": "4.25",
@@ -1025,6 +1466,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             {
                 "provider": "FBIL",
                 "series_id": "FBIL_USDINR",
+                "revision": 1,
                 "title": "FBIL Reference Rate USD/INR",
                 "observation_date": session_t,
                 "value": "87.4250",
@@ -1035,6 +1477,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             {
                 "provider": "RBI_DBIE",
                 "series_id": "RBI_REPO",
+                "revision": 1,
                 "title": "RBI Policy Repo Rate",
                 "observation_date": session_t,
                 "value": "6.25",
@@ -1045,6 +1488,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             {
                 "provider": "RBI_DBIE",
                 "series_id": "INDIA_CPI_YOY",
+                "revision": 1,
                 "title": "India CPI Combined Inflation YoY",
                 "observation_date": "2026-01-31",
                 "value": "4.65",
@@ -1055,6 +1499,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             {
                 "provider": "FED_BOARD",
                 "series_id": "US10Y",
+                "revision": 1,
                 "title": "US 10Y Treasury Constant Maturity Yield",
                 "observation_date": "2026-02-09",
                 "value": "4.18",
@@ -1089,10 +1534,10 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
         self.assertEqual(len(macro_res.documents), 4)
 
         csv_res = macro_collector.parse_csv_series(
-            "observation_date,value,published_at\n"
-            "2026-02-05,74.80,2026-02-05T19:00:00Z\n"
-            "2026-02-06,ND,\n"
-            "2026-02-09,,\n",
+            "observation_date,value,published_at,revision\n"
+            "2026-02-05,74.80,2026-02-05T19:00:00Z,1\n"
+            "2026-02-06,ND,,\n"
+            "2026-02-09,,,\n",
             series_id="EIA_BRENT_CSV",
             provider="US_EIA",
             unit="USD/bbl",
@@ -1101,6 +1546,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
         self.assertEqual([o.value for o in csv_res.observations], [Decimal("74.80"), None, None])
         self.assertEqual(len(csv_res.releases), 1)
 
+        self._approve(policy, (*flow_docs, *macro_res.documents))
         writer = ResearchEvidenceWriter(self.dsn)
         receipt = writer.write(
             source_policy=policy,
@@ -1199,11 +1645,14 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
         with psycopg.connect(self.dsn, autocommit=True) as conn:
             conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO r2p_ingest").format(sql.Identifier(self.db_name)))
             conn.execute("GRANT USAGE ON SCHEMA public, research_v1 TO r2p_ingest")
-            conn.execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA research_v1 TO r2p_ingest")
+            conn.execute("""
+                GRANT SELECT ON research_v1.source_authorizations, research_v1.ingestion_grants,
+                    research_v1.ingestion_revocations TO r2p_ingest
+            """)
             conn.execute(
                 """
                 GRANT SELECT, INSERT ON
-                    research_v1.source_authorizations, research_v1.evidence_documents,
+                    research_v1.evidence_documents,
                     research_v1.evidence_passages, research_v1.vector_models, research_v1.passage_embeddings
                 TO r2p_ingest
                 """
@@ -1243,6 +1692,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             {
                 "provider": "FBIL",
                 "series_id": "FBIL_USDINR",
+                "revision": 1,
                 "title": "FBIL USD/INR currency reference",
                 "observation_date": sessions[21],
                 "value": "87.10",
@@ -1254,6 +1704,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             {
                 "provider": "FBIL",
                 "series_id": "FBIL_USDINR",
+                "revision": 1,
                 "title": "FBIL USD/INR currency reference",
                 "observation_date": decision_session,
                 "value": "87.95",
@@ -1263,6 +1714,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             },
         ])
 
+        self._approve(policy, (*docs, *macro_res.documents))
         with psycopg.connect(self.dsn) as role_conn:
             role_conn.execute("SET ROLE r2p_ingest")
             writer = ResearchEvidenceWriter(role_conn)
@@ -1277,49 +1729,36 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
                 role_conn.execute("INSERT INTO research_v1.books VALUES ('x','y','v1','single_exit_first')")
 
         # Build Parquet market batch and freeze research context end-to-end
+        evidence = {}
+        instruments = instrument_file([{
+            "segment": "NSE_EQ", "isin": "INE100A01010", "code": "INE100A01010",
+            "trading_symbol": "ALPHA", "name": "Alpha Aviation Ltd", "industry": "Airlines",
+            "instrument_key": "NSE_EQ|INE100A01010", "series": "EQ", "cost_inr": 12, "liquidity": 300_000,
+            "valid_from": "2020-01-01", "published_at": "2026-01-01T02:00:00Z",
+        }], evidence)
+        candles = [
+            [datetime.combine(d, clock_time(9, 15), tzinfo=IST).isoformat(),
+             200 + i * 3, 205 + i * 3, 198 + i * 3, 202 + i * 3, 150_000, 0]
+            for i, d in enumerate(sessions)
+        ]
+        candle_evidence(evidence, "NSE_EQ|INE100A01010", "1d", candles)
+
         def mock_upstox(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/v2/market-quote/instruments":
-                seg = request.url.params.get("segment")
-                if seg == "BSE_EQ":
-                    return httpx.Response(200, json={"status": "success", "data": []})
-                return httpx.Response(200, json={
-                    "status": "success",
-                    "data": [{
-                        "segment": "NSE_EQ",
-                        "isin": "INE100A01010",
-                        "code": "INE100A01010",
-                        "trading_symbol": "ALPHA",
-                        "name": "Alpha Aviation Ltd",
-                        "industry": "Airlines",
-                        "instrument_key": "NSE_EQ|INE100A01010",
-                        "series": "EQ",
-                        "cost_inr": 12,
-                        "liquidity": 300_000,
-                        "valid_from": "2020-01-01",
-                        "published_at": "2026-01-01T02:00:00Z",
-                    }],
-                })
-            if request.url.path.startswith("/v2/historical-candle/"):
-                candles = [
-                    [
-                        datetime.combine(d, clock_time(9, 15), tzinfo=IST).isoformat(),
-                        str(Decimal("200") + Decimal(i * 3)),
-                        str(Decimal("205") + Decimal(i * 3)),
-                        str(Decimal("198") + Decimal(i * 3)),
-                        str(Decimal("202") + Decimal(i * 3)),
-                        150_000,
-                        0,
-                    ]
-                    for i, d in enumerate(sessions)
-                ]
+            if request.url.path.endswith(".json.gz"):
+                return httpx.Response(200, json=instruments if request.url.path.endswith("NSE.json.gz") else [])
+            if request.url.path.startswith("/v3/historical-candle/"):
                 return httpx.Response(200, json={"status": "success", "data": {"candles": candles}})
-            return httpx.Response(200, json={"status": "success", "data": []})
+            if request.url.path == "/v2/fundamentals/INE100A01010/corporate-actions":
+                return httpx.Response(200, json={"status": "success", "data": []})
+            raise AssertionError("Unexpected market request")
 
         with TemporaryDirectory() as tmp:
             batch_dir = Path(tmp) / "india_e2e"
             upstox = UpstoxAnalyticsCollector(
                 policy,
+                check_grant=Mock(return_value=None),
                 token="readonly-token",
+                evidence=evidence,
                 transport=httpx.MockTransport(mock_upstox),
                 clock=lambda: fetch_time,
                 at=fetch_time,
@@ -1352,7 +1791,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             )
             # Also merge a post-cutoff ASM notice (09:05 IST on decision_session) into notices.parquet
             # and verify it does NOT block decision_session at 09:00 IST!
-            ex_collector.collect_surveillance_circulars(
+            late = ex_collector.collect_surveillance_circulars(
                 [{
                     "venue": "NSE",
                     "issuer_id": "INE100A01010",
@@ -1361,8 +1800,12 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
                     "published_at": cutoff_t + timedelta(minutes=5),
                     "received_at": cutoff_t + timedelta(minutes=6),
                 }],
-                batch_dir=batch_dir,
             )
+            self._approve(policy, late.documents)
+            ResearchEvidenceWriter(self.dsn).write(
+                source_policy=policy, terms_sha256=self.terms_sha, documents=late.documents, at=fetch_time,
+            )
+            merge_batch_notices(batch_dir, late.notices)
             port = HistoricalMarket(batch_dir, facts=(filing_fact,), benchmarks=bench_moves)
             request = ResearchRunRequest(
                 version="r2p.v1",

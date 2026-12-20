@@ -2,13 +2,13 @@
 
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
-import os
 from typing import Literal, Protocol
 
 from .fictional_market import CALENDAR, SESSIONS, market_day
 from .market import Listing, MarketDay, MarketScreen, Policy, market_digest, screen_market
 from .market_observations import BarSeries, CheckedSeries, Release, check_series, eligible_releases
-from .research_contracts import FamilyCoverage, MarketManifest, ResearchRunRequest
+from .readiness import readiness_blocks
+from .research_contracts import SCENARIOS, FamilyCoverage, MarketManifest, ReadinessCheck, ResearchRunRequest
 from .retrieval import session_cutoff_ist
 from .simulator import ValidationError
 
@@ -147,6 +147,8 @@ class MarketBatch:
     universe: Universe
     bars: tuple[BarSeries, ...] = ()
     releases: tuple[Release, ...] = ()
+    evidence_exceptions: tuple[str, ...] = ()
+    warmup_sessions: tuple[date, ...] = ()
 
 
 class MarketSnapshotPort(Protocol):
@@ -199,10 +201,9 @@ class FictionalMarket:
     def source(self) -> SourcePolicy:
         if self.session not in SESSIONS or self.version not in ("original", "candidate"):
             raise ValidationError("Unknown fictional session or fixture version.")
-        uses = ("paper", "external_model") if os.getenv("FICTIONAL_ALLOW_EXTERNAL_MODEL") == "1" else ("paper",)
         return SourcePolicy(
             source_id=f"{self.version}-fixture", batch_id=f"{self.version}-market-{self.session[-2:]}",
-            data_class="fictional", permitted_uses=uses, expires_at=None,
+            data_class="fictional", permitted_uses=("paper",), expires_at=None,
             universe="fixed sample: six fictional issuers",
             coverage=FamilyCoverage(market="partial", company="partial", participants="missing", macro="partial"),
         )
@@ -218,7 +219,12 @@ class FictionalMarket:
             ))
         calendar = tuple(date.fromisoformat(value) for value in CALENDAR)
         listings = tuple(ListingPeriod(row, row.security.code, "EQ", calendar[0]) for row in day.listings)
-        return MarketBatch(day, Universe("dec-v1", calendar, listings))
+        # The validated move tape starts before the replay calendar. Keep its
+        # dates separate so benchmark gaps cannot shift the feature window.
+        cutoff = session_cutoff_ist(session, "09:00")
+        warmup = tuple(sorted({m.end_session for m in day.history
+                               if m.end_session < calendar[0] and m.known_at < cutoff}))
+        return MarketBatch(day, Universe("dec-v1", calendar, listings), warmup_sessions=warmup)
 
 
 @dataclass(frozen=True)
@@ -228,11 +234,13 @@ class MarketSnapshot:
     readiness: Readiness
     membership: Membership
     series: tuple[CheckedSeries, ...]
+    prior_sessions: tuple[date, ...]
 
 
 def read_snapshot(
     request: ResearchRunRequest, port: MarketSnapshotPort, *, at: datetime, policy: Policy = Policy(),
     allow_historical: bool = False, require_external_model: bool = False,
+    readiness: tuple[ReadinessCheck, ...] = (),
 ) -> MarketSnapshot:
     source = port.source
     report = preflight(
@@ -243,6 +251,13 @@ def read_snapshot(
         raise ValidationError("; ".join(report.reasons))
     if request.batch_id != source.batch_id or policy.version != request.policy_version:
         raise ValidationError("Unregistered batch or policy; no fixture substitution.")
+    expected = SCENARIOS[request.scenario] if request.scenario else ()
+    if tuple(check.requirement for check in readiness) != expected or any(
+        check.requirement.data_class != source.data_class or check.evaluated_at != request.cutoff
+        or (check.observed_at is not None and check.observed_at >= request.cutoff)
+        for check in readiness
+    ):
+        raise ValidationError("Readiness evidence must match the scenario, data class and cutoff.")
     batch = port.read(request.session)
     day = batch.day
     if day.session.isoformat() != request.session:
@@ -257,6 +272,7 @@ def read_snapshot(
     if len({(item.code, item.venue) for item in series}) != len(series):
         raise ValidationError("Duplicate listing series.")
     blocks = membership.entry_blocks
+    blocks.update(readiness_blocks(readiness, day.listings))
     histories = {}
     for item in series:
         if item.issues:
@@ -264,6 +280,8 @@ def read_snapshot(
         else:
             histories[item.code, item.venue] = item.moves()
     digest = market_digest([asdict(item) for item in series]) if series else None
+    if readiness:
+        digest = market_digest((digest, request.scenario, [c.model_dump(mode="json") for c in readiness]))
     screen = screen_market(day, request.market, policy, entry_blocks=blocks, batch_digest=digest,
                            venue_history=histories)
     known = len(membership.listings)
@@ -284,8 +302,13 @@ def read_snapshot(
         exceptions=tuple(f"{key}: {value}" for key, value in source.coverage.model_dump().items()
                          if value != "complete") + tuple(
             f"{q.code}:{q.venue}:{q.session}:{q.source}: {q.reason}" for s in series for q in s.issues
-        ),
+        ) + batch.evidence_exceptions,
         authorization_id=source.authorization_id if source.data_class == "historical" else None,
-        batch_digest=digest if source.data_class == "historical" else None,
+        batch_digest=digest if source.data_class == "historical" or readiness else None,
+        readiness=readiness,
     )
-    return MarketSnapshot(manifest, screen, report, membership, series)
+    calendar = batch.universe.sessions
+    warmup = tuple(d for d in batch.warmup_sessions if d < calendar[0])
+    if warmup != tuple(sorted(set(warmup))):
+        raise ValidationError("Expected an ordered warm-up calendar.")
+    return MarketSnapshot(manifest, screen, report, membership, series, warmup + calendar[:calendar.index(day.session)])

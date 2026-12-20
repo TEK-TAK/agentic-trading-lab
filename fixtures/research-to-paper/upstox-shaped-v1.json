@@ -1,0 +1,49 @@
+{
+  "data_class": "fictional",
+  "source_id": "upstox-shaped-v1",
+  "calendar_version": "dec-v1",
+  "sessions": ["2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22"],
+  "records": [
+    {
+      "event_id": "u-nse-old", "revision": 1,
+      "published_at": "2026-12-15T08:00:00+05:30", "received_at": "2026-12-15T08:01:00+05:30", "available_from": "2026-12-15T08:02:00+05:30",
+      "data": {"kind": "listing", "instrument_key": "NSE_EQ|INE000X01011", "segment": "NSE_EQ", "isin": "INE000X01011",
+        "issuer_id": "Baywing", "industry": "Passenger airlines", "liquidity": 120, "cost_inr": 18,
+        "trading_symbol": "WING", "series": "EQ", "valid_from": "2026-12-16", "valid_until": "2026-12-18"}
+    },
+    {
+      "event_id": "u-nse-new", "revision": 1,
+      "published_at": "2026-12-17T16:00:00+05:30", "received_at": "2026-12-17T16:01:00+05:30", "available_from": "2026-12-17T16:02:00+05:30",
+      "data": {"kind": "listing", "instrument_key": "NSE_EQ|INE000X01011", "segment": "NSE_EQ", "isin": "INE000X01011",
+        "issuer_id": "Baywing", "industry": "Passenger airlines", "liquidity": 120, "cost_inr": 18,
+        "trading_symbol": "BAYWING", "series": "EQ", "valid_from": "2026-12-18", "valid_until": null}
+    },
+    {
+      "event_id": "u-bse", "revision": 1,
+      "published_at": "2026-12-15T08:00:00+05:30", "received_at": "2026-12-15T08:01:00+05:30", "available_from": "2026-12-15T08:02:00+05:30",
+      "data": {"kind": "listing", "instrument_key": "BSE_EQ|INE000X01011", "segment": "BSE_EQ", "isin": "INE000X01011",
+        "issuer_id": "Baywing", "industry": "Passenger airlines", "liquidity": 80, "cost_inr": 18,
+        "trading_symbol": "WING", "series": "A", "valid_from": "2026-12-16", "valid_until": "2026-12-21"}
+    },
+    {
+      "event_id": "u-bar16", "revision": 1,
+      "published_at": "2026-12-16T15:30:00+05:30", "received_at": "2026-12-16T15:31:00+05:30", "available_from": "2026-12-16T15:32:00+05:30",
+      "data": {"kind": "candle", "instrument_key": "NSE_EQ|INE000X01011", "session": "2026-12-16", "unit": "days", "interval": 1, "currency": "INR", "volume_unit": "shares", "opening_basis": "official_open", "candle": ["2026-12-16T09:15:00+05:30", 500, 506, 498, 504, 1200, 0]}
+    },
+    {
+      "event_id": "u-bar17", "revision": 1,
+      "published_at": "2026-12-17T15:30:00+05:30", "received_at": "2026-12-17T15:31:00+05:30", "available_from": "2026-12-17T15:32:00+05:30",
+      "data": {"kind": "candle", "instrument_key": "NSE_EQ|INE000X01011", "session": "2026-12-17", "unit": "days", "interval": 1, "currency": "INR", "volume_unit": "shares", "opening_basis": "official_open", "candle": ["2026-12-17T09:15:00+05:30", 250, 255, 246, 253.25, 2750, 0]}
+    },
+    {
+      "event_id": "u-split", "revision": 1,
+      "published_at": "2026-12-16T16:00:00+05:30", "received_at": "2026-12-16T16:01:00+05:30", "available_from": "2026-12-16T16:02:00+05:30",
+      "data": {"kind": "split", "isin": "INE000X01011", "action_id": "wing-split-17", "factor": 2, "effective_at": "2026-12-17T09:15:00+05:30"}
+    },
+    {
+      "event_id": "u-open", "revision": 1,
+      "published_at": "2026-12-17T09:15:00+05:30", "received_at": "2026-12-17T09:15:10+05:30", "available_from": "2026-12-17T09:15:20+05:30",
+      "data": {"kind": "opening", "instrument_key": "NSE_EQ|INE000X01011", "session": "2026-12-17", "currency": "INR", "opening_basis": "official_open", "ohlc": {"open": 250}, "capacity": 60, "comparable": true}
+    }
+  ]
+}

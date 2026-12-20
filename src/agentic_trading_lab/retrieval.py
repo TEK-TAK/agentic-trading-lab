@@ -192,6 +192,24 @@ WITH eligible_documents AS MATERIALIZED (
           (NOT d.requires_settlement AND d.settlement_status IS NULL AND d.settled_at IS NULL)
           OR (d.settlement_status = 'settled' AND d.settled_at < %s)
       )
+      AND (
+          d.evidence_type <> 'lesson'
+          OR (
+              d.verified_review_id IS NOT NULL
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM research_v1.trial_reviews tr
+                      WHERE tr.review_id = d.verified_review_id
+                        AND tr.review_origin = 'human_review'
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM research_v1.drift_reviews dr
+                      WHERE dr.review_id = d.verified_review_id
+                        AND dr.review_origin = 'human_review'
+                  )
+              )
+          )
+      )
 ),
 active_documents AS MATERIALIZED (
     SELECT d.*
@@ -208,11 +226,17 @@ active_documents AS MATERIALIZED (
 ),
 eligible_passages AS MATERIALIZED (
     SELECT d.document_id, d.scope, d.issuer_id, d.evidence_id, d.revision_id, p.passage_id,
+           d.authorization_id, d.ingestion_revision_sha256, g.source_id, g.permitted_uses, g.prohibited_uses,
            d.granularity, d.scope_level, p.heading, p.passage, d.document_sha256, d.evidence_type,
            d.published_at, d.received_at, d.available_from, d.settled_at,
            p.vector_version, p.search_vector, p.synthetic_embedding
     FROM active_documents AS d
     JOIN research_v1.evidence_passages AS p USING (document_id)
+    LEFT JOIN research_v1.active_research_grants AS g
+      ON g.authorization_id = d.authorization_id AND g.batch_id = d.batch_id
+     AND g.data_class = d.data_class AND g.revision_sha256 = d.ingestion_revision_sha256
+     AND g.purpose = 'paper' AND g.destination = 'local'
+    WHERE d.data_class = 'fictional' OR g.authorization_id IS NOT NULL
 )
 """
 
@@ -347,18 +371,23 @@ def _research_passages(
     conn: psycopg.Connection, request: ResearchRunRequest, issuer_ids: list[str],
     query: str, vector: Sequence[float] | None, limit: int,
     *, data_class: str = "fictional", vector_version: str = SYNTHETIC_VECTOR_VERSION,
+    vector_model_id: str = SYNTHETIC_VECTOR_VERSION,
 ) -> list[dict]:
     if data_class not in ("fictional", "historical"):
         raise ValueError("Unsupported evidence data_class.")
     expected_dims = 3
-    if vector is not None and vector_version != SYNTHETIC_VECTOR_VERSION:
+    if vector is not None:
         model_row = conn.execute(
-            "SELECT dimensions FROM research_v1.vector_models WHERE vector_version = %s",
+            "SELECT dimensions, model_id FROM research_v1.vector_models WHERE vector_version = %s",
             (vector_version,),
         ).fetchone()
         if model_row is None:
             raise ValueError(f"Unknown vector_version: {vector_version}.")
         expected_dims = int(model_row[0])
+        if model_row[1] != vector_model_id:
+            raise ValueError("Query model does not match the registered vector space.")
+    elif vector_version != SYNTHETIC_VECTOR_VERSION or vector_model_id != SYNTHETIC_VECTOR_VERSION:
+        raise ValueError("A selected vector space requires a query vector; no text-only fallback.")
     vector_value = _validate_search(query, vector, limit, expected_dims=expected_dims)
     cutoff = _timestamp(request.cutoff)
     params = (
@@ -367,14 +396,19 @@ def _research_passages(
     )
     columns = """
         scope, issuer_id, evidence_id, revision_id, passage_id, granularity, scope_level, heading,
-        passage, document_sha256, evidence_type, published_at, received_at, available_from, settled_at
+        passage, document_sha256, evidence_type, published_at, received_at, available_from, settled_at,
+        source_id, authorization_id, ingestion_revision_sha256, permitted_uses, prohibited_uses
     """
     # Within this batch there is at most one eligible owner of each scope.
-    return _rank_passages(
+    matches = _rank_passages(
         conn, _RESEARCH_FILTERS, params, columns, ("passage_id", "scope", "revision_id"),
         query, vector_value, limit,
         vector_version=vector_version, use_passage_embeddings=True,
     )
+    for match in matches:
+        if match["vector_rank"] is not None:
+            match.update(vector_version=vector_version, vector_model_id=vector_model_id)
+    return matches
 
 
 def search_evidence(

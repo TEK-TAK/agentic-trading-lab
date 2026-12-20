@@ -354,12 +354,12 @@ def show_portfolio() -> None:
 
 st.set_page_config(page_title="Market lab · Fictional NSE & BSE", layout="wide")
 st.title("Market lab")
-st.caption("FICTIONAL DATA ONLY · Manual research · Virtual rupees · No live data, broker or AI provider")
 if MEMORY_MODE in ("supervised", "supervised-viewer"):
     from agentic_trading_lab.supervised_ui import show_supervised
 
     show_supervised(viewer=MEMORY_MODE == "supervised-viewer")
     st.stop()
+st.caption("FICTIONAL DATA ONLY · Manual research · Virtual rupees · No live data, broker or AI provider")
 if RESEARCH_ONLY:
     show_portfolio()
     st.stop()

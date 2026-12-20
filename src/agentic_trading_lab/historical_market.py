@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from calendar import monthrange
 from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time as clock_time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from hashlib import sha256
+import gzip
 import io
 import json
 import os
@@ -15,8 +17,9 @@ from pathlib import Path
 import re
 import threading
 import time
+import zlib
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -25,8 +28,9 @@ import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .market import Fact, Listing, MarketDay, Move, NOTIONAL_INR, Security, market_json
+from .market import Fact, Listing, MarketDay, Move, NOTIONAL_INR, Security, market_digest, market_json
 from .market_observations import Bar, BarSeries, Release, Split, Vintage
+from .market_records import CorporateActionRecord, OpeningRecord
 from .market_snapshot import (
     ListingPeriod, MarketBatch, SourcePolicy, Surveillance, Universe,
 )
@@ -36,23 +40,25 @@ from .simulator import IdempotencyConflictError, Opening, PAISE, ValidationError
 
 IST = ZoneInfo("Asia/Kolkata")
 
-_INTERVAL_MAX_DAYS: dict[str, int] = {
-    "1m": 30,
-    "5m": 30,
-    "15m": 30,
-    "30m": 90,
-    "60m": 90,
-    "1d": 3650,
-}
+_MASTER_ROOT = "https://assets.upstox.com/market-quote/instruments/exchange"
 
-_INTERVAL_DURATION: dict[str, timedelta | None] = {
-    "1m": timedelta(minutes=1),
-    "5m": timedelta(minutes=5),
-    "15m": timedelta(minutes=15),
-    "30m": timedelta(minutes=30),
-    "60m": timedelta(minutes=60),
-    "1d": None,
-}
+
+def _candle_interval(interval: str) -> tuple[str, int, int]:
+    """V3 unit, count and maximum calendar months for the supported cash-equity bars."""
+    if interval == "1d":
+        return "days", 1, 120
+    if match := re.fullmatch(r"([1-9][0-9]{0,2})m", interval):
+        minutes = int(match[1])
+        if minutes <= 300:
+            return "minutes", minutes, 1 if minutes <= 15 else 3
+    if re.fullmatch(r"[1-5]h", interval):
+        return "hours", int(interval[0]), 3
+    raise ValidationError(f"Unsupported candle interval {interval!r}.")
+
+
+def market_evidence_key(kind: str, instrument: str, payload: object) -> str:
+    """Bind separately recorded timing and semantics to one exact provider observation."""
+    return market_digest(("upstox-v3", kind, instrument, payload))
 
 _FORBIDDEN_SCOPE_TOKENS = (
     "order",
@@ -341,16 +347,17 @@ def split_candle_windows(
     end = _to_date(end_date, field_name="end_date")
     if start > end:
         raise ValidationError("start_date must not follow end_date.")
-    max_days = _INTERVAL_MAX_DAYS.get(interval)
-    if max_days is None:
-        raise ValidationError(
-            f"Unsupported candle interval {interval!r}; expected one of {sorted(_INTERVAL_MAX_DAYS)}."
-        )
-    step = timedelta(days=max_days - 1)
+    unit, _, months = _candle_interval(interval)
+    if start.year < (2000 if unit == "days" else 2022):
+        raise ValidationError("Requested range precedes documented candle availability.")
+    # Keep the lab's conservative caps as well as respecting short calendar months.
+    max_days = {1: 30, 3: 90, 120: 3650}[months]
     windows: list[tuple[date, date]] = []
     cursor = start
     while cursor <= end:
-        chunk_end = min(end, cursor + step)
+        year, month = divmod(cursor.year * 12 + cursor.month - 1 + months, 12)
+        boundary = date(year, month + 1, min(cursor.day, monthrange(year, month + 1)[1]))
+        chunk_end = min(end, boundary - timedelta(days=1), cursor + timedelta(days=max_days - 1))
         windows.append((cursor, chunk_end))
         cursor = chunk_end + timedelta(days=1)
     return tuple(windows)
@@ -727,6 +734,8 @@ class UpstoxAnalyticsCollector:
         base_url: str = "https://api.upstox.com",
         declared_delay: timedelta = timedelta(0),
         rate_limiter: RateLimiter | None = None,
+        check_grant: Callable[[], None] | None = None,
+        evidence: Mapping[str, Mapping[str, Any]] | None = None,
         transport: httpx.BaseTransport | None = None,
         timeout: float = 15.0,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -749,6 +758,12 @@ class UpstoxAnalyticsCollector:
         self._allowed_host = parsed_base.netloc
         self.declared_delay = declared_delay
         self.rate_limiter = rate_limiter or RateLimiter()
+        if check_grant is None:
+            raise ValidationError("A source grant check is required for market collection.")
+        self._check_grant = check_grant
+        if evidence is not None and not isinstance(evidence, Mapping):
+            raise ValidationError("Observation evidence must be a mapping keyed by payload digest.")
+        self._evidence = evidence if evidence is not None else {}
         self._transport = transport
         self._timeout = timeout
         self._clock = clock
@@ -799,15 +814,25 @@ class UpstoxAnalyticsCollector:
         *,
         params: Mapping[str, str] | None = None,
     ) -> Any:
-        """Execute a strictly read-only GET request after enforcing policy, URL, and rate guards."""
-        _validate_collector_policy(self.source_policy, at=self._clock())
+        """Execute an authenticated API GET, never a public instrument download."""
         _validate_http_target(method, path, allowed_host=self._allowed_host)
-        token = self._load_token()
+        response = self._get(path, params=params)
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ValidationError(f"Upstream Upstox response for {path} is not valid JSON.") from exc
+        if not isinstance(payload, dict) or payload.get("status") != "success" or "data" not in payload:
+            raise ValidationError(f"Invalid Upstox response envelope for {path}.")
+        return payload
+
+    def _get(self, path: str, *, params: Mapping[str, str] | None = None, public: bool = False) -> httpx.Response:
+        _validate_collector_policy(self.source_policy, at=self._clock())
         self.rate_limiter.acquire()
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-        }
+        _validate_collector_policy(self.source_policy, at=self._clock())
+        self._check_grant()
+        headers = {"Accept": "application/gzip" if public else "application/json"}
+        if not public:
+            headers["Authorization"] = f"Bearer {self._load_token()}"
         try:
             with httpx.Client(
                 base_url=self.base_url,
@@ -824,19 +849,31 @@ class UpstoxAnalyticsCollector:
             raise ValidationError(
                 f"Upstream Upstox endpoint returned HTTP {response.status_code} for {path}."
             )
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise ValidationError(f"Upstream Upstox response for {path} is not valid JSON.") from exc
-        if isinstance(payload, dict) and payload.get("status") not in (None, "success"):
-            raise ValidationError(f"Upstream Upstox response reported non-success status for {path}.")
-        return payload
+        return response
+
+    def _verified(
+        self, kind: str, key: str, raw: object, received_at: datetime | None,
+    ) -> tuple[Mapping[str, Any], datetime, datetime, datetime]:
+        evidence = self._evidence.get(market_evidence_key(kind, key, raw))
+        if not isinstance(evidence, Mapping):
+            raise ValidationError(f"Quarantined {kind}: missing independent observation evidence.")
+        if evidence.get("approved", True) is not True:
+            raise ValidationError(f"Quarantined unapproved {kind}.")
+        pub, rec, avail = _stamp_availability(
+            _to_utc(evidence.get("published_at"), field_name="published_at"),
+            _to_utc(evidence.get("received_at", received_at), field_name="received_at"),
+            self.declared_delay,
+        )
+        if rec < pub:
+            raise ValidationError(f"Quarantined {kind}: receipt predates publication.")
+        if evidence.get("available_from") is not None:
+            avail = max(avail, _to_utc(evidence["available_from"], field_name="available_from"))
+        return evidence, pub, rec, avail
 
     def fetch_instruments(
         self,
         segments: Sequence[str] = ("NSE_EQ", "BSE_EQ"),
         *,
-        path: str = "/v2/market-quote/instruments",
         received_at: datetime | None = None,
     ) -> list[dict[str, Any]]:
         if not segments:
@@ -848,58 +885,61 @@ class UpstoxAnalyticsCollector:
             normalized_segments.append(seg)
 
         rows: list[dict[str, Any]] = []
-        for seg in normalized_segments:
-            payload = self.request_json("GET", path, params={"segment": seg})
-            rec_time = _to_utc(received_at or self._clock(), field_name="received_at")
-            items = payload.get("data") if isinstance(payload, dict) else payload
+        for seg in dict.fromkeys(normalized_segments):
+            venue = _normalize_venue(seg)
+            response = self._get(f"{_MASTER_ROOT}/{venue}.json.gz", public=True)
+            try:
+                body = response.content
+                if body.startswith(b"\x1f\x8b"):
+                    body = gzip.decompress(body)
+                items = json.loads(body)
+            except (OSError, EOFError, ValueError, zlib.error) as exc:
+                raise ValidationError(f"Malformed instrument file for {seg}.") from exc
             if not isinstance(items, list):
                 raise ValidationError(f"Malformed instruments payload for {seg}.")
             for raw in items:
-                rows.append(self._normalize_instrument(raw, default_segment=seg, received_at=rec_time))
+                if not isinstance(raw, Mapping) or not raw.get("segment"):
+                    raise ValidationError("Malformed instrument entry.")
+                if raw["segment"] != seg or raw.get("instrument_type") not in ("EQ", "A", "B"):
+                    continue
+                rows.append(self._normalize_instrument(raw, default_segment=seg, received_at=received_at))
+        if not rows:
+            raise ValidationError("No supported cash-equity listings in the instrument files.")
         return rows
 
     def _normalize_instrument(
         self,
-        raw: Any,
+        raw: Mapping[str, Any],
         *,
         default_segment: str,
-        received_at: datetime,
+        received_at: datetime | None,
     ) -> dict[str, Any]:
-        if not isinstance(raw, Mapping):
-            raise ValidationError("Instrument entry must be an object.")
-        segment = str(raw.get("segment") or raw.get("venue") or raw.get("exchange") or default_segment)
-        venue = _normalize_venue(segment)
-        inst_type = str(raw.get("instrument_type") or raw.get("series") or "EQ").strip().upper()
-        if inst_type in ("FUT", "CE", "PE", "OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"):
-            raise ValidationError(f"Derivatives instrument type {inst_type!r} is disallowed in cash-equity ingestion.")
+        venue = _normalize_venue(default_segment)
         isin = _validate_identifier(str(raw.get("isin") or ""), field_name="isin")
-        code = _validate_identifier(str(raw.get("code") or isin), field_name="code")
-        symbol = str(raw.get("trading_symbol") or raw.get("symbol") or "").strip()
-        issuer = str(raw.get("issuer") or raw.get("name") or "").strip()
-        industry = str(raw.get("industry") or "General").strip()
-        series = str(raw.get("series") or inst_type or "EQ").strip()
+        instrument_key = f"{default_segment}|{isin}"
+        if raw.get("instrument_key") != instrument_key or raw.get("exchange") != venue:
+            raise ValidationError("Instrument key, ISIN and exchange must agree.")
+        evidence, pub_utc, rec_utc, avail_utc = self._verified("listing", instrument_key, raw, received_at)
+        code = _validate_identifier(str(evidence.get("code") or isin), field_name="code")
+        symbol = str(raw.get("trading_symbol") or "").strip()
+        issuer = str(evidence.get("issuer") or raw.get("name") or "").strip()
+        industry = str(evidence.get("industry") or "").strip()
+        series = str(raw["instrument_type"]).strip()
         if not all((symbol, issuer, industry, series)):
             raise ValidationError(f"Instrument {code} is missing symbol, issuer, industry, or series.")
-        instrument_key = str(raw.get("instrument_key") or f"{venue}_EQ|{isin}").strip()
-        valid_from = _to_date(raw.get("valid_from") or "2000-01-01", field_name="valid_from")
-        valid_until_raw = raw.get("valid_until")
+        valid_from = _to_date(evidence.get("valid_from"), field_name="valid_from")
+        valid_until_raw = evidence.get("valid_until")
         valid_until = _to_date(valid_until_raw, field_name="valid_until") if valid_until_raw is not None else None
         if valid_until is not None and valid_until <= valid_from:
             raise ValidationError(f"Invalid validity interval for {code} on {venue}.")
-        cost_raw = raw.get("cost_inr", 25)
-        if cost_raw is not None and (isinstance(cost_raw, bool) or int(cost_raw) < 0):
+        cost_raw = evidence.get("cost_inr")
+        if cost_raw is not None and (type(cost_raw) is not int or cost_raw < 0):
             raise ValidationError(f"Invalid cost_inr for {code}.")
         cost_inr = int(cost_raw) if cost_raw is not None else None
-        liq_raw = raw.get("liquidity")
-        if liq_raw is not None and (isinstance(liq_raw, bool) or int(liq_raw) < 0):
+        liq_raw = evidence.get("liquidity")
+        if liq_raw is not None and (type(liq_raw) is not int or liq_raw < 0):
             raise ValidationError(f"Invalid liquidity for {code}.")
         liquidity = int(liq_raw) if liq_raw is not None else None
-        pub_raw = raw.get("published_at")
-        if pub_raw is not None:
-            pub_time = _to_utc(pub_raw, field_name="published_at")
-        else:
-            pub_time = datetime.combine(valid_from, clock_time(8, 0), tzinfo=IST).astimezone(UTC)
-        pub_utc, rec_utc, avail_utc = _stamp_availability(pub_time, received_at, self.declared_delay)
         return {
             "code": code,
             "isin": isin,
@@ -911,7 +951,7 @@ class UpstoxAnalyticsCollector:
             "series": series,
             "cost_inr": cost_inr,
             "liquidity": liquidity,
-            "suspended": bool(raw.get("suspended", False)),
+            "suspended": bool(evidence.get("suspended", False)),
             "valid_from": valid_from,
             "valid_until": valid_until,
             "published_at": pub_utc,
@@ -929,44 +969,38 @@ class UpstoxAnalyticsCollector:
         start_date: date | str,
         end_date: date | str,
         interval: str = "1d",
-        path_template: str = "/v2/historical-candle/{instrument_key}/{interval}/{to_date}/{from_date}",
         received_at: datetime | None = None,
         staging_dir: Path | None = None,
+        staged_files: set[Path] | None = None,
     ) -> list[dict[str, Any]]:
         norm_code = _validate_identifier(code, field_name="code")
         norm_isin = _validate_identifier(isin, field_name="isin")
         norm_venue = _normalize_venue(venue)
+        if instrument_key != f"{norm_venue}_EQ|{norm_isin}":
+            raise ValidationError("Candle instrument key does not match venue and ISIN.")
+        unit, count, _ = _candle_interval(interval)
         windows = split_candle_windows(start_date, end_date, interval)
         rows: list[dict[str, Any]] = []
 
         for win_start, win_end in windows:
-            stage_file: Path | None = None
-            if staging_dir is not None:
-                stage_key = sha256(
-                    f"{instrument_key}|{norm_code}|{norm_venue}|{interval}|{win_start.isoformat()}|{win_end.isoformat()}".encode()
-                ).hexdigest()
-                stage_file = staging_dir / f"{stage_key}.json"
-                if stage_file.exists():
-                    cached = json.loads(stage_file.read_text(encoding="utf-8"))
-                    for item in cached:
-                        rows.append({
-                            **item,
-                            "session": date.fromisoformat(item["session"]),
-                            "candle_at": _to_utc(item["candle_at"], field_name="candle_at"),
-                            "published_at": _to_utc(item["published_at"], field_name="published_at"),
-                            "received_at": _to_utc(item["received_at"], field_name="received_at"),
-                            "available_from": _to_utc(item["available_from"], field_name="available_from"),
-                        })
-                    continue
-
-            path = path_template.format(
-                instrument_key=instrument_key,
-                interval=interval,
-                to_date=win_end.isoformat(),
-                from_date=win_start.isoformat(),
-            )
-            payload = self.request_json("GET", path)
-            rec_time = _to_utc(received_at or self._clock(), field_name="received_at")
+            path = (f"/v3/historical-candle/{quote(instrument_key, safe='')}/{unit}/{count}/"
+                    f"{win_end.isoformat()}/{win_start.isoformat()}")
+            stage_key = market_digest((self.source_policy.source_id, self.source_policy.authorization_id,
+                                       self.source_policy.batch_id, self.base_url, path))
+            stage_file = staging_dir / f"{stage_key}.json" if staging_dir is not None else None
+            cached = stage_file is not None and stage_file.exists()
+            if stage_file is not None and cached:
+                _validate_collector_policy(self.source_policy, at=self._clock())
+                self._check_grant()
+                try:
+                    saved = json.loads(stage_file.read_bytes())
+                    payload = saved["payload"]
+                    if saved["checksum"] != market_digest((stage_key, payload)):
+                        raise ValidationError("Staged candle checksum mismatch.")
+                except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                    raise ValidationError("Malformed staged candle response.") from exc
+            else:
+                payload = self.request_json("GET", path)
             candles = self._extract_candles_list(payload, path=path)
             window_rows = [
                 self._normalize_candle(
@@ -977,34 +1011,26 @@ class UpstoxAnalyticsCollector:
                     interval=interval,
                     window_start=win_start,
                     window_end=win_end,
-                    received_at=rec_time,
+                    received_at=received_at,
                 )
                 for entry in candles
             ]
-            if stage_file is not None:
-                serializable = [
-                    {
-                        **r,
-                        "session": r["session"].isoformat(),
-                        "candle_at": r["candle_at"].isoformat(),
-                        "published_at": r["published_at"].isoformat(),
-                        "received_at": r["received_at"].isoformat(),
-                        "available_from": r["available_from"].isoformat(),
-                    }
-                    for r in window_rows
-                ]
-                _atomic_write_bytes(stage_file, json.dumps(serializable, sort_keys=True).encode("utf-8"))
+            if stage_file is not None and not cached:
+                self._check_grant()
+                _atomic_write_bytes(stage_file, market_json({
+                    "payload": payload, "checksum": market_digest((stage_key, payload)),
+                }).encode())
+            if staged_files is not None and stage_file is not None:
+                staged_files.add(stage_file)
             rows.extend(window_rows)
         return rows
 
     @staticmethod
     def _extract_candles_list(payload: Any, *, path: str) -> list[Any]:
-        if isinstance(payload, Mapping):
+        if isinstance(payload, Mapping) and payload.get("status") == "success":
             data = payload.get("data")
             if isinstance(data, Mapping) and isinstance(data.get("candles"), list):
                 return data["candles"]
-            if isinstance(payload.get("candles"), list):
-                return payload["candles"]
         raise ValidationError(f"Malformed candle payload structure for {path}.")
 
     def _normalize_candle(
@@ -1017,33 +1043,11 @@ class UpstoxAnalyticsCollector:
         interval: str,
         window_start: date,
         window_end: date,
-        received_at: datetime,
+        received_at: datetime | None,
     ) -> dict[str, Any]:
-        revision = 1
-        corp_factor: int | None = None
-        explicit_pub: Any = None
-        approved = True
-
-        if isinstance(entry, (list, tuple)):
-            if len(entry) < 6:
-                raise ValidationError(f"Candle array for {code} requires at least 6 elements.")
-            raw_ts, raw_open, raw_high, raw_low, raw_close, raw_vol = entry[:6]
-        elif isinstance(entry, Mapping):
-            raw_ts = entry.get("timestamp") or entry.get("candle_at")
-            raw_open = entry.get("open", entry.get("opening"))
-            raw_high = entry.get("high")
-            raw_low = entry.get("low")
-            raw_close = entry.get("close")
-            raw_vol = entry.get("volume")
-            revision = int(entry.get("revision", 1))
-            if revision < 1:
-                raise ValidationError("Candle revision must be >= 1.")
-            if entry.get("corporate_action_factor") is not None:
-                corp_factor = int(entry["corporate_action_factor"])
-            explicit_pub = entry.get("published_at")
-            approved = bool(entry.get("approved", True))
-        else:
-            raise ValidationError(f"Unsupported candle item type for {code}.")
+        if not isinstance(entry, list) or len(entry) not in (6, 7):
+            raise ValidationError(f"Malformed V3 candle array for {code}.")
+        raw_ts, raw_open, raw_high, raw_low, raw_close, raw_vol = entry[:6]
 
         candle_utc = _to_utc(raw_ts, field_name="candle_timestamp")
         session_ist = candle_utc.astimezone(IST).date()
@@ -1062,16 +1066,14 @@ class UpstoxAnalyticsCollector:
         if isinstance(raw_vol, bool) or not isinstance(raw_vol, int) or raw_vol < 0:
             raise ValidationError(f"Invalid volume in upstream candle for {code} on {session_ist}.")
 
-        if explicit_pub is not None:
-            pub_base = _to_utc(explicit_pub, field_name="published_at")
-        else:
-            duration = _INTERVAL_DURATION[interval]
-            if duration is None:
-                pub_base = datetime.combine(session_ist, clock_time(15, 30), tzinfo=IST).astimezone(UTC)
-            else:
-                pub_base = candle_utc + duration
-
-        pub_utc, rec_utc, avail_utc = _stamp_availability(pub_base, received_at, self.declared_delay)
+        evidence, pub_utc, rec_utc, avail_utc = self._verified(
+            f"candle:{interval}", f"{venue}_EQ|{isin}", entry, received_at,
+        )
+        revision = evidence.get("revision")
+        if type(revision) is not int or revision < 1 or pub_utc < candle_utc:
+            raise ValidationError("Invalid candle revision or publication time.")
+        if interval == "1d" and evidence.get("opening_basis") != "official_open":
+            raise ValidationError("Quarantined daily candle: unknown opening basis.")
         return {
             "code": code,
             "venue": venue,
@@ -1086,100 +1088,130 @@ class UpstoxAnalyticsCollector:
             "low": _decimal_str(low_dec),
             "close": _decimal_str(close_dec),
             "volume": raw_vol,
-            "corporate_action_factor": corp_factor,
+            "corporate_action_factor": None,
             "published_at": pub_utc,
             "received_at": rec_utc,
             "available_from": avail_utc,
-            "approved": approved,
+            "approved": True,
         }
 
     def fetch_corporate_actions(
         self,
+        instruments: Sequence[Mapping[str, Any]],
         *,
-        path: str = "/v2/corporate-actions",
         received_at: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        payload = self.request_json("GET", path)
-        rec_time = _to_utc(received_at or self._clock(), field_name="received_at")
-        items = payload.get("data") if isinstance(payload, Mapping) else payload
-        if not isinstance(items, list):
-            raise ValidationError("Malformed corporate-actions payload.")
+        listings: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        for inst in instruments:
+            isin = _validate_identifier(inst["isin"], field_name="isin")
+            listings[isin].add((inst["code"], inst["venue"]))
         rows: list[dict[str, Any]] = []
-        for raw in items:
-            if not isinstance(raw, Mapping):
-                raise ValidationError("Corporate action item must be an object.")
-            code = _validate_identifier(str(raw.get("code") or raw.get("isin") or ""), field_name="code")
-            venue = _normalize_venue(str(raw.get("venue") or raw.get("segment") or ""))
-            action_id = _validate_identifier(
-                str(raw.get("action_id") or raw.get("source") or ""), field_name="action_id"
-            )
-            revision = int(raw.get("revision", 1))
-            if revision < 1:
-                raise ValidationError("Corporate action revision must be >= 1.")
-            effective_at = _to_utc(raw.get("effective_at"), field_name="effective_at")
-            factor_raw = raw.get("factor")
-            if factor_raw is not None and (isinstance(factor_raw, bool) or not isinstance(factor_raw, int)):
-                raise ValidationError("Split factor must be an integer or null.")
-            pub_raw = raw.get("published_at")
-            if pub_raw is None:
-                raise ValidationError("Corporate action requires published_at.")
-            pub_utc, rec_utc, avail_utc = _stamp_availability(pub_raw, rec_time, self.declared_delay)
-            rows.append({
-                "code": code,
-                "venue": venue,
-                "source": action_id,
-                "revision": revision,
-                "effective_at": effective_at,
-                "factor": factor_raw,
-                "published_at": pub_utc,
-                "received_at": rec_utc,
-                "available_from": avail_utc,
-                "approved": bool(raw.get("approved", True)),
-            })
+        for isin, venues in sorted(listings.items()):
+            items = self.request_json("GET", f"/v2/fundamentals/{isin}/corporate-actions")["data"]
+            if not isinstance(items, list):
+                raise ValidationError("Malformed corporate-actions payload.")
+            for raw in items:
+                if not isinstance(raw, Mapping) or not isinstance(raw.get("event_details"), list):
+                    raise ValidationError("Malformed corporate action.")
+                if raw.get("name") not in ("Split", "Stock Split"):
+                    raise ValidationError("Quarantined unsupported corporate action; not a verified split.")
+                proof, pub, rec, avail = self._verified("split", isin, raw, received_at)
+                try:
+                    ex_date = datetime.strptime(str(raw.get("expiry_date")), "%d %b %Y").date()
+                except ValueError as exc:
+                    raise ValidationError("Malformed corporate action ex-date.") from exc
+                effective = _to_utc(proof.get("effective_at"), field_name="effective_at")
+                revision = proof.get("revision")
+                if effective.astimezone(IST).date() != ex_date or type(revision) is not int or revision < 1:
+                    raise ValidationError("Corporate action date or revision mismatch.")
+                # The API does not specify which side of the ratio represents the old shares.
+                ratio = re.fullmatch(r"([1-9]\d*):([1-9]\d*)", str(raw.get("ratio")))
+                direction = proof.get("ratio_basis")
+                if not ratio or direction not in ("new:old", "old:new"):
+                    raise ValidationError("Quarantined unresolved split ratio.")
+                new, old = map(int, ratio.groups())
+                if direction == "old:new":
+                    old, new = new, old
+                if new <= old or new % old:
+                    raise ValidationError("Quarantined non-integer or reverse split.")
+                action = CorporateActionRecord.model_validate({
+                    "kind": "split", "isin": isin, "effective_at": effective, "factor": new // old,
+                    "action_id": proof.get("action_id"),
+                })
+                for code, venue in sorted(venues):
+                    rows.append({
+                        "code": code, "venue": venue, "source": action.action_id, "revision": revision,
+                        "effective_at": effective, "factor": action.factor, "published_at": pub,
+                        "received_at": rec, "available_from": avail, "approved": True,
+                    })
         return rows
 
     def fetch_openings(
         self,
         sessions: Sequence[date | str],
+        instruments: Sequence[Mapping[str, Any]],
         *,
-        path: str = "/v2/market-quote/openings",
+        captures: Mapping[str, Mapping[str, Any]] | None = None,
         received_at: datetime | None = None,
     ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        for s in sessions:
-            sess_date = _to_date(s, field_name="session")
-            payload = self.request_json("GET", path, params={"session": sess_date.isoformat()})
-            rec_time = _to_utc(received_at or self._clock(), field_name="received_at")
-            items = payload.get("data") if isinstance(payload, Mapping) else payload
-            if not isinstance(items, list):
-                raise ValidationError(f"Malformed openings payload for {sess_date}.")
-            for raw in items:
-                if not isinstance(raw, Mapping):
-                    raise ValidationError("Opening quote item must be an object.")
-                code = _validate_identifier(str(raw.get("code") or raw.get("isin") or ""), field_name="code")
-                venue = _normalize_venue(str(raw.get("venue") or raw.get("segment") or ""))
-                row_session = _to_date(raw.get("session") or sess_date, field_name="session")
-                price = _to_decimal(raw.get("price"), field_name="opening_price", positive=True)
-                cap_raw = raw.get("capacity", 0)
-                if isinstance(cap_raw, bool) or not isinstance(cap_raw, int) or cap_raw < 0:
-                    raise ValidationError(f"Invalid opening capacity for {code}.")
-                pub_raw = raw.get("published_at")
-                if pub_raw is not None:
-                    pub_base = _to_utc(pub_raw, field_name="published_at")
+        for session in sorted({_to_date(s, field_name="session") for s in sessions}):
+            listings = {inst["instrument_key"]: inst for inst in instruments
+                        if inst["valid_from"] <= session and (not inst["valid_until"] or session < inst["valid_until"])}
+            keys = sorted(listings)
+            archived = (captures or {}).get(session.isoformat())
+            if not keys:
+                raise ValidationError("No dated listings for the opening session.")
+            if archived is None and session != self._clock().astimezone(IST).date():
+                raise ValidationError("V3 quotes are current only; a dated opening capture is required.")
+            chunks = [keys] if archived is not None else [keys[i:i+500] for i in range(0, len(keys), 500)]
+            for chunk in chunks:
+                if archived is not None:
+                    _validate_collector_policy(self.source_policy, at=self._clock())
+                    self._check_grant()
+                    payload = archived
                 else:
-                    pub_base = datetime.combine(row_session, clock_time(9, 16), tzinfo=IST).astimezone(UTC)
-                pub_utc, rec_utc, avail_utc = _stamp_availability(pub_base, rec_time, self.declared_delay)
-                rows.append({
-                    "session": row_session,
-                    "code": code,
-                    "venue": venue,
-                    "price": _decimal_str(price),
-                    "capacity": cap_raw,
-                    "comparable": bool(raw.get("comparable", True)),
-                    "published_at": pub_utc,
-                    "received_at": rec_utc,
-                    "available_from": avail_utc,
-                })
+                    payload = self.request_json("GET", "/v3/market-quote/ohlc",
+                                                params={"instrument_key": ",".join(chunk), "interval": "1d"})
+                if (not isinstance(payload, Mapping) or payload.get("status") != "success"
+                        or not isinstance(payload.get("data"), Mapping) or not payload["data"]):
+                    raise ValidationError("Malformed opening quote envelope.")
+                seen = set()
+                for raw in payload["data"].values():
+                    if not isinstance(raw, Mapping) or not isinstance(raw.get("live_ohlc"), Mapping):
+                        raise ValidationError("Quarantined quote without live OHLC.")
+                    key = raw.get("instrument_token")
+                    if key not in chunk or key in seen:
+                        raise ValidationError("Unexpected or duplicate quote instrument.")
+                    seen.add(key)
+                    inst = listings[key]
+                    live = raw["live_ohlc"]
+                    ts = live.get("ts")
+                    if type(ts) is not int:
+                        raise ValidationError("Invalid quote start timestamp.")
+                    try:
+                        start = datetime.fromtimestamp(ts / 1000, IST)
+                    except (ValueError, OSError, OverflowError) as exc:
+                        raise ValidationError("Invalid quote start timestamp.") from exc
+                    if start.date() != session:
+                        raise ValidationError("Quarantined quote for another session.")
+                    proof, pub, rec, avail = self._verified("opening", key, raw, received_at)
+                    if proof.get("opening_basis") != "official_open" or pub < max(
+                        start, session_cutoff_ist(session.isoformat(), "09:15")
+                    ):
+                        raise ValidationError("Quarantined unknown opening definition or timing.")
+                    opening = OpeningRecord.model_validate({
+                        "kind": "opening", "venue": inst["venue"], "isin": inst["isin"], "session": session,
+                        "currency": "INR", "opening_basis": proof["opening_basis"],
+                        "price": _to_decimal(live.get("open"), field_name="opening_price"),
+                        "capacity": proof.get("capacity"), "comparable": proof.get("comparable"),
+                    })
+                    rows.append({
+                        "session": session, "code": inst["code"], "venue": opening.venue,
+                        "price": _decimal_str(opening.price), "capacity": opening.capacity,
+                        "comparable": opening.comparable, "published_at": pub,
+                        "received_at": rec, "available_from": avail,
+                    })
         return rows
 
     def collect_batch(
@@ -1195,6 +1227,7 @@ class UpstoxAnalyticsCollector:
         expected_listings: int | None = None,
         include_corporate_actions: bool = True,
         opening_sessions: Sequence[date | str] = (),
+        opening_captures: Mapping[str, Mapping[str, Any]] | None = None,
         notices: Sequence[Surveillance] = (),
         releases: Sequence[Release] = (),
         received_at: datetime | None = None,
@@ -1204,8 +1237,16 @@ class UpstoxAnalyticsCollector:
         _validate_collector_policy(self.source_policy, at=self._clock())
         if not intervals:
             raise ValidationError("At least one candle interval is required.")
+        for interval in intervals:
+            split_candle_windows(start_date, end_date, interval)
+        parsed_sessions = [_to_date(s, field_name="session") for s in sessions]
+        if not parsed_sessions or parsed_sessions != sorted(set(parsed_sessions)):
+            raise ValidationError("Expected an ordered session calendar.")
+        if any(_to_date(s, field_name="opening session") not in parsed_sessions for s in opening_sessions):
+            raise ValidationError("Opening session outside the declared calendar.")
         root = Path(batch_dir)
         staging_dir = (root / ".staging") if resume else None
+        staged_files: set[Path] = set()
 
         instruments = self.fetch_instruments(segments, received_at=received_at)
         bars: list[dict[str, Any]] = []
@@ -1227,11 +1268,13 @@ class UpstoxAnalyticsCollector:
                         interval=interval,
                         received_at=received_at,
                         staging_dir=staging_dir,
+                        staged_files=staged_files,
                     )
                 )
 
-        splits = self.fetch_corporate_actions(received_at=received_at) if include_corporate_actions else []
-        openings = self.fetch_openings(opening_sessions, received_at=received_at) if opening_sessions else []
+        splits = self.fetch_corporate_actions(instruments, received_at=received_at) if include_corporate_actions else []
+        openings = self.fetch_openings(opening_sessions, instruments, captures=opening_captures,
+                                       received_at=received_at) if opening_sessions else []
 
         notice_rows = []
         for notice in notices:
@@ -1262,7 +1305,7 @@ class UpstoxAnalyticsCollector:
                 "approved": bool(v.approved),
             })
 
-        parsed_sessions = [_to_date(s, field_name="session") for s in sessions]
+        self._check_grant()
         manifest = _write_batch_tables(
             root,
             source_policy=self.source_policy,
@@ -1279,13 +1322,10 @@ class UpstoxAnalyticsCollector:
                 "openings.parquet": openings,
             },
         )
-        if staging_dir is not None and staging_dir.exists():
-            for child in staging_dir.glob("*.json"):
-                child.unlink(missing_ok=True)
-            try:
-                staging_dir.rmdir()
-            except OSError:
-                pass
+        for child in staged_files:
+            child.unlink(missing_ok=True)
+        if staging_dir is not None and staging_dir.exists() and not any(staging_dir.iterdir()):
+            staging_dir.rmdir()
         return manifest
 
 

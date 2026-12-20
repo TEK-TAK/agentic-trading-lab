@@ -20,7 +20,8 @@ Probability = Annotated[Decimal, Field(ge=0, le=1)]
 Coverage = Literal["complete", "partial", "missing"]
 Role = Literal[
     "company_ownership", "sector_peers", "macro_events", "technical_liquidity",
-    "memory_cases", "forecast_strategy", "critic",
+    "memory_cases", "exposure_analysis", "governance_review", "supply_chain",
+    "forecast_strategy", "critic",
 ]
 
 
@@ -35,6 +36,42 @@ class _Contract(_Record):
         return market_digest(self.model_dump(mode="json"))
 
 
+class SourceRequirement(_Record):
+    source_id: Identifier
+    adapter_version: Identifier
+    data_class: Literal["fictional"]
+    purpose: Identifier
+    destination: Identifier
+    securities: tuple[Identifier, ...] = Field(min_length=1)
+    required: bool
+
+
+# Versioned, server-owned declarations. A caller can select a scenario, not its vetoes.
+SCENARIOS = {
+    "fuel-cost-v1": (
+        SourceRequirement(source_id="fuel", adapter_version="v1", data_class="fictional",
+                          purpose="paper", destination="local", securities=("B",), required=True),
+        SourceRequirement(source_id="currency", adapter_version="v1", data_class="fictional",
+                          purpose="paper", destination="local", securities=("B",), required=False),
+    ),
+}
+
+
+class ReadinessCheck(_Record):
+    requirement: SourceRequirement
+    evaluated_at: Instant
+    observed_at: Instant | None = None
+    source_ref: Digest | None = None
+    configured: bool | None = None
+    authentication: Literal["unknown", "not_required", "authenticated", "failed"] = "unknown"
+    permission: Literal["unknown", "permitted", "denied"] = "unknown"
+    last_valid_receipt_at: Instant | None = None
+    expected_cadence_seconds: int | None = Field(default=None, gt=0)
+    max_age_seconds: int | None = Field(default=None, gt=0)
+    coverage: Coverage = "missing"
+    failure_category: Identifier | None = None
+
+
 class ResearchRunRequest(_Contract):
     """Only this record is supplied by the caller starting an investigation."""
 
@@ -46,6 +83,21 @@ class ResearchRunRequest(_Contract):
     horizon: Literal["next_session"]
     batch_id: Identifier
     policy_version: Identifier
+    scenario: Identifier | None = None
+
+    @field_validator("scenario")
+    @classmethod
+    def known_scenario(cls, value: str | None) -> str | None:
+        if value is not None and value not in SCENARIOS:
+            raise ValueError("Unknown research scenario.")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.scenario is None:
+            data.pop("scenario", None)
+        return data
 
     @field_validator("session")
     @classmethod
@@ -81,6 +133,7 @@ class MarketManifest(_Contract):
     exceptions: tuple[Text, ...] = ()
     authorization_id: Identifier | None = None
     batch_digest: Digest | None = None
+    readiness: tuple[ReadinessCheck, ...] = ()
 
     @model_validator(mode="after")
     def validate_authorization(self) -> Self:
@@ -95,6 +148,8 @@ class MarketManifest(_Contract):
             data.pop("authorization_id", None)
         if self.batch_digest is None:
             data.pop("batch_digest", None)
+        if not self.readiness:
+            data.pop("readiness", None)
         return data
 
 

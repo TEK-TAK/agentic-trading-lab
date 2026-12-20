@@ -16,14 +16,17 @@ import httpx
 from mlflow.tracking import MlflowClient
 import psycopg
 from psycopg import sql
+from upstox_fixtures import candle_evidence, instrument_file, opening_capture
 
 from agentic_trading_lab.evaluation import evaluate_trial
 from agentic_trading_lab.market import Fact, Move, market_digest
+from agentic_trading_lab.market_snapshot import read_snapshot
 from agentic_trading_lab.retrieval import session_cutoff_ist
 from agentic_trading_lab.historical_market import (
     HistoricalMarket,
     UpstoxAnalyticsCollector,
     _policy_from_manifest,
+    merge_batch_releases,
 )
 from agentic_trading_lab.indian_ingestion import (
     EmbeddingBatchSpec,
@@ -31,11 +34,13 @@ from agentic_trading_lab.indian_ingestion import (
     MacroReleaseCollector,
     ParticipantFlowCollector,
     ResearchEvidenceWriter,
+    require_ingestion_grants,
 )
 from agentic_trading_lab.llm_reader import DeterministicHashEmbeddingAdapter, LiveLLMReader, TokenBudget
 from agentic_trading_lab.migration_runner import migrate_research_database
 from agentic_trading_lab.research_contracts import ResearchRunRequest
-from agentic_trading_lab.research_runs import research_run
+from agentic_trading_lab.research_context import BRANCHES, freeze_research
+from agentic_trading_lab.research_runs import book_policy, research_run
 from agentic_trading_lab.run_status import run_status, verified_export
 from agentic_trading_lab.supervised_book import AdvanceRequest, advance_book
 from agentic_trading_lab.supervised_metrics import research_metrics
@@ -121,68 +126,78 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
             secret_file.write_text("rehearsal-local-gateway-key\n", encoding="utf-8")
 
             # 1. Deterministic Upstox Analytics collection into DuckDB/Parquet
+            evidence = {}
+            masters = {}
+            candles = {}
+            for venue, code, isin, series, cost, liquidity, initial in (
+                ("NSE", "INFY", "INE009A01021", "EQ", 15, 600000, 520),
+                ("BSE", "TCS", "INE467B01029", "A", 16, 550000, 610),
+            ):
+                key = f"{venue}_EQ|{isin}"
+                masters[f"/market-quote/instruments/exchange/{venue}.json.gz"] = instrument_file([{
+                    "code": code, "isin": isin, "name": code, "industry": "IT",
+                    "segment": f"{venue}_EQ", "instrument_key": key, "trading_symbol": code,
+                    "series": series, "cost_inr": cost, "liquidity": liquidity, "valid_from": "2020-01-01",
+                    "published_at": "2026-10-15T00:00:00Z",
+                }], evidence)
+                history = []
+                for idx, day_s in enumerate(sessions):
+                    if day_s <= "2026-12-22":
+                        base = initial + idx * (3 if idx % 2 == 0 else -1)
+                        history.append([f"{day_s}T00:00:00+05:30", base, base + 8, base - 5, base + 4, 250000, 0])
+                candle_evidence(evidence, key, "1d", history)
+                candles[f"/v3/historical-candle/{key}/days/1/2026-12-22/2026-11-02"] = history
+            captures = {
+                day: opening_capture(evidence, day, [
+                    ("NSE_EQ:INFY", "NSE_EQ|INE009A01021", 590 + offset, 180000),
+                    ("BSE_EQ:TCS", "BSE_EQ|INE467B01029", 680 + offset, 160000),
+                ], seconds=30) for day, offset in zip(book_sessions, (0, 12, 25, 34), strict=True)
+            }
+
             def upstox_handler(req: httpx.Request) -> httpx.Response:
                 p = req.url.path
-                if "instruments" in p:
-                    return httpx.Response(200, json=[
-                        {
-                            "code": "INFY", "isin": "INE009A01021", "issuer": "INFY", "industry": "IT",
-                            "venue": "NSE", "instrument_key": "NSE_EQ|INE009A01021", "symbol": "INFY",
-                            "series": "EQ", "cost_inr": 15, "liquidity": 600000, "valid_from": "2020-01-01",
-                            "published_at": "2026-10-15T00:00:00Z",
-                        },
-                        {
-                            "code": "TCS", "isin": "INE467B01029", "issuer": "TCS", "industry": "IT",
-                            "venue": "BSE", "instrument_key": "BSE_EQ|INE467B01029", "symbol": "TCS",
-                            "series": "A", "cost_inr": 16, "liquidity": 550000, "valid_from": "2020-01-01",
-                            "published_at": "2026-10-15T00:00:00Z",
-                        },
-                    ])
-                if "historical-candle" in p:
-                    is_infy = "INE009A01021" in p
-                    candles = []
-                    for idx, day_s in enumerate(sessions):
-                        if day_s > "2026-12-22":
-                            continue
-                        base = (520 if is_infy else 610) + idx * (3 if (idx % 2 == 0) else -1)
-                        candles.append([f"{day_s}T00:00:00+05:30", base, base + 8, base - 5, base + 4, 250000, 0])
-                    return httpx.Response(200, json={"status": "success", "data": {"candles": candles}})
-                if "corporate-actions" in p:
+                self.assertEqual(req.method, "GET")
+                if p in masters:
+                    return httpx.Response(200, json=masters[p])
+                if p in candles:
+                    return httpx.Response(200, json={"status": "success", "data": {"candles": candles[p]}})
+                if p in ("/v2/fundamentals/INE009A01021/corporate-actions",
+                         "/v2/fundamentals/INE467B01029/corporate-actions"):
                     return httpx.Response(200, json={"status": "success", "data": []})
-                if "market-quote/openings" in p:
-                    day_q = req.url.params.get("session", "2026-12-17")
-                    offset = {"2026-12-17": 0, "2026-12-18": 12, "2026-12-21": 25, "2026-12-22": 34}[day_q]
-                    return httpx.Response(200, json={
-                        "status": "success",
-                        "data": [
-                            {
-                                "code": "INFY", "venue": "NSE", "session": day_q,
-                                "price": str(590 + offset), "capacity": 180000, "comparable": True,
-                                "published_at": f"{day_q}T09:15:30+05:30",
-                            },
-                            {
-                                "code": "TCS", "venue": "BSE", "session": day_q,
-                                "price": str(680 + offset), "capacity": 160000, "comparable": True,
-                                "published_at": f"{day_q}T09:15:30+05:30",
-                            },
-                        ],
-                    })
                 return httpx.Response(404)
 
+            bars = {
+                "source_policy": policy_dict, "terms_sha256": "a" * 64,
+                "start_date": "2026-11-02", "end_date": "2026-12-22",
+                "sessions": sessions, "expected_listings": 2, "opening_sessions": book_sessions,
+                "opening_captures": captures, "evidence": evidence,
+            }
+            with psycopg.connect(self.owner_dsn) as owner:
+                owner.execute("""
+                    INSERT INTO research_v1.source_authorizations
+                        (authorization_id, source_id, data_class, permitted_uses, expires_at, terms_sha256, recorded_at)
+                    VALUES (%s,%s,'historical',%s,%s,repeat('a',64),'2026-01-01 00:00:00+00')
+                """, (policy.authorization_id, policy.source_id, list(policy.permitted_uses), policy.expires_at))
+                owner.execute("""
+                    INSERT INTO research_v1.ingestion_grants
+                        (authorization_id, batch_id, revision_sha256, purpose, destination, granted_at)
+                    VALUES (%s,%s,%s,'paper','local','2026-01-01 00:00:00+00')
+                """, (policy.authorization_id, policy.batch_id, market_digest({"bars": bars})))
+
+            def check_bars():
+                with psycopg.connect(self.role_dsn("r2p_ingest")) as conn:
+                    require_ingestion_grants(conn, policy, bars["terms_sha256"],
+                                             at=datetime(2026, 12, 16, 12, tzinfo=UTC),
+                                             revisions={market_digest({"bars": bars})})
+
             upstox = UpstoxAnalyticsCollector(
-                policy,
-                token="ro-analytics-token",
-                transport=httpx.MockTransport(upstox_handler),
-                at=datetime(2026, 12, 16, 12, 0, tzinfo=UTC),
+                policy, check_grant=check_bars, token="ro-analytics-token",
+                evidence=evidence,
+                transport=httpx.MockTransport(upstox_handler), at=datetime(2026, 12, 16, 12, 0, tzinfo=UTC),
             )
             upstox.collect_batch(
-                batch_dir,
-                start_date="2026-11-02",
-                end_date="2026-12-22",
-                sessions=sessions,
-                expected_listings=2,
-                opening_sessions=book_sessions,
-                received_at=datetime(2026, 11, 2, 0, 0, tzinfo=UTC),
+                batch_dir, start_date=bars["start_date"], end_date=bars["end_date"], sessions=sessions,
+                expected_listings=2, opening_sessions=book_sessions, opening_captures=captures,
             )
 
             # 2. Four-family evidence + 8-D embeddings written strictly as restricted role r2p_ingest
@@ -226,23 +241,30 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
                 [
                     {
                         "provider": "FBIL", "series_id": "USDINR_REF", "observation_date": "2026-12-16",
-                        "value": "84.40", "unit": "INR_per_USD",
+                        "value": "84.40", "unit": "INR_per_USD", "revision": 1,
                         "published_at": "2026-12-16T13:30:00+05:30", "received_at": "2026-12-16T13:35:00+05:30",
                     },
                     {
                         "provider": "US_EIA", "series_id": "BRENT_SPOT", "observation_date": "2026-12-15",
-                        "value": "73.20", "unit": "USD_per_bbl",
+                        "value": "73.20", "unit": "USD_per_bbl", "revision": 1,
                         "published_at": "2026-12-16T02:00:00+00:00", "received_at": "2026-12-16T02:05:00+00:00",
                     },
                 ],
-                batch_dir=batch_dir,
             )
 
             embedder = DeterministicHashEmbeddingAdapter(dimensions=8, vector_version="hash-8d-v1")
+            documents = [*corp_docs, *own_docs, *flow_docs, *macro_res.documents]
+            with psycopg.connect(self.owner_dsn) as owner:
+                for doc in documents:
+                    owner.execute("""
+                        INSERT INTO research_v1.ingestion_grants
+                            (authorization_id, batch_id, revision_sha256, purpose, destination, granted_at)
+                        VALUES (%s,%s,%s,'paper','local','2026-01-01 00:00:00+00')
+                    """, (policy.authorization_id, policy.batch_id, doc.revision_digest()))
             ingest_receipt = ResearchEvidenceWriter(self.role_dsn("r2p_ingest")).write(
                 source_policy=policy,
                 terms_sha256="a" * 64,
-                documents=[*corp_docs, *own_docs, *flow_docs, *macro_res.documents],
+                documents=documents,
                 embedding_spec=EmbeddingBatchSpec(
                     vector_version="hash-8d-v1",
                     dimensions=8,
@@ -254,6 +276,7 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
             )
             self.assertEqual(ingest_receipt.inserted_documents, 7)
             self.assertGreater(ingest_receipt.inserted_embeddings, 0)
+            merge_batch_releases(batch_dir, macro_res.releases)
 
             # 3. Preregister historical TrialPlan strictly via r2p_trial BEFORE opening either book
             base_plan = TrialPlan.model_validate_json(
@@ -432,6 +455,21 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
                         policy_version="multi_position_v1",
                     )
                     if step_idx % 2 == 0 and step_idx // 2 < len(test_sessions):
+                        snapshot = read_snapshot(req, market_port, at=req.cutoff, policy=book_policy(req.policy_version),
+                                                 allow_historical=True)
+                        context = freeze_research(
+                            req, snapshot, self.role_dsn("r2p_reader"), query="IT revenue margin USDINR FII flow",
+                            vector=query_vec, vector_version="hash-8d-v1", vector_model_id="deterministic-hash-8d",
+                            allow_historical=True,
+                        )
+                        inputs = {pair for role in BRANCHES for q in context.questions(role) for pair in q.reader_inputs()}
+                        with psycopg.connect(self.owner_dsn) as owner:
+                            for source, revision in inputs:
+                                owner.execute("""
+                                    INSERT INTO research_v1.ingestion_grants
+                                        (authorization_id, batch_id, revision_sha256, purpose, destination)
+                                    VALUES (%s,%s,%s,'external_model',%s) ON CONFLICT DO NOTHING
+                                """, (source.authorization_id, source.batch_id, revision, llm.destination))
                         verdict = asyncio.run(
                             research_run(
                                 req,
@@ -444,6 +482,7 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
                                 query="IT revenue margin USDINR FII flow",
                                 vector=query_vec,
                                 vector_version="hash-8d-v1",
+                                vector_model_id="deterministic-hash-8d",
                             )
                         )
                         self.assertIsNotNone(verdict.decision)
@@ -500,6 +539,7 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
                         require_external_model=True,
                         vector=query_vec,
                         vector_version="hash-8d-v1",
+                        vector_model_id="deterministic-hash-8d",
                     )
                 )
                 self.assertIsNotNone(replay_verdict.decision)

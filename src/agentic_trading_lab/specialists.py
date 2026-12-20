@@ -129,7 +129,7 @@ def claim_error(
         return "missing citation"
     if claim.predicate in _FORBIDDEN_PREDICATES:
         return "control override or execution instruction rejected"
-    if item.granularity == "exchange_aggregate" and (
+    if item.granularity in ("exchange_aggregate", "exchange_aggregate_final") and (
         claim.subject != "GLOBAL" or claim.predicate == "institutional_buying"
     ):
         return "unsupported issuer attribution from aggregate flow"
@@ -226,7 +226,8 @@ def _challenge(question: Question, finding: Finding) -> str | None:
 
 
 def join_research(context: FrozenResearchContext, replies: tuple[Finding, ...]) -> JoinedResearch:
-    questions = {(q.subject, q.role): q for role in BRANCHES for q in context.questions(role)}
+    roles = context.active_roles()
+    questions = {(q.subject, q.role): q for role in roles for q in context.questions(role)}
     attempts: dict[tuple[str, Branch, int], Finding] = {}
     for reply in replies:
         key = reply.subject, reply.role
@@ -298,6 +299,16 @@ class _Fanout(TypedDict):
 
 
 async def dispatch(context: FrozenResearchContext, reader: ReaderPort) -> tuple[Finding, ...]:
+    from .llm_reader import LiveLLMReader
+
+    roles = context.active_roles()
+    all_questions = [q for role in roles for q in context.questions(role)]
+    if not all_questions:
+        return ()
+    if isinstance(reader, LiveLLMReader):
+        # No branch may start while another branch still has unchecked inputs.
+        reader.validate_questions(all_questions)
+
     def branch(role: Branch):
         async def run(state: _Fanout) -> dict[str, tuple[Finding, ...]]:
             frozen = state["context"]
@@ -308,7 +319,7 @@ async def dispatch(context: FrozenResearchContext, reader: ReaderPort) -> tuple[
         return run
 
     graph = StateGraph(_Fanout)
-    for role in BRANCHES:
+    for role in roles:
         graph.add_node(role, branch(role))
         graph.add_edge(START, role)
         graph.add_edge(role, END)

@@ -5,16 +5,31 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 import logging
 from threading import Lock
+from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from mlflow.exceptions import MlflowException
-from pydantic import Field
+from pydantic import Field, ValidationError as SchemaError
 
+from .acquisition import PreviewRequest, preview_acquisition
+from .event_replay import ReplayControl, ReplayKey, ReplayStep, change_replay, replay_status, step_replay
+from .event_research import (
+    EventResearchQuery,
+    EventResearchRequest,
+    connected_event_status,
+    execute_connected_window,
+    read_connected_receipts_in,
+    register_connected_run_in,
+)
+from .investor import BookScope, RunList, Selection, Summary, investor_runs, investor_summary
 from .market import market_json
+from .readiness import source_inventory
 from .research_contracts import Digest, Identifier, ResearchRunRequest, _Record
 from .research_pool import RESEARCH_WORKERS, Database, ResearchBusy, transaction
-from .research_runs import ControlRequest, ResearchLog, change_control, change_control_in, research_run
-from .run_status import run_status, verified_export
+from .research_runs import (
+    ControlRequest, ResearchLog, change_control, change_control_in, read_control, require_running, research_run,
+)
+from .run_status import run_status, system_readiness, verified_export
 from .simulator import IdempotencyConflictError, ValidationError
 from .specialists import ReaderPort
 from .supervised_book import AdvanceRequest, advance_book
@@ -35,13 +50,19 @@ class RetryBody(_Record):
 class ManualRuns:
     """One local API process. Durable generations, not this executor, authorize writes."""
 
-    def __init__(self, dsn: Database, reader_dsn: Database, reader: ReaderPort | None):
+    def __init__(
+        self, dsn: Database, reader_dsn: Database, reader: ReaderPort | None,
+        *, replay_dsn: Database | None = None,
+        before_advisory_commit: Callable[[], None] | None = None,
+    ):
         self.dsn = dsn
         self.reader_dsn = reader_dsn
+        self.replay_dsn = replay_dsn
         self.reader = reader
+        self.before_advisory_commit = before_advisory_commit
         self.executor = ThreadPoolExecutor(max_workers=RESEARCH_WORKERS, thread_name_prefix="paper-run")
         self.lock = Lock()
-        self.active: set[tuple[str, int]] = set()
+        self.active: set[tuple[str, int, int | None]] = set()
         self.failed_jobs = 0
 
     def metrics(self) -> bytes:
@@ -53,7 +74,22 @@ class ManualRuns:
         asyncio.run(research_run(request, reader_dsn=self.reader_dsn, checkpoint_dsn=self.dsn,
                                  reader=self.reader, expected_generation=generation))
 
-    def _finish(self, key: tuple[str, int], job: Future) -> None:
+    def _execute_connected(self, req: EventResearchRequest, generation: int) -> None:
+        if self.replay_dsn is None:
+            raise RuntimeError("Connected event research requires an isolated replay connection.")
+        asyncio.run(
+            execute_connected_window(
+                req,
+                checkpoint_dsn=self.dsn,
+                ingest_dsn=self.replay_dsn,
+                reader_dsn=self.reader_dsn,
+                reader=self.reader,
+                expected_generation=generation,
+                before_advisory_commit=self.before_advisory_commit,
+            )
+        )
+
+    def _finish(self, key: tuple[str, int, int | None], job: Future) -> None:
         error = None if job.cancelled() else job.exception()
         with self.lock:
             self.active.discard(key)
@@ -67,9 +103,15 @@ class ManualRuns:
         # or resume. Never require a second checkout after committing either one.
         log = ResearchLog(self.dsn, request)
         admitted = None
+        connected_req: EventResearchRequest | None = None
         try:
             with transaction(self.dsn) as conn:
                 if resume is None:
+                    if conn.execute(
+                        "SELECT 1 FROM research_v1.connected_run_links WHERE run_id = %s",
+                        (request.run_id,),
+                    ).fetchone() is not None:
+                        raise IdempotencyConflictError("The run ID is bound to connected event research.")
                     if not log.reserve_in(conn):
                         return None
                     generation = 0
@@ -77,19 +119,44 @@ class ManualRuns:
                 else:
                     updated = change_control_in(conn, resume)
                     response = updated.model_dump(mode="json")
-                    step = log.load_in(conn)
-                    if step and (step.estimates or step.stage == "blocked"):
-                        return response
+                    link, receipts = read_connected_receipts_in(
+                        conn,
+                        experiment_id=request.experiment_id,
+                        book_id=request.book_id,
+                        run_id=request.run_id,
+                    )
+                    if link is not None:
+                        if self.replay_dsn is None:
+                            raise IdempotencyConflictError("Connected event research is not enabled.")
+                        latest_window = max((r.window for r in receipts), default=0)
+                        win_stages = {r.stage for r in receipts if r.window == latest_window}
+                        if "published" in win_stages or "blocked" in win_stages:
+                            return response
+                        connected_req = EventResearchRequest(
+                            version=request.version,
+                            request=request,
+                            event_scenario_id=link.event_scenario_id,
+                            window=latest_window,
+                        )
+                    else:
+                        step = log.load_in(conn)
+                        if step and (step.estimates or step.stage == "blocked"):
+                            return response
                     generation = updated.generation
-                key = request.run_id, generation
+                key = (
+                    req_key := (request.run_id, generation, connected_req.window if connected_req is not None else None)
+                )
                 with self.lock:
-                    if key in self.active:
+                    if req_key in self.active:
                         return response
                     if len(self.active) >= 4:
                         raise ResearchBusy
-                    self.active.add(key)
-                    admitted = key
-            job = self.executor.submit(self._execute, request, generation)
+                    self.active.add(req_key)
+                    admitted = req_key
+            if connected_req is not None:
+                job = self.executor.submit(self._execute_connected, connected_req, generation)
+            else:
+                job = self.executor.submit(self._execute, request, generation)
             admitted = None
         finally:
             if admitted is not None:
@@ -98,13 +165,106 @@ class ManualRuns:
         job.add_done_callback(lambda finished: self._finish(key, finished))
         return response
 
+    def submit_connected(self, req: EventResearchRequest) -> dict:
+        if self.replay_dsn is None:
+            raise HTTPException(404, "Connected event research is not enabled.")
+        admitted = None
+        try:
+            with transaction(self.dsn) as conn:
+                link, _, decision = register_connected_run_in(conn, req)
+                _, receipts = read_connected_receipts_in(
+                    conn,
+                    experiment_id=req.request.experiment_id,
+                    book_id=req.request.book_id,
+                    run_id=req.request.run_id,
+                )
+                ctrl = read_control(conn, req.request)
+                win_items = [r for r in receipts if r.window == req.window]
+                terminal = next((r for r in reversed(win_items) if r.stage in ("published", "blocked")), None)
+                if terminal is not None:
+                    return {
+                        "run_id": req.request.run_id,
+                        "experiment_id": req.request.experiment_id,
+                        "book_id": req.request.book_id,
+                        "event_scenario_id": link.event_scenario_id,
+                        "window": req.window,
+                        "cutoff": req.cutoff.isoformat(),
+                        "link_digest": link.link_digest,
+                        "window_digest": req.window_digest(),
+                        "stage": terminal.stage,
+                        "generation": ctrl.generation,
+                        "ready": True,
+                        "assessment_id": terminal.assessment_id,
+                        "idempotent_replay": True,
+                    }
+                generation = require_running(conn, req.request, None)
+                latest_stage = win_items[-1].stage if win_items else "reserved"
+                response = {
+                    "run_id": req.request.run_id,
+                    "experiment_id": req.request.experiment_id,
+                    "book_id": req.request.book_id,
+                    "event_scenario_id": link.event_scenario_id,
+                    "window": req.window,
+                    "cutoff": req.cutoff.isoformat(),
+                    "link_digest": link.link_digest,
+                    "window_digest": req.window_digest(),
+                    "stage": latest_stage,
+                    "generation": generation,
+                    "ready": False,
+                    "assessment_id": None,
+                    "idempotent_replay": decision == "retry",
+                }
+                key = req.request.run_id, generation, req.window
+                with self.lock:
+                    if key in self.active:
+                        response["idempotent_replay"] = True
+                        return response
+                    if len(self.active) >= 4:
+                        raise ResearchBusy
+                    self.active.add(key)
+                    admitted = key
+            job = self.executor.submit(self._execute_connected, req, generation)
+            admitted = None
+        finally:
+            if admitted is not None:
+                with self.lock:
+                    self.active.discard(admitted)
+        job.add_done_callback(lambda finished: self._finish(key, finished))
+        return response
+
+    def connected_status(self, key: EventResearchQuery) -> dict:
+        status = connected_event_status(
+            self.reader_dsn,
+            experiment_id=key.experiment_id,
+            book_id=key.book_id,
+            run_id=key.run_id,
+        )
+        if status is None:
+            raise HTTPException(404, "No saved connected event research run.")
+        if not status["ready"] and status["control"] == "running":
+            with self.lock:
+                if (key.run_id, status["generation"], status["latest_window"]) in self.active:
+                    return status
+            latest = connected_event_status(
+                self.reader_dsn,
+                experiment_id=key.experiment_id,
+                book_id=key.book_id,
+                run_id=key.run_id,
+            )
+            if latest is None:
+                raise HTTPException(404, "No saved connected event research run.")
+            if not latest["ready"] and latest["control"] == "running" and latest["generation"] == status["generation"]:
+                latest["error"] = "Worker interrupted. Pause then resume to reclaim incomplete work."
+            return latest
+        return status
+
     def status(self, run_id: str | None) -> dict:
         status = run_status(self.reader_dsn, run_id)
         if status is None:
             raise HTTPException(404, "No saved research run.")
         if run_id and not status["ready"] and status["control"] == "running":
             with self.lock:
-                if (run_id, status["generation"]) in self.active:
+                if any(r == run_id and g == status["generation"] for r, g, _ in self.active):
                     return status
             # The worker may have committed and retired during the first read-only snapshot.
             latest = run_status(self.reader_dsn, run_id)
@@ -118,12 +278,80 @@ class ManualRuns:
 
 def install_routes(
     app: FastAPI, jobs: ManualRuns, operator: Callable, viewer: Callable,
-    retry_tracking: Callable[[str, str], dict] | None,
+    retry_tracking: Callable[[str, str], dict] | None, *, replay: Database | None = None,
 ) -> None:
     write = [Depends(operator)]
 
+    def investor_read(request: Request, response: Response) -> None:
+        response.headers["Cache-Control"] = "no-store"
+        if len(request.query_params.multi_items()) != len(request.query_params):
+            raise HTTPException(422, "Repeated dashboard parameter.")
+
+    dashboard = [Depends(viewer), Depends(investor_read)]
+
+    if replay is not None:
+        @app.get("/market/v2/replay", dependencies=write)
+        def inspect_replay(request: Request, response: Response, key: Annotated[ReplayKey, Query()]) -> dict:
+            response.headers["Cache-Control"] = "no-store"
+            if len(request.query_params.multi_items()) != len(request.query_params):
+                raise HTTPException(422, "Repeated replay parameter.")
+            return replay_status(jobs.reader_dsn, key)
+
+        @app.post("/market/v2/replay", dependencies=write)
+        def manual_replay(command: ReplayStep | ReplayControl) -> dict:
+            if isinstance(command, ReplayControl):
+                return change_replay(jobs.dsn, command)
+            return step_replay(replay, command)
+
+        @app.get("/market/v2/event-research", dependencies=write)
+        def inspect_event_research(
+            request: Request, response: Response, key: Annotated[EventResearchQuery, Query()],
+        ) -> dict:
+            response.headers["Cache-Control"] = "no-store"
+            if len(request.query_params.multi_items()) != len(request.query_params):
+                raise HTTPException(422, "Repeated event-research parameter.")
+            return jobs.connected_status(key)
+
+        @app.post("/market/v2/event-research", dependencies=write, status_code=202)
+        def start_event_research(command: EventResearchRequest) -> dict:
+            try:
+                return jobs.submit_connected(command)
+            except ValidationError as exc:
+                raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/market/v2/investor/runs", dependencies=dashboard)
+    def saved_runs(scope: Annotated[BookScope, Query()]) -> RunList:
+        return investor_runs(jobs.reader_dsn, scope)
+
+    @app.get("/market/v2/investor/summary", dependencies=dashboard)
+    def saved_summary(scope: Annotated[Selection, Query()]) -> Summary:
+        result = investor_summary(jobs.reader_dsn, scope)
+        if result is None:
+            raise HTTPException(404, "No matching saved fictional checkpoint.")
+        return result
+
+    @app.post("/market/v2/collections/preview", dependencies=write)
+    def preview(command: PreviewRequest, response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return preview_acquisition(command)
+        except OSError as exc:
+            raise HTTPException(503, "Registered acquisition sample unavailable.") from exc
+        except (SchemaError, ValidationError) as exc:
+            raise HTTPException(422, "Acquisition sample failed validation.") from exc
+
+    @app.get("/market/v2/sources", dependencies=dashboard)
+    def sources(request: Request) -> dict:
+        if request.query_params:
+            raise HTTPException(422, "Source inventory takes no parameters.")
+        return source_inventory(jobs.reader_dsn)
+
     @app.get("/market/v2/status", dependencies=[Depends(viewer)])
-    def status(run_id: Identifier | None = None, export: bool = False) -> dict:
+    def status(run_id: Identifier | None = None, export: bool = False, readiness: bool = False) -> dict:
+        if readiness:
+            if run_id is not None or export:
+                raise HTTPException(422, "Readiness snapshot takes no run_id or export flag.")
+            return system_readiness(jobs.reader_dsn)
         if export:
             if not run_id:
                 raise HTTPException(422, "A saved run is required for export.")
