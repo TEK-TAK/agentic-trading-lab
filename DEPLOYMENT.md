@@ -940,7 +940,7 @@ docker compose -p "$CHECK" -f compose.yaml run --rm worker retrieve \
   --vector "0.95,0.10,0.05"
 ```
 
-Expect migrations `0001` through `0007` on this revision, `applied: []` on
+Expect migrations `0001` through `0008` on this revision, `applied: []` on
 the second call, ten fixture files, all PostgreSQL tests executed and a
 settled retry with two unchanged event keys. Only the optional local macro
 snapshot test may skip. At 09:00 IST expect `FIC-NOTE-001`, `FIC-CASE-001`

@@ -18,6 +18,8 @@ from .vault_index import index_vault_notes, search_vault_notes
 from .service import PaperLedgerService
 from .simulator import load_example_fixture
 from .storage import PostgresLedgerStore, SQLiteTestLedgerStore
+from .swing_example import run_swing_example
+from .swing_storage import PostgresSwingStore, SQLiteTestSwingStore
 
 
 def _build_store(dsn: str | None, sqlite_path: str | None):
@@ -56,6 +58,10 @@ def main(argv: list[str] | None = None) -> int:
     paper.add_argument("--example", type=Path, default=Path("vault/Example.md"))
     paper.add_argument("--database-url", default=None)
     paper.add_argument("--snapshot-hash", default=None)
+
+    swing = sub.add_parser("swing-example", help="Run a fictional swing book: entries, stops, targets and a gap.")
+    swing.add_argument("--book", default="swing-example")
+    swing.add_argument("--database-url", default=None, help="PostgreSQL ledger; default is in-memory SQLite.")
 
     migrate_cmd = sub.add_parser("migrate", help="Apply ordered PostgreSQL schema migrations.")
     migrate_cmd.add_argument("--database-url", default=None)
@@ -111,6 +117,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(output, indent=2))
         if hasattr(store, "close"):
             store.close()
+        return 0
+
+    if args.command == "swing-example":
+        swing_store = PostgresSwingStore(args.database_url) if args.database_url else SQLiteTestSwingStore()
+        print(json.dumps(run_swing_example(swing_store, args.book), indent=2))
         return 0
 
     if args.command == "migrate":

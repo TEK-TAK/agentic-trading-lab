@@ -93,6 +93,34 @@ The optional [API](docs/local-service-api.md) uses PostgreSQL and
 requires a local bearer token for runs and vault search. It is not started
 by the D1 stack. Never share credentials or commit local configuration.
 
+## Try the swing paper book
+
+A swing trade is held for days to weeks. This command runs a fictional book
+through a target, a stop, a price gap and an order that never fills:
+
+```sh
+PYTHONPATH=src python3 -B -m agentic_trading_lab swing-example
+```
+
+A [trade plan](src/agentic_trading_lab/trade_plan.py) gives the entry limit, stop
+loss, target, dates and reason. It cannot choose the number of shares. Fixed code
+does that from the book's saved limits, or rejects the plan. The
+[swing book](src/agentic_trading_lab/swing_book.py) then holds open positions and
+carries the balance from day to day.
+
+| Default limit | Value |
+| --- | --- |
+| Planned loss per trade, after charges | 1% of the account |
+| Money in one share | 25% of the account |
+| Open positions and waiting orders | 5 |
+| Fall from the highest balance that stops new trades | 10% |
+
+These are starting guesses, not tested values. Charges and slippage are simple
+placeholders. A price gap can lose more than the planned amount. A halted book
+stays halted; there is no resume command. The book does not know exchange
+holidays, price bands, share splits or T+1 settlement yet. The rules are in the
+[swing book spec](openspec/changes/swing-trade-plan-book/specs/swing-book/spec.md).
+
 ## Start the D1 offline worker
 
 Follow the [D1 runbook](DEPLOYMENT.md#d1-deploy-the-offline-worker-with-docker-compose).

@@ -222,6 +222,7 @@ class PostgresD1AcceptanceTests(unittest.TestCase):
                 "0005_vector_version.sql",
                 "0006_vault_note_index.sql",
                 "0007_dashboard_mlflow_roles.sql",
+                "0008_swing_book.sql",
             ],
         )
         source = Path(str(files("agentic_trading_lab").joinpath("migrations"))) / "0001_ledger.sql"
@@ -247,7 +248,8 @@ class PostgresD1AcceptanceTests(unittest.TestCase):
             shutil.copy(source / "0005_vector_version.sql", target / "0005_vector_version.sql")
             shutil.copy(source / "0006_vault_note_index.sql", target / "0006_vault_note_index.sql")
             shutil.copy(source / "0007_dashboard_mlflow_roles.sql", target / "0007_dashboard_mlflow_roles.sql")
-            (target / "0008_test_failure.sql").write_text(
+            shutil.copy(source / "0008_swing_book.sql", target / "0008_swing_book.sql")
+            (target / "0009_test_failure.sql").write_text(
                 "CREATE TABLE public.d1_migration_rollback_probe (id INTEGER);\nINVALID D1 SQL;\n",
                 encoding="utf-8",
             )
@@ -261,7 +263,7 @@ class PostgresD1AcceptanceTests(unittest.TestCase):
         with psycopg.connect(self.admin_dsn) as conn, conn.cursor() as cur:
             cur.execute("SELECT to_regclass('public.d1_migration_rollback_probe')")
             self.assertIsNone(cur.fetchone()[0])
-            cur.execute("SELECT 1 FROM schema_migrations WHERE migration_name = '0008_test_failure.sql'")
+            cur.execute("SELECT 1 FROM schema_migrations WHERE migration_name = '0009_test_failure.sql'")
             self.assertIsNone(cur.fetchone())
 
     def test_project_vault_index_is_idempotent_and_reader_is_read_only(self) -> None:
