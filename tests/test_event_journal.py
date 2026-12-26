@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from pydantic import ValidationError as SchemaError
 
-from agentic_trading_lab.connected_market import create_market_app
+from agentic_trading_lab.connected_market import create_fixture_market_app as create_market_app
 from agentic_trading_lab.event_journal import MarketEvent, ReplayScope, append_event, read_window
 from agentic_trading_lab.event_queue import EventQueue, JournalOnly, QueueFull, RetryAnalysis, WorkSpec
 from agentic_trading_lab.evidence_records import Economic, EvidenceRevision, FictionalEvidence

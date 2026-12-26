@@ -1,7 +1,6 @@
 import { lazy, Suspense } from 'react'
 import { ArrowRight, CircleAlert, Clock3, Info } from 'lucide-react'
 import type { BookPoint, ImpactDirection, Summary } from './receipts'
-import { companies } from './fixtures'
 
 const Coverage = lazy(() => import('./Coverage'))
 const MarketChartPanel = lazy(() => import('./MarketCharts'))
@@ -12,7 +11,8 @@ const ist = new Intl.DateTimeFormat('en-IN', {
 })
 export const stamp = (iso: string) => `${ist.format(new Date(iso))} IST`
 const money = (amount: string | null) => amount === null ? 'Not priced' : inr.format(Number(amount))
-const company = (code: string) => companies.find(c => c.code === code)?.name ?? code
+const company = (data: Summary, code: string) =>
+  data.ai_research?.companies.find(c => c.code === code)?.issuer ?? code
 
 function Pnl({ value }: { value: string | null }) {
   if (value === null) return <>Not priced</>
@@ -77,7 +77,7 @@ export function Home({ data }: { data: Summary }) {
           <p><b>{point.positions.length}</b> open {point.positions.length === 1 ? 'holding' : 'holdings'}
             {' · '}{money(point.unsettled)} unsettled</p>
           {point.fills.length ? <ul className="checks">{point.fills.map((fill, i) =>
-            <li key={i}><strong>{company(fill.code)} · {fill.venue}</strong>
+            <li key={i}><strong>{company(data, fill.code)} · {fill.venue}</strong>
               <p>{fill.action} · {fill.quantity} shares{fill.price !== null && ` at ${money(fill.price)}`}</p>
             </li>)}</ul> : <p>No fills at this checkpoint.</p>}
         </>}
@@ -121,7 +121,7 @@ export function Portfolio({ data }: { data: Summary }) {
         <table><caption>Recorded basis and latest comparable price per share</caption>
           <thead><tr><th>Company</th><th>Venue</th><th>Shares</th><th>Total basis</th><th>Price</th></tr></thead>
           <tbody>{point.positions.map(p =>
-            <tr key={`${p.code}:${p.venue}`}><th scope="row">{company(p.code)}</th><td>{p.venue}</td>
+            <tr key={`${p.code}:${p.venue}`}><th scope="row">{company(data, p.code)}</th><td>{p.venue}</td>
               <td>{p.shares}</td><td>{money(p.basis_inr)}</td><td>{money(p.mark)}</td></tr>)}</tbody>
         </table>
       </div> : <p>No shares held at this checkpoint.</p>}
@@ -132,7 +132,7 @@ export function Portfolio({ data }: { data: Summary }) {
         <table><caption>This run through the selected checkpoint</caption>
           <thead><tr><th>Company</th><th>Venue</th><th>Action</th><th>Shares</th><th>Price</th><th>Fees</th></tr></thead>
           <tbody>{fills.map((f, i) =>
-            <tr key={i}><th scope="row">{company(f.code)}<small>{stamp(f.at)}</small></th><td>{f.venue}</td>
+            <tr key={i}><th scope="row">{company(data, f.code)}<small>{stamp(f.at)}</small></th><td>{f.venue}</td>
               <td>{f.action}</td><td>{f.quantity}</td><td>{money(f.price)}</td><td>{money(f.charges)}</td></tr>)}</tbody>
         </table>
       </div> : <p>No simulated fills recorded in this run.</p>}
@@ -149,7 +149,7 @@ export function Advanced({ data }: { data: Summary }) {
     </section>
     <div className="cards">
       <section className="card">
-        <h2>Sample coverage</h2>
+        <h2>Evidence coverage</h2>
         <table><caption>Recorded evidence, by family</caption>
           <tbody>{Object.entries(data.families).map(([key, level]) =>
             <tr key={key}><th scope="row">{key}</th><td>{level}</td></tr>)}</tbody>
@@ -207,7 +207,7 @@ export function Markets({ data }: { data: Summary }) {
         <strong className="cap">{m.regime}</strong>
       </div>
       <div>
-        <span>Sample breadth ({m.breadth.eligible}/{m.breadth.universe_size} priced)</span>
+        <span>Market breadth ({m.breadth.eligible}/{m.breadth.universe_size} priced)</span>
         <strong>{m.breadth.advancing_pct === null ? 'Unavailable' : `${m.breadth.advancing_pct}% advancing`}</strong>
       </div>
       <div>
@@ -237,10 +237,11 @@ export function Markets({ data }: { data: Summary }) {
       {hasPriceGap && <p role="status" className="note warning">
         <CircleAlert size={18} />One or more session openings are not yet priced at this checkpoint. Missing points are shown as “Not priced” and left unconnected rather than set to zero or carried forward.
       </p>}
+      {!sessionHeaders.length ? <p role="status">No verified opening prices available.</p> :
       <Suspense fallback={<p role="status">Loading price chart…</p>}>
         <MarketChartPanel kind="prices" series={m.price_series} />
-      </Suspense>
-      <div className="scroll" tabIndex={0} role="region" aria-label="Comparable security opening prices">
+      </Suspense>}
+      {sessionHeaders.length > 0 && <div className="scroll" tabIndex={0} role="region" aria-label="Comparable security opening prices">
         <table>
           <caption>Opening prices in INR per share (table alternative to the price chart)</caption>
           <thead>
@@ -260,13 +261,13 @@ export function Markets({ data }: { data: Summary }) {
             ))}
           </tbody>
         </table>
-      </div>
+      </div>}
     </section>
 
     <section className="card">
       <header>
         <h2>Sector heatmap and relative strength</h2>
-        <p>Equal-weight 5-session return across eligible sample members ending {data.previous_session}</p>
+        <p>Equal-weight 5-session return across eligible securities ending {data.previous_session}</p>
       </header>
       {!data.benchmark && <p role="status" className="note warning">
         <CircleAlert size={18} />Market benchmark is missing for {data.previous_session}. Excess return versus market is reported as Unavailable rather than zero.
@@ -280,7 +281,7 @@ export function Markets({ data }: { data: Summary }) {
           <thead>
             <tr>
               <th>Sector</th>
-              <th>Sample (priced / total)</th>
+              <th>Securities (priced / total)</th>
               <th>Direction</th>
               <th>5-session return</th>
               <th>Vs market (pp)</th>
@@ -303,10 +304,10 @@ export function Markets({ data }: { data: Summary }) {
 
     <section className="card">
       <header>
-        <h2>Sample gainers, decliners and exclusions</h2>
-        <p>{m.breadth.eligible} priced of {m.breadth.universe_size} sample companies ({data.coverage.listings} listings)</p>
+        <h2>Gainers, decliners and exclusions</h2>
+        <p>{m.breadth.eligible} priced of {m.breadth.universe_size} companies ({data.coverage.listings} listings)</p>
       </header>
-      <div className="scroll" tabIndex={0} role="region" aria-label="Sample movers and exclusions">
+      <div className="scroll" tabIndex={0} role="region" aria-label="Movers and exclusions">
         <table>
           <caption>Prior-session and 5-session moves with explicit direction labels</caption>
           <thead>
@@ -530,7 +531,7 @@ export function Research({ data }: { data: Summary }) {
     <section className="card">
       <header>
         <h2>Peer comparison summary</h2>
-        <p>Keyboard-accessible comparison across all {r.companies.length} sample companies at {stamp(data.cutoff)}</p>
+        <p>Keyboard-accessible comparison across all {r.companies.length} companies at {stamp(data.cutoff)}</p>
       </header>
       <div className="scroll" tabIndex={0} role="region" aria-label="Peer comparison summary">
         <table>

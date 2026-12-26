@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import UTC, datetime
+from decimal import Decimal
+import re
 from typing import Literal
 
 import psycopg
 from psycopg.types.json import Jsonb
 
+from .event_journal import MarketEvent
+from .evidence_records import EvidenceRevision, Filing
 from .exposure_graph import ExposureReport
-from .market import market_digest, market_json
+from .market import Security, market_digest, market_json
 from .research_context import SUPPLEMENTAL_BRANCHES
 from .research_contracts import Digest, FrozenRun, Identifier, Text, _Record
 from .research_pool import Database, transaction
@@ -270,6 +274,57 @@ def build_advisory_assessment(
         disagreements=tuple(dict.fromkeys(disagreements)),
         outlooks=tuple(outlooks),
         supplemental_packets=tuple(supp_serialized),
+    )
+
+
+def build_disclosure_assessment(
+    run: FrozenRun, *, event: MarketEvent, security: Security,
+    cutoff: datetime, journal_snapshot_id: str, event_id: str, citation: str,
+    config_version: str, prior: AdvisoryAssessment | None = None,
+) -> AdvisoryAssessment:
+    """Interpret only the registered fictional guidance format, not arbitrary prose."""
+    req = run.request
+    delivery = event.payload
+    if not isinstance(delivery, EvidenceRevision) or not isinstance(delivery.data, Filing):
+        raise ValidationError("Expected a company filing.")
+    match = re.fullmatch(r"Passenger growth guidance: ([+-]\d+)%\.", delivery.data.text)
+    if (not match or run.manifest.data_class != "fictional" or cutoff < req.cutoff
+            or delivery.available_from >= cutoff or delivery.data.issuer != security.issuer
+            or event.affected_ids != (security.code,)):
+        raise ValidationError("Invalid disclosure evidence or cutoff.")
+    if prior and (
+        (prior.experiment_id, prior.book_id, prior.run_id) != (req.experiment_id, req.book_id, req.run_id)
+        or prior.snapshot_hash != run.snapshot_hash or prior.cutoff >= cutoff
+        or len(prior.outlooks) != 1 or prior.outlooks[0].subject != security.code
+    ):
+        raise ValidationError("Disclosure correction must follow the same issuer and frozen run.")
+    growth = Decimal(match[1])
+    direction: EffectDirection = "tailwind" if growth > 0 else "headwind" if growth < 0 else "neutral"
+    previous = prior.outlooks[0].apparent_direction if prior else None
+    reversed_view = _is_opposing(previous, direction)
+    conflicts = (
+        (f"{security.issuer} guidance revision {delivery.revision} contradicts "
+         f"revision {delivery.revision - 1}: {previous} to {direction}.",)
+        if reversed_view else ()
+    )
+    outlook = SubjectOutlook(
+        subject=security.code, issuer=security.issuer, sector=security.industry,
+        apparent_direction=direction, prior_direction=previous, direction_reversed=reversed_view,
+        disagreement_reasons=conflicts, evidence_refs=(citation, event_id, event.content_hash),
+        summary=f"Passenger growth guidance: {growth:+}%. Not a share-price forecast.",
+        unknowns=("Profitability and share-price impact unknown.",),
+    )
+    predecessor = prior.assessment_id if prior else None
+    digest = market_digest(("disclosure.v1", journal_snapshot_id, outlook.model_dump(mode="json"), predecessor))
+    return AdvisoryAssessment(
+        assessment_id=market_digest(("advisory-assessment-id.v1", req.experiment_id, req.book_id,
+                                     req.run_id, cutoff.astimezone(UTC).isoformat(), run.snapshot_hash,
+                                     config_version, run.model_version, digest)),
+        experiment_id=req.experiment_id, book_id=req.book_id, run_id=req.run_id, cutoff=cutoff,
+        snapshot_hash=run.snapshot_hash, canonical_decision_id=run.screen_id, config_version=config_version,
+        model_version=run.model_version, evidence_digest=digest, supersedes_assessment_id=predecessor,
+        target_sector=security.industry, sector_effect_direction="neutral", outlook_reversed=reversed_view,
+        disagreements=conflicts, outlooks=(outlook,),
     )
 
 

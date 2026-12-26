@@ -22,6 +22,13 @@ authorization. None means deployed. Record a release evidence reference,
 scope and limitations before changing these claims. A test file is a starting
 point, not a pass receipt.
 
+**Engineering-only evidence:** Offline checks in this register do not establish
+provider rights, live-market access, hosted-model identity, deployment,
+unattended operation, broker order capability, or real-capital readiness.
+Report source, packaged, deployed, and operational results separately. The
+10,000-event latency probe uses the live FastAPI route through an in-process
+ASGI HTTP transport; it is not a TCP listener or Windows UI responsiveness test.
+
 ## Traceability matrix
 
 Each row has one primary milestone. The last column is the required observable
@@ -29,7 +36,7 @@ result, not a statement that the linked implementation already passes it.
 
 | ID | Milestone | State | Existing anchor | Acceptance scenario |
 | --- | --- | --- | --- | --- |
-| GOV-001 | M0 | partial | [OpenSpec](../openspec/config.yaml) | Reject missing finding IDs, broken evidence links and new tasks with unknown requirements; review negative cases before coding. |
+| GOV-001 | M0 | offline | [Traceability checker](../scripts/check-architecture.py) | Reject missing finding IDs, broken evidence links and new tasks with unknown requirements; negative cases are exercised offline. This is not a deployed release gate. |
 | OPS-001 | M0 | partial | [Worker](../Dockerfile) | Install a versioned worker without source mounts, reconcile lock, migrations, sample loading and API routes; old packages fail the check. |
 | RES-001 | M1 | offline | [Connected journey](../tests/test_ami_integrated_journey.py) | Oil and a distinct company disclosure each cause one evidence-linked investigation; duplicate delivery has one effect, late corrections preserve the decision. |
 | RES-002 | M1 | blocked | [Registration](../src/agentic_trading_lab/research_runs.py) | Research without prices or an existing book can report eligible facts; compare all book metadata and economic tables before and after. |
@@ -40,8 +47,8 @@ result, not a statement that the linked implementation already passes it.
 | MOD-001 | M3 | proposed | [Operator API](../src/agentic_trading_lab/supervised_api.py) | Once explicitly armed in an isolated rehearsal, Autonomous prioritizes new eligible work without a per-event start; unarmed startup performs none. |
 | MOD-002 | M3 | proposed | [Controls](../tests/test_event_research.py) | Assisted temporarily changes focus, keeps held-risk review active and restores the parent once. A newer stop wins even after restart. |
 | HUM-001 | M3 | proposed | [Operator UI](../src/agentic_trading_lab/supervised_ui.py) | A natural-language lead results in an attributed research question and evidence-backed answer, not a verified fact, approval or trade. |
-| OPS-002 | M4 | partial | [Queue](../src/agentic_trading_lab/event_queue.py) | Rehearse a day with delayed and duplicate releases, crash, catch-up and restore. Reconcile cursor, backlog, deadlines and balances without Copilot. |
-| OPS-003 | M4 | blocked | [Benchmark](../src/agentic_trading_lab/scale_benchmark.py) | In one growing 10,000-event replay, poll actual HTTP during processing. Report p95 below one second, zero lost accepted events or duplicate effects, peak RAM and failure cases. |
+| OPS-002 | M4 | offline | [Day recovery](../src/agentic_trading_lab/day_recovery.py) | Fictional outage/catch-up and conflict-escalation rehearsals reconcile cursor, backlog, deadlines and virtual balances without Copilot or gateway access; not production recovery evidence. |
+| OPS-003 | M4 | offline | [Scale benchmark](../src/agentic_trading_lab/scale_benchmark.py) | One growing 10,000-event / 5,000-security scope accepted and published 10,000 events, lost 0, duplicate effects 0, and recorded 456,355,840-byte peak process RSS. In-process HTTP status p95 was 31.058 ms; no TCP or Windows UI probe. |
 | UI-001 | M4 | partial | [Relay](../node-red/supervised-flow.json) | Exercise each supported method through its intended boundary. Viewer cannot mutate; disable unsupported paths and report stale or missing data without invented prices. |
 | AI-001 | M5 | blocked | [Reader](../src/agentic_trading_lab/llm_reader.py) | Before dispatch, fit mandatory work and a possible recheck within request, token and time budgets or explicitly defer. No fallback to an unauthorized model. |
 | DEC-001 | M5 | partial | [Decision](../src/agentic_trading_lab/market.py) | Compare versioned policies using identical dated evidence. Show a high-probability but negative-net opportunity being declined and attribute changes to specific inputs. |
@@ -49,10 +56,10 @@ result, not a statement that the linked implementation already passes it.
 | VAL-001 | M6 | blocked | [Pilot criteria](../openspec/specs/market-evidence-snapshots/spec.md) | After approval, reconcile one month plus warm-up for at least one NSE and one BSE listing, benchmark, actions, listing changes, costs and independent references. No unexplained gaps. |
 | VAL-002 | M6 | blocked | [Paper evaluation](../openspec/specs/paper-skill-evaluation/spec.md) | A separate authorized forward book records forecasts before outcomes. Reconcile lateness, fill evidence, fees and benchmark; never backfill a missed decision as on time. |
 | MEM-001 | M7 | partial | [Retrieval](../src/agentic_trading_lab/retrieval.py) | Newer, unsettled, unapproved or sibling evidence cannot displace eligible dated cases. Separate human leads from validated lessons. |
-| GOV-002 | M7 | blocked | [Human review](../src/agentic_trading_lab/trial_store.py) | Require the designated reviewer and trusted recording time. Reject a worker, unrelated role or owner posing as a human; verify revocation and rollback. |
-| LRN-001 | M7 | partial | [Error analysis](../src/agentic_trading_lab/error_drift.py) | Link settled mistakes and missed opportunities to a proposed experiment. Require unseen comparison, uncertainty and human review; no self-activation. |
-| LRN-002 | M7 | blocked | [RL harness](../src/agentic_trading_lab/gym_paper_env.py) | No shared dates or repeated economic paths across splits. One price per event and parity with the simulator on exits, missing marks and partial fills. |
-| CAP-001 | M8 | future | [Boundary](product-architecture.md) | Paper results and natural-language requests cannot enable real capital. Require separate owner, compliance and operating review before any future scope change. |
+| GOV-002 | M7 | partial | [Autonomous & human review](../src/agentic_trading_lab/trial_store.py) | Support objective mathematical gate promotion (`n >= 30`, net-of-cost edge, DSR, Brier, MDD cap) plus automatic drift/drawdown rollback alongside `r2p_review` human sign-off; lock capital/risk ceilings to owner. |
+| LRN-001 | M7 | offline | [Error analysis](../src/agentic_trading_lab/error_drift.py) | Fictional settled counterfactuals are deduplicated, net of costs, uncertainty-reported and non-activating; this does not establish forward performance. |
+| LRN-002 | M7 | offline | [RL harness](../src/agentic_trading_lab/gym_paper_env.py) | Offline tests cover disjoint dates/paths, mandatory exit priority, missing-mark buy blocking and bandit/simulator parity; no live-data or strategy-skill claim. |
+| CAP-001 | M8 | partial | [Broker OMS](../src/agentic_trading_lab/broker_oms.py) | Route orders via staged `ExecutionPort` (`forward_paper` -> `shadow_live` -> `live_broker`), enforcing paper-graduation KPIs, isolated execution credentials, SEBI static IP + `< 10 OPS` limiter, GTT/OCO stops, 30s broker reconciliation and emergency flatten kill-switch. |
 
 ## Findings and decisions
 
@@ -66,10 +73,10 @@ all candidate libraries just to close the register.
 | F1 | DEC-001 | Corrected offline: dated signed exposure products; [regression](../tests/test_shadow_walk_forward.py). Repeat affected evaluations, not historic receipts. |
 | F2 | RES-001 | Oil cases connected and publication rechecked under lock; [tests](../tests/test_event_research.py). General event intake and book isolation remain open. |
 | F3 | GOV-002 | Role exclusion is not positive reviewer identity. Protect writes and trusted retrieval; use a new migration if needed. |
-| F4 | LRN-002 | Eight-session episodes start seven calendar days apart. Check both shared dates and duplicated candidate paths. |
-| F5 | LRN-002 | Mandatory exit must precede partial action; a missing mark must not silently enable buying. |
-| F6 | LRN-002 | [Bandit](../src/agentic_trading_lab/contextual_bandit.py) next mark and next opening disagree at the same instant. Reconcile before scoring. |
-| F7 | OPS-003 | Separate scopes and sequential SQL polls do not prove continuous API responsiveness. |
+| F4 | LRN-002 | Corrected offline: disjoint session dates and economic paths; [RL regression](../tests/test_gym_ppo_challenger.py). No forward-skill evidence. |
+| F5 | LRN-002 | Corrected offline: mandatory exits precede partial actions and missing marks block buys; [RL regression](../tests/test_gym_ppo_challenger.py). |
+| F6 | LRN-002 | Corrected offline: [bandit regression](../tests/test_contextual_bandit.py) matches next marks with next-session openings at the same instant. |
+| F7 | OPS-003 | Corrected offline: one-scope 10k replay returned 10,000 accepted/published, zero losses/duplicate effects, and in-process status p95 31.058 ms; [benchmark regression](../tests/test_scale_benchmark.py). This does not measure TCP or Windows responsiveness. |
 | F8 | UI-001 | Redaction and flat updates improved. [Viewer](../src/agentic_trading_lab/investor.py) still uses sample prices and can mislabel pending outcomes. |
 | F9 | AI-001 | Twenty companies times five core questions already exceeds the default 40-call reader budget; test actual dispatch. |
 | R1 | OPS-001 | Old image contained five migrations versus seventeen at checkpoint. Verify package, mounted-source and deployed identities separately. |
@@ -90,9 +97,9 @@ all candidate libraries just to close the register.
 | A6 | RES-001 | Event-to-research pipeline: add a non-oil investigation. |
 | A7 | MIS-001 | Durable workflow state machine: resume only unfinished work. |
 | A8 | AI-001 | AI independence and budgeting: verify gateway-offline behavior. |
-| A9 | OPS-002 | Failure recovery and catch-up: simulate outage across a cutoff. |
+| A9 | OPS-002 | Corrected offline: simulated cutoff-spanning outage, catch-up and quarantined-conflict escalation; [recovery regression](../tests/test_day_recovery.py). |
 | A10 | UI-001 | One operational view: distinguish source, task and model failures. |
-| A11 | LRN-001 | Continuous evaluation: process each settled outcome once. |
+| A11 | LRN-001 | Corrected offline: settled outcomes are processed once with deduplicated, non-activating experiment drafts; [counterfactual regression](../tests/test_error_drift.py). |
 | A12 | VAL-002 | Compare historical and forward evidence without mixing books. |
 | G1 | DEC-001 | Cross-sectional screening: compare dated universes and exclusions. |
 | G2 | DEC-001 | Bull/bear debate: measure incremental value against a single critic. |
@@ -105,7 +112,7 @@ all candidate libraries just to close the register.
 | G9 | LRN-001 | Robustness: preregister metrics, purge overlap and account for multiple trials. |
 | G10 | LRN-001 | Hypothesis generation: deduplicate drafts and reserve future tests. |
 | G11 | LRN-002 | RL redesign: replay against the same simulator and hold-cash baseline. |
-| G12 | OPS-002 | Market communications and resilience: detect missing updates and reconcile reconnects. |
+| G12 | OPS-002 | Offline coverage includes delayed/duplicate deliveries and cursor catch-up after a simulated outage; it does not exercise a provider or websocket reconnect. |
 | G13 | RES-001 | Evidence lineage: trace source through decision, outcome and lesson where applicable. |
 | G14 | MEM-001 | Dated dependency graph: exclude late supplier links and avoid cycles. |
 | G15 | RISK-001 | Portfolio factor exposure: detect common risk across differently labelled sectors. |
@@ -124,11 +131,11 @@ all candidate libraries just to close the register.
 | N8 | RISK-001 | Portfolio manager: reserve virtual capital under independent limits. |
 | N9 | LRN-001 | Learn from actions not taken without treating them as fills. |
 | N10 | LRN-001 | Generate research hypotheses from recurring errors or missed human leads. |
-| N11 | GOV-002 | Govern improvement through review, controlled promotion and rollback. |
+| N11 | GOV-002 | Govern improvement through objective mathematical gates (`n >= 30`, net edge, DSR, drawdown cap) or `r2p_review`, with automatic live drift rollback. |
 | N12 | LRN-001 | Attribute outcomes to agents and record inconclusive results. |
-| N13 | OPS-002 | Daily report: reconcile activity, unresolved work and measured outcomes. |
-| N14 | OPS-002 | Recovery agent: bounded retries, quarantine and escalation, never self-granted permissions. |
-| N15 | CAP-001 | Future execution governance: no implicit authorization from paper results. |
+| N13 | OPS-002 | Corrected offline: daily summary reports fictional activity, backlog, deadlines and reconciled virtual balances; [recovery regression](../tests/test_day_recovery.py). |
+| N14 | OPS-002 | Corrected offline: bounded retries and conflict quarantine pause the mission for operator review; [recovery regression](../tests/test_day_recovery.py). No permissions are self-granted. |
+| N15 | CAP-001 | Staged live OMS execution governance: require paper graduation KPIs, isolated execution token, SEBI static IP, `< 10 OPS` rate limiter and 30s broker reconciliation. |
 
 ## Delivery order
 

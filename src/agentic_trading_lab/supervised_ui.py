@@ -23,7 +23,7 @@ def _relay(route: str = "status", **data) -> dict:
     url = f"http://node-red:1880/market/v2/{route}"
     token = db_config.read_secret("MARKET_TOKEN")
     headers = {"Authorization": f"Bearer {token}"}
-    if route == "status" or (route == "replay" and "action" not in data):
+    if route in ("status", "sources") or (route in ("replay", "missions", "leads") and "action" not in data and "mode" not in data):
         response = httpx.get(url, params=data, headers=headers, timeout=20, trust_env=False)
     else:
         response = httpx.post(url, json=data, headers=headers, timeout=20, trust_env=False)
@@ -406,6 +406,50 @@ def _replay() -> None:
         st.rerun()
 
 
+def _mission_and_leads_panel(*, viewer: bool) -> None:
+    if not st.checkbox("Show Standing Mission & Operator Leads (M3)", key="show-mission-leads"):
+        return
+    mstate = _relay("missions")
+    st.caption(
+        f"Mission lifecycle: `{mstate['lifecycle_state']}` · "
+        f"Mode: `{mstate.get('interaction_mode') or 'none'}` · "
+        f"Configured: `{mstate['configured']}`"
+    )
+    leads_resp = _relay("leads")
+    if leads_resp.get("leads"):
+        st.table([{
+            "Lead ID": item["lead_id"],
+            "Origin": item["origin"],
+            "Trust": item["trust_level"],
+            "Verdict": item["verdict"],
+            "Prompt": item["prompt"],
+        } for item in leads_resp["leads"]], hide_index=True)
+    if viewer:
+        return
+    with st.form("operator-lead-form"):
+        mode_choice = st.selectbox("Query type", ("lead", "explain_only"))
+        prompt_text = st.text_input("Question or unverified research lead", max_chars=500)
+        as_of_text = st.text_input("Cutoff ISO timestamp", "2026-12-17T09:00:00+05:30")
+        issuers_csv = st.text_input("Target issuers (comma-separated, optional)", "")
+        exp_id = st.text_input("Experiment ID (for explain_only)", "trial")
+        bk_id = st.text_input("Book ID (for explain_only)", "standard")
+        rn_id = st.text_input("Run ID (for explain_only)", "")
+        if st.form_submit_button("Submit"):
+            targets = [s.strip() for s in issuers_csv.split(",") if s.strip()]
+            payload: dict = {
+                "mode": mode_choice,
+                "origin": "operator_ui",
+                "author": "operator",
+                "prompt": prompt_text.strip(),
+                "as_of": as_of_text.strip(),
+                "target_issuers": targets,
+            }
+            if mode_choice == "explain_only":
+                payload.update(experiment_id=exp_id.strip(), book_id=bk_id.strip(), run_id=rn_id.strip())
+            out = _relay("leads", **payload)
+            st.json(out)
+
+
 def show_supervised(*, viewer: bool) -> None:
     title, refresh = st.columns([4, 1], vertical_alignment="bottom")
     title.subheader("Supervised research · " + ("Viewer · read-only" if viewer else "Operator"))
@@ -416,6 +460,7 @@ def show_supervised(*, viewer: bool) -> None:
         if not isinstance(runs, list):
             raise ValueError("Invalid run list.")
         _control_tower()
+        _mission_and_leads_panel(viewer=viewer)
         if not viewer:
             if os.getenv("MARKET_REPLAY") == "oil-fx.v1":
                 _replay()

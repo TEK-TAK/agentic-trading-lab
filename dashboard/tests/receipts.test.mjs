@@ -1,9 +1,31 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { getSummary, scopeKey, validateSummary } from '../src/receipts.ts'
+import { getRuns, getSummary, scopeKey, validateSummary } from '../src/receipts.ts'
 
-const rows = JSON.parse(readFileSync(new URL('../src/receipts.json', import.meta.url), 'utf8'))
+const rows = JSON.parse(readFileSync(new URL('./receipts.json', import.meta.url), 'utf8'))
+
+test('viewer rejects sample runs and sample summaries, including a changed source after selection', async t => {
+  const [row] = rows
+  const scope = { experiment_id: row.experiment_id, book_id: row.book_id }
+  const signal = new AbortController().signal
+  t.mock.method(globalThis, 'fetch', async url => Response.json(url.includes('/runs?')
+    ? { ...scope, data_class: 'fictional', runs: [] } : row))
+  await assert.rejects(getRuns(scope, signal), /Unexpected book/)
+  assert.deepEqual(await getRuns(scope, signal, 'fictional'), [])
+  await assert.rejects(getSummary(row, signal), /Unexpected data source/)
+})
+
+test('invalid scope, unavailable service and empty books never load local examples', async t => {
+  const scope = { experiment_id: 'test', book_id: 'empty' }
+  const signal = new AbortController().signal
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }))
+  await assert.rejects(getRuns({ ...scope, book_id: ' ' }, signal), /Invalid book scope/)
+  assert.equal(fetch.mock.callCount(), 0)
+  await assert.rejects(getRuns(scope, signal), /503/)
+  fetch.mock.mockImplementation(async () => Response.json({ ...scope, data_class: 'historical', runs: [] }))
+  assert.deepEqual(await getRuns(scope, signal), [])
+})
 
 test('checkpoint cash, realized and open results reconcile to the saved equity, including gaps', () => {
   const paise = value => Math.round(Number(value) * 100)
@@ -38,9 +60,9 @@ test('a delayed response cannot replace the current checkpoint even if transport
     return query.get('as_of') === earlier.as_of ? delayed.promise : Response.json(later)
   })
   const controller = new AbortController()
-  const pending = getSummary(earlier, controller.signal)
+  const pending = getSummary(earlier, controller.signal, 'fictional')
   controller.abort()
-  const current = await getSummary(later, new AbortController().signal)
+  const current = await getSummary(later, new AbortController().signal, 'fictional')
   delayed.resolve(Response.json(earlier))
   await assert.rejects(pending, { name: 'AbortError' })
   assert.equal(scopeKey(current), scopeKey(later))
@@ -201,9 +223,9 @@ test('connected event research renders 09:00, 09:01 and 11:31 IST without portfo
     return query.get('as_of') === w0.as_of ? delayed0900.promise : Response.json(w2)
   })
   const staleCtrl = new AbortController()
-  const stalePending = getSummary(w0, staleCtrl.signal)
+  const stalePending = getSummary(w0, staleCtrl.signal, 'fictional')
   staleCtrl.abort()
-  const fresh1131 = await getSummary(w2, new AbortController().signal)
+  const fresh1131 = await getSummary(w2, new AbortController().signal, 'fictional')
   delayed0900.resolve(Response.json(w0))
   await assert.rejects(stalePending, { name: 'AbortError' })
   assert.equal(scopeKey(fresh1131), scopeKey(w2))

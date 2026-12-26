@@ -24,8 +24,11 @@ from psycopg import sql
 from upstox_fixtures import candle_evidence, instrument_file, opening_capture
 
 from agentic_trading_lab.cli import main
+from agentic_trading_lab.mission_control import SessionRefresh
+from agentic_trading_lab.session_acquisition import SessionFeed
 from agentic_trading_lab.historical_market import (
     HistoricalMarket,
+    HistoricalCandleCollector,
     PARQUET_FILES,
     RateLimiter,
     UpstoxAnalyticsCollector,
@@ -156,6 +159,124 @@ class MacroVintageTests(unittest.TestCase):
 
 
 class Task21HistoricalMarketTests(unittest.TestCase):
+    def test_session_acquisition_uses_grant_checked_read_only_collector(self):
+        now = datetime(2026, 2, 10, 11, tzinfo=IST)
+        opening = int(now.replace(hour=9, minute=15).timestamp() * 1000)
+        closing = int(now.replace(hour=15, minute=30).timestamp() * 1000)
+        venues = ("NSE", "BSE")
+        rows = [{"exchange": v, "start_time": opening, "end_time": closing} for v in venues]
+        replies = [rows, *({"exchange": v, "last_updated": opening, "status": "NORMAL_OPEN"} for v in venues)]
+        send = Mock(side_effect=[httpx.Response(200, json={"status": "success", "data": data}) for data in replies])
+        grant = Mock()
+        collector = UpstoxAnalyticsCollector(
+            _historical_policy(), token="fictional", check_grant=grant, clock=lambda: now,
+            transport=httpx.MockTransport(send),
+        )
+        feed = SessionFeed("morning", "nse-bse-v1", collector.source_policy.data_class, collector.request_json)
+        command = SessionRefresh(action="refresh_session", mission_id="morning", expected_generation=1)
+        tick = feed.observe(command, now)
+        self.assertEqual(tick.next_activity(now), "monitor_market")
+        self.assertEqual(grant.call_count, 3)
+        self.assertEqual([(c.args[0].method, c.args[0].url.path) for c in send.call_args_list], [
+            ("GET", "/v2/market/timings/2026-02-10"),
+            ("GET", "/v2/market/status/NSE"),
+            ("GET", "/v2/market/status/BSE"),
+        ])
+
+    def test_daily_check_refuses_bad_delivery_or_alternate_origin(self):
+        policy = _historical_policy(expires_at=None)
+        with self.assertRaisesRegex(ValidationError, "origin"):
+            UpstoxAnalyticsCollector(policy, check_grant=Mock(), base_url="https://other.invalid")
+        bar = ["2026-02-10T00:00:00+05:30", 10, 12, 9, 11, 5]
+        for response, reason in (
+            (httpx.Response(401, text="private"), "401"),
+            (httpx.Response(403), "403"),
+            (httpx.Response(429), "429"),
+            (httpx.Response(302, headers={"Location": "https://other.invalid"}), "302"),
+            (httpx.Response(200, text="<html>Login</html>"), "JSON"),
+            ([], "exactly one"), ([bar, bar], "exactly one"),
+            ([[bar[0], 10, 12, 9, 14, 5]], "OHLC"),
+            ([[*bar[:-1], -1]], "volume"),
+            ([["2026-02-11T00:00:00+05:30", *bar[1:]]], "outside"),
+        ):
+            reply = (response if isinstance(response, httpx.Response)
+                     else httpx.Response(200, json={"status": "success", "data": {"candles": response}}))
+            send = Mock(return_value=reply)
+            collector = UpstoxAnalyticsCollector(policy, check_grant=Mock(), token="fictional",
+                                                 transport=httpx.MockTransport(send))
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValidationError, reason):
+                collector.check_daily_delivery("BSE", "INE100A01010", date(2026, 2, 10))
+            send.assert_called_once()
+
+    def test_broker_neutral_candles_share_economics_not_evidence(self):
+        bar = ["2026-02-10T09:15:00+05:30", 100, 105, 98, 102, 50]
+        proof = {"revision": 1, "published_at": "2026-02-10T09:20:00+05:30",
+                 "received_at": "2026-02-10T09:20:01+05:30"}
+        isin = "INE100A01010"
+        query = dict(code="A", venue="NSE", isin=isin, start_date="2026-02-10", end_date="2026-02-10",
+                     interval="5m")
+        upstox = Mock(return_value={"status": "success", "data": {"candles": [bar]}})
+        angel = Mock(return_value={"status": True, "errorcode": "", "data": [bar]})
+        evidence = {market_evidence_key("candle:5m", f"NSE_EQ|{isin}", bar): proof}
+        with patch("socket.socket.connect", side_effect=AssertionError("offline only")):
+            rows = HistoricalCandleCollector(
+                _historical_policy(expires_at=None), broker="upstox", send=upstox,
+                check_grant=Mock(), evidence=evidence,
+            ).fetch_candles(f"NSE_EQ|{isin}", **query)
+            upstox.assert_called_once_with(
+                "GET", f"/v3/historical-candle/NSE_EQ%7C{isin}/minutes/5/2026-02-10/2026-02-10", None,
+            )
+            policy = _historical_policy(source_id="angel-one", authorization_id="angel-test", expires_at=None)
+            collector = HistoricalCandleCollector(
+                policy, broker="angel-one", send=angel, check_grant=Mock(), evidence=evidence,
+            )
+            with self.assertRaisesRegex(ValidationError, "missing independent"):
+                collector.fetch_candles("1234", **query)
+            evidence[market_evidence_key("candle:5m", f"NSE:{isin}:1234", bar, broker="angel-one")] = proof
+            result = collector.fetch_candles("1234", **query)
+        angel.assert_called_with("POST", "/rest/secure/angelbroking/historical/v1/getCandleData", {
+            "exchange": "NSE", "symboltoken": "1234", "interval": "FIVE_MINUTE",
+            "fromdate": "2026-02-10 00:00", "todate": "2026-02-10 23:59",
+        })
+        self.assertEqual(result, [{**rows[0], "source": "angel-one"}])
+        with self.assertRaisesRegex(ValidationError, "missing independent"):
+            collector.fetch_candles("1234", **{**query, "venue": "BSE"})
+
+    def test_angel_windowing_and_fail_closed_dispatch(self):
+        policy = _historical_policy(source_id="angel-one", authorization_id="angel-test", expires_at=None)
+        send = Mock(return_value={"status": True, "data": []})
+        grant = Mock()
+        collector = HistoricalCandleCollector(policy, broker="angel-one", send=send, check_grant=grant, evidence={})
+        query = dict(code="B", venue="BSE", isin="INE100A01010", start_date="2026-01-01", end_date="2026-01-31")
+        with self.assertRaises(ValidationError):
+            collector.fetch_candles("BSE_EQ|INE100A01010", **query)
+        with self.assertRaises(ValidationError):
+            collector.fetch_candles("1234", interval="2h", **query)
+        with self.assertRaises(ValidationError):
+            HistoricalCandleCollector(policy, broker="unknown", send=send, check_grant=grant, evidence={})
+        with self.assertRaisesRegex(ValidationError, "dedicated"):
+            HistoricalCandleCollector(_historical_policy(expires_at=None), broker="angel-one",
+                                      send=send, check_grant=grant, evidence={})
+        send.assert_not_called()
+        grant.side_effect = [None, ValidationError("revoked")]
+        with self.assertRaisesRegex(ValidationError, "revoked"):
+            collector.fetch_candles("1234", interval="1m", **query)
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(send.call_args.args[2]["todate"], "2026-01-30 23:59")
+        grant.side_effect = None
+        with TemporaryDirectory() as tmp:
+            collector.fetch_candles("1234", interval="1m", staging_dir=Path(tmp), **query)
+            self.assertEqual(send.call_args.args[2]["fromdate"], "2026-01-31 00:00")
+            self.assertEqual(len(list(Path(tmp).glob("*.json"))), 2)
+            send.reset_mock()
+            collector.fetch_candles("1234", interval="1m", staging_dir=Path(tmp), **query)
+            send.assert_not_called()
+            collector.fetch_candles("1235", interval="1m", staging_dir=Path(tmp), **query)
+            self.assertEqual(send.call_count, 2)
+        send.return_value = {"status": False, "errorcode": "AG8001", "data": []}
+        with self.assertRaisesRegex(ValidationError, "Angel"):
+            collector.fetch_candles("1234", **query)
+
     def test_v3_quotes_only_accept_dated_official_opens_and_not_ltp_or_previous_session(self):
         day = "2026-02-10"
         now = session_cutoff_ist(day, "09:20")
@@ -440,7 +561,7 @@ class Task21HistoricalMarketTests(unittest.TestCase):
         gap_session = sessions[15]
 
         fetch_clock = datetime.combine(decision_session, clock_time(8, 15), tzinfo=IST).astimezone(UTC)
-        policy = _historical_policy(batch_id="upstox-q1-batch")
+        policy = replace(_historical_policy(batch_id="upstox-q1-batch"), permitted_destinations=("local",))
 
         instruments_nse = [
             {
@@ -713,6 +834,7 @@ class Task21HistoricalMarketTests(unittest.TestCase):
                      early_fact_time, early_fact_time, early_fact_time),
             )
             port = HistoricalMarket(resumed_dir, facts=company_facts)
+            self.assertEqual(port.source.permitted_destinations, ("local",))
             request = ResearchRunRequest(
                 version="r2p.v1",
                 experiment_id="exp-hist",
@@ -783,6 +905,706 @@ class Task21HistoricalMarketTests(unittest.TestCase):
                 HistoricalMarket(clean_dir).read(decision_session.isoformat())
 
 
+class Task25HistoricalCandleSelectionTests(unittest.TestCase):
+    def test_explicit_angel_first_and_upstox_selection_mapping_cursors_and_switch_overlap(self):
+        from pydantic import ValidationError as SchemaError
+        from agentic_trading_lab.historical_market import (
+            CandleSourceSelection,
+            CorporateActionBinding,
+            DatedInstrumentBinding,
+            InstrumentMappingBook,
+            collect_selected_candles,
+            reconcile_provider_switch,
+        )
+
+        isin = "INE100A01010"
+        s1, s2, s3 = date(2026, 2, 9), date(2026, 2, 10), date(2026, 2, 11)
+        bar1 = ["2026-02-09T09:15:00+05:30", 500, 510, 495, 505, 1200]
+        bar2 = ["2026-02-10T09:15:00+05:30", 252, 260, 250, 258, 2400]
+        bar3 = ["2026-02-11T09:15:00+05:30", 259, 265, 255, 262, 1900]
+        split_action = CorporateActionBinding(action_id="split-2for1-feb10", effective_session=s2, factor=2)
+
+        # 1. Exercise Angel One FIRST with dated symboltoken rotation (3045 -> 13045 on 2026-02-10) + split action.
+        angel_policy = _historical_policy(
+            source_id="angel-one",
+            batch_id="angel-candles-202602",
+            authorization_id="auth-angel-2026",
+            expires_at=datetime(2027, 1, 1, tzinfo=UTC),
+        )
+        angel_selection = CandleSourceSelection(
+            broker="angel-one",
+            source_id="angel-one",
+            authorization_id="auth-angel-2026",
+            batch_id="angel-candles-202602",
+        )
+        angel_book = InstrumentMappingBook(
+            broker="angel-one",
+            bindings=(
+                DatedInstrumentBinding(
+                    broker="angel-one",
+                    code="SBIN",
+                    isin=isin,
+                    venue="NSE",
+                    symbol="SBIN-EQ",
+                    provider_key="3045",
+                    valid_from=date(2026, 1, 1),
+                    valid_until=s2,
+                    corporate_actions_status="verified_none",
+                ),
+                DatedInstrumentBinding(
+                    broker="angel-one",
+                    code="SBIN",
+                    isin=isin,
+                    venue="NSE",
+                    symbol="SBIN-EQ",
+                    provider_key="13045",
+                    valid_from=s2,
+                    valid_until=None,
+                    corporate_actions_status="verified_splits",
+                    corporate_actions=(split_action,),
+                ),
+            ),
+        )
+        angel_evidence = {
+            market_evidence_key("candle:1d", f"NSE:{isin}:3045", bar1, broker="angel-one"): {
+                "revision": 1,
+                "opening_basis": "official_open",
+                "published_at": "2026-02-09T16:00:00+05:30",
+                "received_at": "2026-02-09T16:01:00+05:30",
+            },
+            market_evidence_key("candle:1d", f"NSE:{isin}:13045", bar2, broker="angel-one"): {
+                "revision": 1,
+                "opening_basis": "official_open",
+                "published_at": "2026-02-10T16:00:00+05:30",
+                "received_at": "2026-02-10T16:01:00+05:30",
+            },
+        }
+        angel_calls: list[tuple[str, str, dict | None]] = []
+
+        def angel_send(method: str, path: str, body: dict | None) -> dict:
+            angel_calls.append((method, path, body))
+            assert body is not None
+            if body["symboltoken"] == "3045":
+                return {"status": True, "errorcode": "", "data": [bar1]}
+            # Simulate delivery gap on s3 (only s2 delivered in 2026-02-10..2026-02-11 window)
+            return {"status": True, "errorcode": "", "data": [bar2]}
+
+        upstox_guard = Mock(side_effect=AssertionError("Must never auto-fallback to Upstox"))
+        now = datetime(2026, 2, 12, 3, 0, tzinfo=UTC)
+        with patch("socket.socket.connect", side_effect=AssertionError("offline only")):
+            angel_batch = collect_selected_candles(
+                angel_selection,
+                angel_policy,
+                mappings=angel_book,
+                send=angel_send,
+                check_grant=lambda: None,
+                evidence=angel_evidence,
+                venue="NSE",
+                isin=isin,
+                start_date=s1,
+                end_date=s3,
+                sessions=(s1, s2, s3),
+                interval="1d",
+                clock=lambda: now,
+            )
+        upstox_guard.assert_not_called()
+        self.assertEqual(len(angel_calls), 2)
+        self.assertEqual([c[2]["symboltoken"] for c in angel_calls if c[2]], ["3045", "13045"])
+        self.assertEqual([b["session"] for b in angel_batch.bars], [s1, s2])
+        self.assertEqual([b["corporate_action_factor"] for b in angel_batch.bars], [None, 2])
+        self.assertEqual(angel_batch.missing_sessions, (s3,))
+        self.assertEqual(angel_batch.cursor.last_completed_session, s2)
+        self.assertEqual(angel_batch.cursor.missing_sessions, (s3,))
+
+        # Transport failure on retry preserves prior Angel cursor untouched and never triggers fallback.
+        saved_cursor = angel_batch.cursor
+        with self.assertRaisesRegex(ValidationError, "Angel"):
+            collect_selected_candles(
+                angel_selection,
+                angel_policy,
+                mappings=angel_book,
+                send=lambda *_: {"status": False, "errorcode": "AB1004", "data": []},
+                check_grant=lambda: None,
+                evidence=angel_evidence,
+                venue="NSE",
+                isin=isin,
+                start_date=s3,
+                end_date=s3,
+                sessions=(s3,),
+                interval="1d",
+                prior_cursor=saved_cursor,
+                clock=lambda: now,
+            )
+        self.assertEqual(saved_cursor.last_completed_session, s2)
+
+        # 2. Exercise Upstox SEPARATELY in a distinct batch covering s1..s3, then reconcile overlap!
+        upstox_policy = _historical_policy(
+            source_id="upstox-analytics",
+            batch_id="upstox-candles-202602",
+            authorization_id="auth-upstox-2026",
+            expires_at=datetime(2027, 1, 1, tzinfo=UTC),
+        )
+        upstox_selection = CandleSourceSelection(
+            broker="upstox",
+            source_id="upstox-analytics",
+            authorization_id="auth-upstox-2026",
+            batch_id="upstox-candles-202602",
+        )
+        upstox_key = f"NSE_EQ|{isin}"
+        upstox_book = InstrumentMappingBook(
+            broker="upstox",
+            bindings=(
+                DatedInstrumentBinding(
+                    broker="upstox",
+                    code="SBIN",
+                    isin=isin,
+                    venue="NSE",
+                    symbol="SBIN",
+                    provider_key=upstox_key,
+                    valid_from=date(2026, 1, 1),
+                    valid_until=None,
+                    corporate_actions_status="verified_splits",
+                    corporate_actions=(split_action,),
+                ),
+            ),
+        )
+        upstox_evidence = {
+            market_evidence_key("candle:1d", upstox_key, row): {
+                "revision": 2,
+                "opening_basis": "official_open",
+                "published_at": f"{day}T17:00:00+05:30",
+                "received_at": f"{day}T17:05:00+05:30",
+            }
+            for day, row in ((s1, bar1 + [0]), (s2, bar2 + [0]), (s3, bar3 + [0]))
+        }
+        upstox_send = Mock(return_value={
+            "status": "success",
+            "data": {"candles": [bar1 + [0], bar2 + [0], bar3 + [0]]},
+        })
+        upstox_batch = collect_selected_candles(
+            upstox_selection,
+            upstox_policy,
+            mappings=upstox_book,
+            send=upstox_send,
+            check_grant=lambda: None,
+            evidence=upstox_evidence,
+            venue="NSE",
+            isin=isin,
+            start_date=s1,
+            end_date=s3,
+            sessions=(s1, s2, s3),
+            interval="1d",
+            clock=lambda: now,
+        )
+        upstox_send.assert_called_once_with(
+            "GET", f"/v3/historical-candle/NSE_EQ%7C{isin}/days/1/2026-02-11/2026-02-09", None,
+        )
+        self.assertNotEqual(angel_batch.cursor, upstox_batch.cursor)
+        self.assertEqual(upstox_batch.missing_sessions, ())
+        self.assertEqual(upstox_batch.cursor.last_completed_session, s3)
+
+        # Comparable economics on s1 & s2, distinct provenance, s3 gap classified without turning into 0.
+        overlap_ok = reconcile_provider_switch(angel_batch, upstox_batch)
+        self.assertEqual(overlap_ok.status, "reconciled")
+        self.assertTrue(overlap_ok.admitted)
+        self.assertEqual(overlap_ok.overlapping_sessions, (s1, s2))
+        self.assertEqual(overlap_ok.matched_bars, 2)
+        self.assertEqual(overlap_ok.missing_in_primary, (s3,))
+        self.assertEqual(overlap_ok.missing_in_alternate, ())
+        self.assertEqual(overlap_ok.conflicts, ())
+        self.assertEqual(overlap_ok.primary_cursor, angel_batch.cursor)
+        self.assertEqual(overlap_ok.alternate_cursor, upstox_batch.cursor)
+
+        # Conflicting overlap (e.g. unadjusted 2x OHLC / 0.5x volume on s2) is quarantined and blocked from admission.
+        bad_bar2 = ["2026-02-10T09:15:00+05:30", 504, 520, 500, 516, 1200, 0]
+        conflict_evidence = {
+            **upstox_evidence,
+            market_evidence_key("candle:1d", upstox_key, bad_bar2): upstox_evidence[
+                market_evidence_key("candle:1d", upstox_key, bar2 + [0])
+            ],
+        }
+        conflicted_upstox = collect_selected_candles(
+            upstox_selection,
+            upstox_policy,
+            mappings=upstox_book,
+            send=lambda *_: {"status": "success", "data": {"candles": [bar1 + [0], bad_bar2, bar3 + [0]]}},
+            check_grant=lambda: None,
+            evidence=conflict_evidence,
+            venue="NSE",
+            isin=isin,
+            start_date=s1,
+            end_date=s3,
+            sessions=(s1, s2, s3),
+            interval="1d",
+            clock=lambda: now,
+        )
+        conflict_report = reconcile_provider_switch(angel_batch, conflicted_upstox)
+        self.assertEqual(conflict_report.status, "quarantined_conflict")
+        self.assertFalse(conflict_report.admitted)
+        self.assertEqual(len(conflict_report.conflicts), 1)
+        self.assertIn("close", conflict_report.conflicts[0]["fields"])
+
+        # Disjoint windows (zero overlap) remain unverified and blocked from automatic join.
+        disjoint_upstox = collect_selected_candles(
+            upstox_selection,
+            upstox_policy,
+            mappings=upstox_book,
+            send=lambda *_: {"status": "success", "data": {"candles": [bar3 + [0]]}},
+            check_grant=lambda: None,
+            evidence=upstox_evidence,
+            venue="NSE",
+            isin=isin,
+            start_date=s3,
+            end_date=s3,
+            sessions=(s3,),
+            interval="1d",
+            clock=lambda: now,
+        )
+        no_overlap = reconcile_provider_switch(angel_batch, disjoint_upstox)
+        self.assertEqual(no_overlap.status, "unverified_no_overlap")
+        self.assertFalse(no_overlap.admitted)
+
+        # 3. Reject mismatched grants, cross-broker cursors, ambiguous mappings, missing action data, & symbol-only joins.
+        never_send = Mock(side_effect=AssertionError("Must fail before transport"))
+        with self.assertRaises(ValidationError):
+            collect_selected_candles(
+                angel_selection,
+                upstox_policy,
+                mappings=angel_book,
+                send=never_send,
+                check_grant=lambda: None,
+                evidence={},
+                venue="NSE",
+                isin=isin,
+                start_date=s1,
+                end_date=s1,
+                sessions=(s1,),
+                clock=lambda: now,
+            )
+        with self.assertRaises(ValidationError):
+            collect_selected_candles(
+                angel_selection,
+                angel_policy,
+                mappings=angel_book,
+                send=never_send,
+                check_grant=lambda: None,
+                evidence={},
+                venue="NSE",
+                isin=isin,
+                start_date=s1,
+                end_date=s1,
+                sessions=(s1,),
+                prior_cursor=upstox_batch.cursor,
+                clock=lambda: now,
+            )
+        # Missing corporate action list when status='verified_splits'
+        with self.assertRaises((SchemaError, ValidationError)):
+            DatedInstrumentBinding(
+                broker="angel-one",
+                code="SBIN",
+                isin=isin,
+                venue="NSE",
+                symbol="SBIN-EQ",
+                provider_key="3045",
+                valid_from=date(2026, 1, 1),
+                corporate_actions_status="verified_splits",
+                corporate_actions=(),
+            )
+        # Ambiguous overlapping symboltoken across two ISINs
+        with self.assertRaises((SchemaError, ValidationError)):
+            InstrumentMappingBook(
+                broker="angel-one",
+                bindings=(
+                    DatedInstrumentBinding(
+                        broker="angel-one",
+                        code="SBIN",
+                        isin=isin,
+                        venue="NSE",
+                        symbol="SBIN-EQ",
+                        provider_key="3045",
+                        valid_from=date(2026, 1, 1),
+                        corporate_actions_status="verified_none",
+                    ),
+                    DatedInstrumentBinding(
+                        broker="angel-one",
+                        code="OTHER",
+                        isin="INE200B01020",
+                        venue="NSE",
+                        symbol="OTHER-EQ",
+                        provider_key="3045",
+                        valid_from=date(2026, 2, 1),
+                        corporate_actions_status="verified_none",
+                    ),
+                ),
+            )
+        # Uncovered session date in mapping book
+        gap_book = InstrumentMappingBook(
+            broker="angel-one",
+            bindings=(
+                DatedInstrumentBinding(
+                    broker="angel-one",
+                    code="SBIN",
+                    isin=isin,
+                    venue="NSE",
+                    symbol="SBIN-EQ",
+                    provider_key="3045",
+                    valid_from=date(2026, 1, 1),
+                    valid_until=s2,
+                    corporate_actions_status="verified_none",
+                ),
+            ),
+        )
+        with self.assertRaisesRegex(ValidationError, "mapping"):
+            collect_selected_candles(
+                angel_selection,
+                angel_policy,
+                mappings=gap_book,
+                send=never_send,
+                check_grant=lambda: None,
+                evidence={},
+                venue="NSE",
+                isin=isin,
+                start_date=s1,
+                end_date=s2,
+                sessions=(s1, s2),
+                clock=lambda: now,
+            )
+        # Reject joining two batches that share symbol/code 'SBIN' but have different ISINs!
+        other_isin = "INE999Z01019"
+        other_key = f"NSE_EQ|{other_isin}"
+        other_book = InstrumentMappingBook(
+            broker="upstox",
+            bindings=(
+                DatedInstrumentBinding(
+                    broker="upstox",
+                    code="SBIN",
+                    isin=other_isin,
+                    venue="NSE",
+                    symbol="SBIN",
+                    provider_key=other_key,
+                    valid_from=date(2026, 1, 1),
+                    corporate_actions_status="verified_none",
+                ),
+            ),
+        )
+        other_batch = collect_selected_candles(
+            upstox_selection,
+            upstox_policy,
+            mappings=other_book,
+            send=lambda *_: {"status": "success", "data": {"candles": [bar1 + [0]]}},
+            check_grant=lambda: None,
+            evidence={
+                market_evidence_key("candle:1d", other_key, bar1 + [0]): {
+                    "revision": 1,
+                    "opening_basis": "official_open",
+                    "published_at": "2026-02-09T17:00:00+05:30",
+                    "received_at": "2026-02-09T17:05:00+05:30",
+                }
+            },
+            venue="NSE",
+            isin=other_isin,
+            start_date=s1,
+            end_date=s1,
+            sessions=(s1,),
+            interval="1d",
+            clock=lambda: now,
+        )
+        with self.assertRaisesRegex(ValidationError, "ISIN"):
+            reconcile_provider_switch(angel_batch, other_batch)
+        never_send.assert_not_called()
+
+    def test_ingest_market_bars_rejects_angel_one_policy_without_upstox_fallback(self):
+        angel_policy = _historical_policy(
+            source_id="angel-one",
+            batch_id="angel-candles-202602",
+            authorization_id="auth-angel-2026",
+            expires_at=None,
+        )
+        spec = market_json({
+            "source_policy": {**vars(angel_policy), "coverage": angel_policy.coverage.model_dump()},
+            "terms_sha256": "a" * 64,
+            "start_date": "2026-02-09",
+            "end_date": "2026-02-10",
+            "sessions": ["2026-02-09", "2026-02-10"],
+            "evidence": {"dummy": {"revision": 1}},
+        })
+        with TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"RESEARCH_INGEST_URL": "host=/run/r2p-test dbname=unused"}, clear=True), \
+                patch("agentic_trading_lab.research_pool.transaction") as tx_mock, \
+                patch("agentic_trading_lab.indian_ingestion.require_ingestion_grants", return_value=None), \
+                patch("agentic_trading_lab.historical_market.UpstoxAnalyticsCollector",
+                      side_effect=AssertionError("Must never instantiate Upstox collector for angel-one")), \
+                patch("sys.stdin", StringIO(spec)), \
+                patch("sys.stderr", new_callable=StringIO) as err, \
+                self.assertRaises(SystemExit) as exit_info:
+            tx_mock.return_value.__enter__.return_value = Mock()
+            tx_mock.return_value.__exit__.return_value = False
+            main(["ingest-market", "bars", "--batch-dir", tmp])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+        self.assertEqual(exit_info.exception.code, 2)
+        self.assertIn("no broker fallback", err.getvalue())
+
+
+class Task23MultiSourceIngestionTests(unittest.TestCase):
+    def test_bundle_cannot_expand_source_destinations_or_relabel_another_sources_documents(self):
+        from agentic_trading_lab.indian_ingestion import SourceIngestionBundle, assemble_ingested_evidence
+
+        cutoff = session_cutoff_ist("2026-02-12", "09:00")
+        policy = replace(_historical_policy(permitted_uses=("paper", "external_model")),
+                         permitted_destinations=("local",))
+        stamp = cutoff - timedelta(minutes=1)
+        docs = ExchangeDisclosureCollector(policy, clock=lambda: cutoff).collect_corporate_announcements([
+            {"venue": "BSE", "issuer_id": "A", "evidence_id": "notice", "title": "Test filing",
+             "body": "Fictional release", "published_at": stamp, "received_at": stamp}
+        ])
+        destination = "a" * 64
+        bundle = SourceIngestionBundle(policy, ("local", destination), documents=docs)
+
+        def assemble(item, target="local"):
+            return assemble_ingested_evidence(
+                (item,), combined_source_id="joined", combined_batch_id="batch",
+                combined_authorization_id="approval", cutoff=cutoff, at=cutoff,
+                sessions=(cutoff.date(),), requested_destination=target,
+            )
+
+        self.assertEqual(assemble(bundle).permitted_destinations, ("local",))
+        with self.assertRaisesRegex(ValidationError, "destination"):
+            assemble(bundle, destination)
+        with self.assertRaisesRegex(ValidationError, "source policy"):
+            assemble(replace(bundle, source_policy=replace(policy, authorization_id="different")))
+
+    def test_multi_source_ingestion_intersects_destinations_and_rejects_stale_conflicting_future_and_exact_cutoff(self):
+        from agentic_trading_lab.indian_ingestion import (
+            SourceIngestionBundle,
+            assemble_ingested_evidence,
+        )
+
+        vio_dest = "e" * 64
+        cutoff = session_cutoff_ist("2026-02-12", "09:00")
+        tue, wed_holiday, thu = date(2026, 2, 10), date(2026, 2, 11), date(2026, 2, 12)
+
+        bse_policy = _historical_policy(
+            source_id="bse-corporate-announcements",
+            batch_id="bse-batch-12",
+            authorization_id="auth-bse-12",
+            permitted_uses=("paper", "external_model"),
+            expires_at=cutoff + timedelta(days=10),
+        )
+        rbi_policy = _historical_policy(
+            source_id="rbi-dbie",
+            batch_id="rbi-batch-12",
+            authorization_id="auth-rbi-12",
+            permitted_uses=("paper", "external_model"),
+            expires_at=cutoff + timedelta(days=10),
+        )
+        local_flow_policy = _historical_policy(
+            source_id="nsdl-fpi-flows",
+            batch_id="nsdl-batch-12",
+            authorization_id="auth-nsdl-12",
+            permitted_uses=("paper",),
+            prohibited_uses=("external_model",),
+            expires_at=cutoff + timedelta(days=10),
+        )
+
+        exch = ExchangeDisclosureCollector(
+            bse_policy,
+            declared_delay=timedelta(minutes=5),
+            clock=lambda: cutoff,
+        )
+        docs = exch.collect_corporate_announcements([
+            {
+                "venue": "BSE",
+                "evidence_id": "bse-filing-1",
+                "revision_id": "rev-1",
+                "issuer_id": "BAYWING",
+                "title": "Early Q3 Notice",
+                "body": "Initial passenger load 84%.",
+                "source_path": "bse://ann/1-r1",
+                "published_at": "2026-02-12T08:00:00+05:30",
+                "received_at": "2026-02-12T08:01:00+05:30",
+            },
+            {
+                "venue": "BSE",
+                "evidence_id": "bse-filing-1",
+                "revision_id": "rev-2",
+                "supersedes_revision_id": "rev-1",
+                "issuer_id": "BAYWING",
+                "title": "Corrected Q3 Notice",
+                "body": "Corrected passenger load 86%.",
+                "source_path": "bse://ann/1-r2",
+                "published_at": "2026-02-12T08:30:00+05:30",
+                "received_at": "2026-02-12T08:32:00+05:30",  # declared_delay=5m -> available_from 08:35 IST (300s delay)
+            },
+            {
+                "venue": "BSE",
+                "evidence_id": "bse-filing-1",
+                "revision_id": "rev-3",
+                "supersedes_revision_id": "rev-2",
+                "issuer_id": "BAYWING",
+                "title": "Exact Cutoff Update",
+                "body": "Arrives at 09:00:00 IST due to 5m delay; must be excluded.",
+                "source_path": "bse://ann/1-r3",
+                "published_at": "2026-02-12T08:55:00+05:30",
+                "received_at": "2026-02-12T08:56:00+05:30",  # available_from == 09:00:00 IST!
+            },
+        ])
+
+        macro = MacroReleaseCollector(rbi_policy, clock=lambda: cutoff).collect_releases([
+            {
+                "provider": "RBI_DBIE",
+                "series_id": "IN_REPO_RATE",
+                "observation_date": "2026-02-10",
+                "value": "6.50",
+                "unit": "pct",
+                "revision": 1,
+                "published_at": "2026-02-12T08:15:00+05:30",
+                "received_at": "2026-02-12T08:16:00+05:30",
+            },
+            {
+                "provider": "RBI_DBIE",
+                "series_id": "IN_REPO_RATE",
+                "observation_date": "2026-02-10",
+                "value": "6.25",
+                "unit": "pct",
+                "revision": 2,
+                "supersedes_revision_id": "rev-1",
+                "published_at": "2026-02-12T09:00:00+05:30",
+                "received_at": "2026-02-12T09:00:00+05:30",  # exact 09:00:00 IST cutoff!
+            },
+        ])
+
+        flows = ParticipantFlowCollector(local_flow_policy, clock=lambda: cutoff).collect_flows([
+            {
+                "participant": "FPI",
+                "status": "final",
+                "observation_date": "2026-02-10",
+                "gross_buy_crore": "2500.50",
+                "gross_sell_crore": "1260.00",
+                "net_flow_crore": "1240.50",
+                "evidence_id": "nsdl-fpi-20260210",
+                "revision_id": "rev-1",
+                "source_path": "nsdl://fpi/2026-02-10",
+                "published_at": "2026-02-11T18:00:00+05:30",
+                "received_at": "2026-02-11T18:05:00+05:30",
+            }
+        ])
+
+        bundles = (
+            SourceIngestionBundle(
+                source_policy=bse_policy,
+                permitted_destinations=("local", vio_dest),
+                documents=docs,
+                last_receipt_at=cutoff - timedelta(minutes=4),
+                max_age_seconds=3600,
+            ),
+            SourceIngestionBundle(
+                source_policy=rbi_policy,
+                permitted_destinations=("local", vio_dest),
+                documents=macro.documents,
+                releases=macro.releases,
+                last_receipt_at=cutoff - timedelta(minutes=44),
+                max_age_seconds=7200,
+            ),
+            SourceIngestionBundle(
+                source_policy=local_flow_policy,
+                permitted_destinations=("local",),
+                documents=flows,
+                last_receipt_at=cutoff - timedelta(hours=14, minutes=55),
+                max_age_seconds=86400,
+            ),
+        )
+
+        # 1. Local destination succeeds; single local-only source restricts combined policy to local-only.
+        report = assemble_ingested_evidence(
+            bundles,
+            combined_source_id="india-morning-12",
+            combined_batch_id="morning-batch-12",
+            combined_authorization_id="auth-morning-12",
+            cutoff=cutoff,
+            at=cutoff,
+            sessions=(tue, thu),
+            holidays=(wed_holiday,),
+            requested_destination="local",
+        )
+        self.assertEqual(report.combined_policy.permitted_uses, ("paper",))
+        self.assertEqual(report.permitted_destinations, ("local",))
+        self.assertEqual(len(report.constituent_grants), 3)
+        before_late_update = replace(bundles[0], documents=docs[:2])
+        self.assertEqual(report.constituent_grants[0].revision_digest, before_late_update.revision_digest())
+        self.assertEqual(report.holiday_non_sessions, (wed_holiday,))
+        self.assertEqual(report.superseded_corrections, 1)
+        self.assertEqual(report.exact_cutoff_excluded, 3)  # bse rev-3 + macro doc rev-2 + macro release rev-2
+        self.assertGreaterEqual(report.max_delivery_delay_seconds, 300.0)
+        bse_admitted = [d for d in report.eligible_documents if d.evidence_id == "bse-filing-1"]
+        self.assertEqual([d.revision_id for d in bse_admitted], ["rev-2"])
+        self.assertEqual([r.revision for r in report.eligible_releases], [1])
+
+        # 2. Requesting external OmniRoute/VIO destination fails closed because nsdl-fpi-flows is local-only!
+        with self.assertRaisesRegex(ValidationError, "destination|external_model"):
+            assemble_ingested_evidence(
+                bundles,
+                combined_source_id="india-morning-12",
+                combined_batch_id="morning-batch-12",
+                combined_authorization_id="auth-morning-12",
+                cutoff=cutoff,
+                at=cutoff,
+                sessions=(tue, thu),
+                holidays=(wed_holiday,),
+                requested_destination=vio_dest,
+            )
+
+        # 3. Stale source, conflicting duplicate revision, future receipt (> at), and holiday/session overlap fail closed!
+        stale_bundle = replace(bundles[0], max_age_seconds=60)  # 4m old >= 60s
+        with self.assertRaisesRegex(ValidationError, "Stale"):
+            assemble_ingested_evidence(
+                (stale_bundle, *bundles[1:]),
+                combined_source_id="india-morning-12",
+                combined_batch_id="morning-batch-12",
+                combined_authorization_id="auth-morning-12",
+                cutoff=cutoff,
+                at=cutoff,
+                sessions=(tue, thu),
+            )
+
+        conflicting_doc = replace(docs[0], document_sha256="f" * 64)
+        conflict_bundle = replace(bundles[0], documents=(*docs, conflicting_doc))
+        with self.assertRaisesRegex(ValidationError, "Conflicting"):
+            assemble_ingested_evidence(
+                (conflict_bundle, *bundles[1:]),
+                combined_source_id="india-morning-12",
+                combined_batch_id="morning-batch-12",
+                combined_authorization_id="auth-morning-12",
+                cutoff=cutoff,
+                at=cutoff,
+                sessions=(tue, thu),
+            )
+
+        future_doc = replace(docs[0], received_at=cutoff + timedelta(minutes=5), available_from=cutoff + timedelta(minutes=5))
+        future_bundle = replace(bundles[0], documents=(future_doc,))
+        with self.assertRaisesRegex(ValidationError, "Future"):
+            assemble_ingested_evidence(
+                (future_bundle, *bundles[1:]),
+                combined_source_id="india-morning-12",
+                combined_batch_id="morning-batch-12",
+                combined_authorization_id="auth-morning-12",
+                cutoff=cutoff,
+                at=cutoff,
+                sessions=(tue, thu),
+            )
+
+        with self.assertRaisesRegex(ValidationError, "holiday"):
+            assemble_ingested_evidence(
+                bundles,
+                combined_source_id="india-morning-12",
+                combined_batch_id="morning-batch-12",
+                combined_authorization_id="auth-morning-12",
+                cutoff=cutoff,
+                at=cutoff,
+                sessions=(tue, wed_holiday, thu),
+                holidays=(wed_holiday,),
+            )
+
+
 @unittest.skipUnless(os.environ.get("R2P_MIGRATION_TEST") == "1", "Needs disposable socket PostgreSQL cluster.")
 class Task22And23IngestionPostgresTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -815,6 +1637,137 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
                 """, (policy.authorization_id, policy.batch_id, doc.revision_digest(),
                       "paper" if destination == "local" else "external_model", destination, expires))
 
+    def test_upstox_check_cli_requires_exact_grant_and_never_prints_token_or_prices(self):
+        policy = _historical_policy(expires_at=None)
+        args = ["ingest-market", "upstox-check", "--venue", "NSE", "--isin", "INE100A01010",
+                "--session", "2026-02-10", "--batch-id", policy.batch_id,
+                "--authorization-id", policy.authorization_id]
+        with patch.dict(os.environ, {}, clear=True), patch("sys.stdout", new_callable=StringIO) as out:
+            self.assertEqual(main(args), 0)
+            preview = json.loads(out.getvalue())
+        self.assertEqual(preview["delivery"], "not_tested")
+        args.append("--confirm-fetch")
+        env = {"RESEARCH_INGEST_URL": self.dsn, "UPSTOX_TOKEN_FILE": "/run/secrets/test-only"}
+        with patch.dict(os.environ, env, clear=True), patch.object(Path, "read_text", return_value="fictional-key") as read, \
+                patch("httpx.Client.send") as send, patch("sys.stderr", new_callable=StringIO) as err:
+            with self.assertRaises(SystemExit):
+                main(args)
+            self.assertIn("authorization", err.getvalue())
+            read.assert_not_called()
+            send.assert_not_called()
+            self._approve(policy, [Mock(revision_digest=Mock(return_value=preview["request_digest"]))])
+            with self.assertRaises(SystemExit):
+                main(["BSE" if arg == "NSE" else arg for arg in args])
+            read.assert_not_called()
+            send.assert_not_called()
+            bar = ["2026-02-10T00:00:00+05:30", 500, 510, 495, 505, 1200]
+            send.return_value = httpx.Response(200, json={"status": "success", "data": {"candles": [bar]}})
+            with TemporaryDirectory() as tmp, patch("sys.stdout", new_callable=StringIO) as out:
+                path = Path(tmp) / "delivery.html"
+                self.assertEqual(main([*args, "--report-html", str(path)]), 0)
+                html = path.read_bytes().decode()
+                self.assertIn("validated", html)
+                self.assertIn("Authentication not independently verified", html)
+                self.assertNotIn("fictional-key", html)
+                self.assertNotIn("fictional-key", out.getvalue())
+                with self.assertRaises(SystemExit):
+                    main([*args, "--report-html", str(path)])
+                send.assert_called_once()
+            request = send.call_args.args[0]
+            self.assertEqual(request.headers["Authorization"], "Bearer fictional-key")
+            self.assertEqual(str(request.url), "https://api.upstox.com/v3/historical-candle/"
+                                               "NSE_EQ%7CINE100A01010/days/1/2026-02-10/2026-02-10")
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["delivery"], "validated")
+            self.assertFalse(report["stored"])
+            self.assertEqual(report["evidence_key"], market_evidence_key("candle:1d", "NSE_EQ|INE100A01010", bar))
+            self.assertNotIn("fictional-key", out.getvalue() + err.getvalue())
+            self.assertNotIn("close", report)
+
+    def test_upstox_full_suite_verifies_oauth2_and_all_read_only_endpoints(self):
+        policy = _historical_policy(expires_at=None)
+        isin = "INE000F01019"
+        symbol = "SYNTH01"
+        base_args = [
+            "ingest-market", "upstox-check", "--venue", "NSE", "--isin", isin, "--symbol", symbol,
+            "--session", "2026-02-10", "--batch-id", policy.batch_id,
+            "--authorization-id", policy.authorization_id, "--full-suite",
+        ]
+        with patch.dict(os.environ, {}, clear=True), patch("sys.stdout", new_callable=StringIO) as out:
+            self.assertEqual(main(base_args), 0)
+            preview = json.loads(out.getvalue())
+        self._approve(policy, [Mock(revision_digest=Mock(return_value=preview["request_digest"]))])
+        bar = ["2026-02-10T00:00:00+05:30", 1200.0, 1224.5, 1192.0, 1218.25, 84500]
+
+        def fictional_upstox(request: httpx.Request) -> httpx.Response:
+            if request.headers.get("Authorization") != "Bearer fictional-analytics-token":
+                return httpx.Response(
+                    401,
+                    json={"status": "error", "errors": [{"errorCode": "UDAPI100050", "message": "Invalid token"}]},
+                )
+            path = request.url.path
+            if path == "/v2/market/status/NSE":
+                return httpx.Response(200, json={"status": "success", "data": {"exchange": "NSE", "status": "CLOSED"}})
+            if path == "/v2/instruments/search":
+                return httpx.Response(200, json={"status": "success", "data": [{
+                    "isin": isin, "trading_symbol": symbol, "exchange": "NSE",
+                    "segment": "EQ", "instrument_key": f"NSE_EQ|{isin}",
+                }]})
+            if path.startswith("/v3/historical-candle/"):
+                return httpx.Response(200, json={"status": "success", "data": {"candles": [bar]}})
+            if path == "/v3/market-quote/ltp":
+                return httpx.Response(200, json={"status": "success", "data": {
+                    f"NSE_EQ:{symbol}": {"instrument_token": f"NSE_EQ|{isin}", "last_price": 1218.25, "cp": 1201.0},
+                }})
+            if path == f"/v2/fundamentals/{isin}/key-ratios":
+                return httpx.Response(200, json={"status": "success", "data": [
+                    {"name": "P/E", "company_value": 19.4, "sector_value": 22.1},
+                    {"name": "ROE", "company_value": 18.2, "sector_value": 14.5},
+                ]})
+            if path == f"/v2/fundamentals/{isin}/share-holdings":
+                return httpx.Response(200, json={"status": "success", "data": [
+                    {"category": "Promoter", "history": [{"period": "Q3FY26", "value": 51.2}]},
+                    {"category": "FII", "history": [{"period": "Q3FY26", "value": 21.8}]},
+                ]})
+            if path == "/v2/news":
+                return httpx.Response(200, json={"status": "success", "data": [
+                    {"heading": "Fictional Synth Corp expands capacity", "published_time": "2026-02-10T10:00:00Z"},
+                ]})
+            if path == "/v2/market/fii":
+                return httpx.Response(200, json={"status": "success", "data": {
+                    "NSE_EQ|CASH": [{"date": "2026-02-10", "buy_amount": 9500.0, "sell_amount": 8800.0}],
+                }})
+            if path == "/v2/market/dii":
+                return httpx.Response(200, json={"status": "success", "data": [
+                    {"date": "2026-02-10", "buy_amount": 10200.0, "sell_amount": 9100.0},
+                ]})
+            return httpx.Response(404, json={"status": "error"})
+
+        env = {"RESEARCH_INGEST_URL": self.dsn, "UPSTOX_TOKEN_FILE": "/run/secrets/test-only"}
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(Path, "read_text", return_value="bad-token"), \
+                patch("httpx.Client.send", side_effect=lambda req, **kw: fictional_upstox(req)), \
+                patch("sys.stderr", new_callable=StringIO) as err:
+            with self.assertRaises(SystemExit):
+                main([*base_args, "--confirm-fetch"])
+            self.assertIn("UDAPI100050", err.getvalue())
+
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(Path, "read_text", return_value="fictional-analytics-token"), \
+                patch("httpx.Client.send", side_effect=lambda req, **kw: fictional_upstox(req)), \
+                TemporaryDirectory() as tmp, patch("sys.stdout", new_callable=StringIO) as out:
+            html_path = Path(tmp) / "suite.html"
+            self.assertEqual(main([*base_args, "--confirm-fetch", "--report-html", str(html_path)]), 0)
+            report = json.loads(out.getvalue())
+            html = html_path.read_bytes().decode("utf-8")
+        self.assertEqual(report["authentication"], "verified_oauth2")
+        self.assertEqual(report["market_status"], "CLOSED")
+        self.assertEqual(len(report["endpoints_verified"]), 9)
+        self.assertEqual(report["suite_counts"]["key_ratios"], 2)
+        self.assertEqual(report["suite_counts"]["fii_rows"], 1)
+        self.assertIn("Token authentication verified via Upstox OAuth2", html)
+        self.assertNotIn("fictional-analytics-token", html + out.getvalue())
+
     def test_each_revision_requires_local_and_exact_destination_grants_before_dispatch(self):
         at = datetime(2026, 2, 10, 3, tzinfo=UTC)
         policy = _historical_policy(source_id="fictional-filings", permitted_uses=("paper", "external_model"))
@@ -846,6 +1799,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
         self._approve(policy, docs[1:])
         denied("external_model")
         self._approve(policy, docs[:1], destination=spec.destination)
+        denied("destination", source=replace(policy, permitted_destinations=("local",)), records=docs[:1])
         denied("external_model")
         self._approve(policy, docs[1:], destination=spec.destination, expires=at)
         denied("expired")
@@ -898,8 +1852,14 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
         policy = _historical_policy(permitted_uses=("paper", "external_model"))
         spec = market_json({"source_policy": {**vars(policy), "coverage": policy.coverage.model_dump()},
                             "terms_sha256": self.terms_sha, "macro_releases": [{"provider": "FED_BOARD"}]})
-        env = {"RESEARCH_INGEST_URL": self.dsn, "EMBEDDING_MODEL": "fixture",
-               "EMBEDDING_API_BASE": "https://fixture.invalid", "EMBEDDING_VECTOR_VERSION": "fixture-v1"}
+        env = {
+            "RESEARCH_INGEST_URL": self.dsn,
+            "EMBEDDING_MODEL": "vio/demo",
+            "EMBEDDING_API_BASE": "https://omniroute-runtime:20128/v1",
+            "EMBEDDING_VECTOR_VERSION": "fixture-v1",
+            "OMNIROUTE_EMBEDDING_MODEL": "vio/demo",
+            "EMBEDDING_API_KEY_FILE": "/run/secrets/omniroute_embedding",
+        }
         with TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True), \
                 patch("socket.socket.connect", side_effect=AssertionError("No network")), \
                 patch("agentic_trading_lab.llm_reader.read_secret", side_effect=AssertionError("No credentials")), \
@@ -921,8 +1881,9 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
     def test_macro_csv_needs_approved_read_scope_and_cannot_expand_local_rights(self):
         policy = _historical_policy(source_id="fed-board-h10-h15", permitted_uses=("paper",), expires_at=None)
         day = "2026-02-10"
-        env = {"RESEARCH_INGEST_URL": self.dsn, "EMBEDDING_MODEL": "demo",
-               "EMBEDDING_API_BASE": "https://fixture.invalid", "EMBEDDING_VECTOR_VERSION": "demo-v1"}
+        env = {"RESEARCH_INGEST_URL": self.dsn, "EMBEDDING_MODEL": "vio/demo",
+               "EMBEDDING_API_BASE": "https://omniroute-runtime:20128/v1", "EMBEDDING_VECTOR_VERSION": "demo-v1",
+               "OMNIROUTE_EMBEDDING_MODEL": "vio/demo", "EMBEDDING_API_KEY_FILE": "/run/secrets/omniroute_embedding"}
         with TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True), \
                 patch("socket.socket.connect", side_effect=AssertionError("No network")), \
                 patch("agentic_trading_lab.llm_reader.read_secret", side_effect=AssertionError("No credentials")):
@@ -1016,11 +1977,14 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
         ]
         spec = market_json({"source_policy": manifest, "terms_sha256": self.terms_sha, "macro_releases": rows})
         documents = MacroReleaseCollector(policy).collect_releases(rows).documents
-        adapter = HttpEmbeddingAdapter(api_base="https://fixture.invalid/v1", model_id="demo/model",
-                                       vector_version="demo-v1", dimensions=2, api_key="fixture")
+        adapter = HttpEmbeddingAdapter(api_base="https://omniroute-runtime:20128/v1", model_id="vio/model",
+                                       vector_version="demo-v1", dimensions=2)
         self._approve(policy, documents)
         self._approve(policy, documents[:1], destination=adapter.destination)
-        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"RESEARCH_INGEST_URL": self.dsn}, clear=True), \
+        env = {"RESEARCH_INGEST_URL": self.dsn, "OMNIROUTE_EMBEDDING_MODEL": "vio/model",
+               "EMBEDDING_API_KEY_FILE": "/run/secrets/omniroute_embedding"}
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True), \
+                patch("agentic_trading_lab.llm_reader.read_secret", return_value="fixture"), \
                 patch("socket.socket.connect", side_effect=AssertionError("No network")), \
                 patch.object(HttpEmbeddingAdapter, "from_env", return_value=adapter), \
                 patch.object(httpx.Client, "send") as send:
@@ -1044,7 +2008,7 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             with patch("sys.stdin", StringIO(spec)), patch("sys.stdout", new_callable=StringIO) as out:
                 self.assertEqual(main(command), 0)
             send.assert_called_once()
-            self.assertEqual(str(send.call_args.args[0].url), "https://fixture.invalid/v1/embeddings")
+            self.assertEqual(str(send.call_args.args[0].url), "https://omniroute-runtime:20128/v1/embeddings")
             self.assertEqual(json.loads(out.getvalue())["inserted_embeddings"], 2)
 
     def _run_request(self, session_str: str, batch_id: str) -> ResearchRunRequest:
@@ -1843,6 +2807,103 @@ class Task22And23IngestionPostgresTests(unittest.TestCase):
             macro_q_revs = {e.evidence.revision_id for e in macro_q.excerpts}
             self.assertIn(f"macro-FBIL_USDINR-{sessions[21].isoformat()}-r1", macro_q_revs)
             self.assertIn(f"flow-dii-cash-{sessions[21].isoformat()}-provisional-r1", macro_q_revs)
+
+    def test_wired_bse_upstox_and_macro_normalizers_persist_cutoff_safe_evidence(self) -> None:
+        from agentic_trading_lab.indian_ingestion import (
+            collect_wired_indian_evidence,
+            normalize_bse_announcements,
+            normalize_public_macro_releases,
+            normalize_upstox_company_and_flows,
+        )
+
+        policy = _historical_policy(
+            source_id="wired-indian-suite",
+            batch_id="wired-feb-01",
+            authorization_id="auth-wired-01",
+            permitted_uses=("paper", "replay"),
+        )
+        early = session_cutoff_ist("2026-02-10", "08:15")
+        late = session_cutoff_ist("2026-02-10", "09:10")
+        bse_rows = normalize_bse_announcements(
+            [
+                {
+                    "NEWSID": "99001",
+                    "SCRIP_CD": "500999",
+                    "HEADLINE": "Fictional Synth Corp Q3 Order Intake",
+                    "MORE": "Order intake rose 14% YoY across domestic infrastructure.",
+                    "NEWS_DT": "2026-02-10T08:05:00+05:30",
+                },
+                {
+                    "NEWSID": "99002",
+                    "SCRIP_CD": "500999",
+                    "HEADLINE": "Post-open board update",
+                    "MORE": "Announced after 09:00 IST cutoff.",
+                    "NEWS_DT": "2026-02-10T09:05:00+05:30",
+                },
+            ],
+            received_at=late,
+            issuer_by_scrip={"500999": "INE000F01019"},
+        )
+        # Override first BSE row received_at to pre-cutoff so we verify pre- vs post-cutoff separation
+        bse_rows[0]["received_at"] = early
+
+        upstox_bundle = normalize_upstox_company_and_flows(
+            venue="NSE",
+            issuer_id="INE000F01019",
+            period_end="2025-12-31",
+            published_at=early - timedelta(hours=1),
+            received_at=early,
+            key_ratios=[{"name": "ROE", "company_value": "18.5", "sector_value": "14.2"}],
+            share_holdings=[
+                {"category": "Promoter", "history": [{"period": "Q3FY26", "value": "52.4"}]},
+                {"category": "FII", "history": [{"period": "Q3FY26", "value": "20.1"}]},
+            ],
+            news_items=[{"heading": "Synth Corp Commissions Solar Line", "published_time": "2026-02-10T02:00:00Z"}],
+            fii_rows=[{"date": "2026-02-09", "buy_amount": "9400", "sell_amount": "8700", "segment": "NSE_EQ|CASH"}],
+            dii_rows=[{"date": "2026-02-09", "buy_amount": "10100", "sell_amount": "9300", "segment": "NSE_EQ|CASH"}],
+        )
+        macro_rows = normalize_public_macro_releases(
+            [{
+                "series_id": "RBI_REPO",
+                "observation_date": "2026-02-09",
+                "published_at": "2026-02-09T14:00:00+05:30",
+                "value": "6.25",
+                "unit": "%",
+                "revision": 1,
+            }],
+            provider="RBI_DBIE",
+            received_at=early,
+        )
+
+        docs = collect_wired_indian_evidence(
+            source_policy=policy,
+            bse_announcements=bse_rows,
+            upstox_bundle=upstox_bundle,
+            macro_releases=macro_rows,
+            clock=lambda: late,
+        )
+        self.assertEqual(len(docs), 8)
+        self._approve(policy, docs)
+        receipt = ResearchEvidenceWriter(self.dsn).write(
+            source_policy=policy, terms_sha256=self.terms_sha, documents=docs, at=late,
+        )
+        self.assertEqual(receipt.inserted_documents, 8)
+
+        with psycopg.connect(self.dsn) as conn:
+            req_t = self._run_request("2026-02-10", policy.batch_id)
+            hits_company = _research_passages(
+                conn, req_t, ["INE000F01019"], "Exchange", None, 30, data_class="historical",
+            )
+            hits_global = _research_passages(
+                conn, req_t, ["INE000F01019"], "2026", None, 30, data_class="historical",
+            )
+            revs_t = {r["revision_id"] for r in (*hits_company, *hits_global)}
+            self.assertIn("bse-ann-99001-r1", revs_t)
+            self.assertNotIn("bse-ann-99002-r1", revs_t)  # Post-09:00 IST excluded!
+            self.assertIn("upstox-ratios-ine000f01019-2025-12-31-r1", revs_t)
+            self.assertIn("upstox-sh-ine000f01019-2025-12-31-r1", revs_t)
+            self.assertIn("macro-RBI_REPO-2026-02-09-r1", revs_t)
+
 
 
 if __name__ == "__main__":

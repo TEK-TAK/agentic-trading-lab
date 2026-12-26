@@ -1,0 +1,55 @@
+# External acceptance environment only. Not loaded by the standalone status deployment.
+services:
+  grant:
+    profiles: [owner-fetch]
+    image: agentic-trading-lab-worker:${UPSTOX_WORKER_TAG:?verified worker tag required}
+    pull_policy: never
+    restart: "no"
+    read_only: true
+    user: "999:999"
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,size=64m,nosuid,nodev"]
+    environment:
+      HOME: /tmp
+    volumes:
+      - registry_socket:/var/run/postgresql:ro
+    entrypoint: ["python", "-IB", "-m", "agentic_trading_lab.upstox_status", "grant"]
+    command: ["--help"]
+
+  fetch:
+    profiles: [owner-fetch]
+    image: agentic-trading-lab-worker:${UPSTOX_WORKER_TAG:?verified worker tag required}
+    pull_policy: never
+    restart: "no"
+    read_only: true
+    user: "33:33"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,size=64m,nosuid,nodev"]
+    networks: [approved_egress]
+    environment:
+      HOME: /tmp
+      UPSTOX_HTTPS_PROXY: "${UPSTOX_HTTPS_PROXY:-}"
+      UPSTOX_RELAY_SOCKET: "${UPSTOX_RELAY_SOCKET:-}"
+      UPSTOX_CA_BUNDLE: /etc/ssl/certs/upstox-ca.crt
+      RESEARCH_INGEST_URL: "host=/var/run/postgresql dbname=postgres user=r2p_ingest connect_timeout=3"
+      UPSTOX_TOKEN_FILE: /run/secrets/upstox_analytics
+    volumes:
+      - registry_socket:/var/run/postgresql:ro
+      - reports:/var/tmp
+      - "${UPSTOX_RELAY_DIR:-/tmp}:/run/upstox-relay"
+      - "${UPSTOX_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}:/etc/ssl/certs/upstox-ca.crt:ro"
+      - type: bind
+        source: "${UPSTOX_ANALYTICS_FILE:?individual read-only Analytics Token mount required}"
+        target: /run/secrets/upstox_analytics
+        read_only: true
+        bind: {create_host_path: false}
+    entrypoint: ["python", "-IB", "-m", "agentic_trading_lab.upstox_status", "check"]
+    command: ["--help"]
+
+networks:
+  approved_egress:
+    external: true
+    name: "${UPSTOX_EGRESS_NETWORK:?independently restricted broker network required}"

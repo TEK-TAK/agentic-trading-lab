@@ -9,7 +9,9 @@ from typing import Literal
 import psycopg
 from psycopg.rows import dict_row
 
-from .event_journal import JournalReceipt, JournalWindow, MarketEvent, ReplayScope, append_event, read_window
+from .event_journal import (
+    JournalReceipt, JournalWindow, MarketEvent, ReplayScope, append_event, read_window, select_eligible_event,
+)
 from .market import market_digest
 from .research_contracts import Identifier, Instant, _Record
 from .research_pool import RESEARCH_WORKERS, Database, ResearchBusy, transaction
@@ -167,8 +169,7 @@ class EventQueue:
             if state != "running":
                 raise IdempotencyConflictError("Replay is not running.")
             receipt = append_event(conn, self.scope, event)
-            window = read_window(conn, self.scope, spec.cutoff)
-            selected = _eligible(window, receipt.event_id, receipt.content_hash)
+            selected = select_eligible_event(conn, self.scope, spec.cutoff, receipt.event_id, receipt.content_hash)
             if selected is None:
                 return JournalOnly(receipt)
             work = Work(self.scope, spec, selected)
@@ -210,7 +211,7 @@ class EventQueue:
                 _reserve(conn)
                 return None
             spec = WorkSpec(cutoff=row["cutoff"], kind=row["kind"], rule_version=row["rule_version"])
-            event = _eligible(read_window(conn, self.scope, spec.cutoff), row["event_id"], row["content_hash"])
+            event = select_eligible_event(conn, self.scope, spec.cutoff, row["event_id"], row["content_hash"])
             work = Work(self.scope, spec, event) if event else None
             now = _reserve(conn)
             if now >= row["deadline"]:
@@ -240,8 +241,9 @@ class EventQueue:
             generation, state = self.locked_control(conn)
             if state != "running" or generation != lease.generation:
                 raise IdempotencyConflictError("Superseded replay generation.")
-            window = read_window(conn, self.scope, work.spec.cutoff)
-            event = _eligible(window, work.event.event_id(self.scope), work.event.content_hash)
+            event = select_eligible_event(
+                conn, self.scope, work.spec.cutoff, work.event.event_id(self.scope), work.event.content_hash,
+            )
             conn.execute("SELECT 1 FROM research_v1.event_work WHERE work_id=%s FOR UPDATE", (work.work_id,))
             now = _now(conn)
             error = None

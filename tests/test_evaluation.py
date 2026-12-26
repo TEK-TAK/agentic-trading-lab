@@ -17,6 +17,8 @@ from agentic_trading_lab.market import finalize_market, market_digest, review_de
 from agentic_trading_lab.migration_runner import migrate_research_database
 from agentic_trading_lab.research_contracts import ResearchRunRequest
 from agentic_trading_lab.research_runs import ResearchLog, research_run
+from agentic_trading_lab.market_snapshot import FictionalMarket
+from agentic_trading_lab.specialists import MockReader
 from agentic_trading_lab.retrieval import _research_passages, session_cutoff_ist
 from agentic_trading_lab.simulator import IdempotencyConflictError, ValidationError
 from agentic_trading_lab.skill_scores import score_evidence, score_forecasts
@@ -113,7 +115,8 @@ class TrialStoreTests(unittest.TestCase):
                     market=plan.market, session=day.isoformat(), horizon="next_session",
                     batch_id=f"candidate-market-{day.day}", policy_version="fictional-long-only-v1",
                 )
-                asyncio.run(research_run(request, reader_dsn=self.dsn, checkpoint_dsn=self.dsn))
+                asyncio.run(research_run(request, reader_dsn=self.dsn, checkpoint_dsn=self.dsn,
+                                         port=FictionalMarket(request.session), reader=MockReader()))
                 for step in (i * 2, i * 2 + 1):
                     advance_book(self.dsn, AdvanceRequest(request=request, generation=0, step=step))
         result = evaluate_trial(self.dsn, plan.trial_id)
@@ -189,7 +192,8 @@ class TrialStoreTests(unittest.TestCase):
         request = ResearchRunRequest.model_validate(json.loads(
             Path("fixtures/research-to-paper/five-branch-v2.json").read_text()
         )["request"])
-        asyncio.run(research_run(request, reader_dsn=self.dsn, checkpoint_dsn=self.dsn))
+        asyncio.run(research_run(request, reader_dsn=self.dsn, checkpoint_dsn=self.dsn,
+                                 port=FictionalMarket(request.session), reader=MockReader()))
         step = ResearchLog(self.dsn, request).load()
         good = score_evidence(step)
         self.assertEqual((good["claim_precision"], good["citation_coverage"]), (1, 1))

@@ -139,7 +139,7 @@ export type LearningView = {
   book_tracking: BookTrackingRow[]
 }
 export type Summary = Selection & {
-  data_class: 'fictional'
+  data_class: 'fictional' | 'historical'
   currency: 'INR'
   cutoff: string
   recorded_at: string
@@ -207,7 +207,8 @@ function validHistory(
 }
 
 export function validateSummary(value: unknown, wanted: Selection): asserts value is Summary {
-  if (!record(value) || value.data_class !== 'fictional' || value.currency !== 'INR' ||
+  if (!record(value) || (value.data_class !== 'fictional' && value.data_class !== 'historical') ||
+      value.currency !== 'INR' ||
       value.experiment_id !== wanted.experiment_id || value.book_id !== wanted.book_id ||
       value.run_id !== wanted.run_id || value.as_of !== wanted.as_of ||
       !instant(value.cutoff) || !instant(value.recorded_at) || !instant(value.as_of)) {
@@ -292,7 +293,7 @@ export function validateSummary(value: unknown, wanted: Selection): asserts valu
   if (value.event_research !== undefined && value.event_research !== null) {
     const er = value.event_research
     if (!record(er) || !identifier(er.event_scenario_id) ||
-        er.reader_label !== 'Offline mock reader (fictional)' ||
+        value.data_class !== 'fictional' || er.reader_label !== 'Offline mock reader (fictional)' ||
         er.policy_status !== 'shadow_advisory_only' ||
         typeof er.canonical_decision_id !== 'string' ||
         !instant(er.morning_cutoff) || !count(er.selected_window) ||
@@ -329,9 +330,11 @@ async function get(path: 'runs' | 'summary', scope: Scope | Selection, signal: A
   return response.json()
 }
 
-export async function getRuns(scope: Scope, signal: AbortSignal) {
+export async function getRuns(scope: Scope, signal: AbortSignal, expected: Summary['data_class'] = 'historical') {
+  if (!identifier(scope.experiment_id) || !identifier(scope.book_id)) throw new Error('Invalid book scope.')
   const result = await get('runs', scope, signal)
-  if (!record(result) || result.data_class !== 'fictional' || !Array.isArray(result.runs) ||
+  signal.throwIfAborted()
+  if (!record(result) || result.data_class !== expected || !Array.isArray(result.runs) ||
       scope.experiment_id !== result.experiment_id || scope.book_id !== result.book_id) {
     throw new Error('Unexpected book.')
   }
@@ -339,15 +342,17 @@ export async function getRuns(scope: Scope, signal: AbortSignal) {
     if (!record(run) || !identifier(run.run_id) || !instant(run.cutoff) ||
         !Array.isArray(run.checkpoints) || !run.checkpoints.every(instant)) throw new Error('Invalid checkpoint list.')
     const { run_id, cutoff, checkpoints } = run
-    return checkpoints.map(as_of => ({ ...scope, run_id, cutoff, as_of }))
+    return checkpoints.map(as_of => ({ ...scope, run_id, cutoff, as_of, data_class: expected }))
   })
 }
 
-export async function getSummary(selection: Selection & { cutoff: string }, signal: AbortSignal) {
+export async function getSummary(selection: Selection & { cutoff: string }, signal: AbortSignal,
+                                 expected: Summary['data_class'] = 'historical') {
   const { experiment_id, book_id, run_id, as_of } = selection
   const response = await get('summary', { experiment_id, book_id, run_id, as_of }, signal)
   signal.throwIfAborted()
   validateSummary(response, selection)
+  if (response.data_class !== expected) throw new Error('Unexpected data source.')
   if (response.cutoff !== selection.cutoff) throw new Error('The decision cutoff changed.')
   return response
 }

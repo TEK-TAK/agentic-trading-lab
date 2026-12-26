@@ -1,0 +1,201 @@
+[
+    {
+        "id": "auto-sched",
+        "type": "tab",
+        "label": "05 Autonomous Market Schedule",
+        "info": "Armed-only NSE/BSE weekday triggers (IST): 08:15 pre-open sync, 15m continuous signal & OMS loop, 15:15 intraday square-off, 16:15 settlement & attribution, 20:00 autonomous Champion-Challenger skill arena. Startup is inert (once=false); unarmed missions safely no-op."
+    },
+    {
+        "id": "cron-preopen",
+        "z": "auto-sched",
+        "type": "inject",
+        "name": "08:15 IST Pre-Market Sync",
+        "props": [{"p": "workflow_phase", "v": "pre_market_sync", "vt": "str"}],
+        "repeat": "",
+        "crontab": "15 8 * * 1-5",
+        "once": false,
+        "x": 200,
+        "y": 80,
+        "wires": [["auto-check-armed"]]
+    },
+    {
+        "id": "cron-continuous",
+        "z": "auto-sched",
+        "type": "inject",
+        "name": "09:15-15:14 IST 15m Signal & OMS Loop",
+        "props": [{"p": "workflow_phase", "v": "continuous_signal_loop", "vt": "str"}],
+        "repeat": "",
+        "crontab": "*/15 9-15 * * 1-5",
+        "once": false,
+        "x": 230,
+        "y": 140,
+        "wires": [["auto-check-armed"]]
+    },
+    {
+        "id": "cron-squareoff",
+        "z": "auto-sched",
+        "type": "inject",
+        "name": "15:15 IST Intraday Auto-Square-Off",
+        "props": [{"p": "workflow_phase", "v": "intraday_auto_square_off", "vt": "str"}],
+        "repeat": "",
+        "crontab": "15 15 * * 1-5",
+        "once": false,
+        "x": 220,
+        "y": 200,
+        "wires": [["auto-check-armed"]]
+    },
+    {
+        "id": "cron-settle",
+        "z": "auto-sched",
+        "type": "inject",
+        "name": "16:15 IST Post-Market Settlement & Attribution",
+        "props": [{"p": "workflow_phase", "v": "post_market_settlement", "vt": "str"}],
+        "repeat": "",
+        "crontab": "15 16 * * 1-5",
+        "once": false,
+        "x": 250,
+        "y": 260,
+        "wires": [["auto-check-armed"]]
+    },
+    {
+        "id": "cron-arena",
+        "z": "auto-sched",
+        "type": "inject",
+        "name": "20:00 IST Autonomous Skill Arena & Auto-Promote",
+        "props": [{"p": "workflow_phase", "v": "nightly_skill_arena", "vt": "str"}],
+        "repeat": "",
+        "crontab": "0 20 * * 1-5",
+        "once": false,
+        "x": 250,
+        "y": 320,
+        "wires": [["auto-check-armed"]]
+    },
+    {
+        "id": "auto-check-armed",
+        "z": "auto-sched",
+        "type": "function",
+        "name": "Prepare armed mission pulse",
+        "func": "const fs = global.get('fs');\nlet token = '';\ntry {\n    if (fs && fs.existsSync('/run/market/operator/token')) {\n        token = fs.readFileSync('/run/market/operator/token', 'utf8').trim();\n    }\n} catch (_) {}\nif (!token) {\n    node.status({fill:'yellow', shape:'ring', text:'Inert (no operator token)'});\n    return null;\n}\nmsg.method = 'GET';\nmsg.url = 'http://api:8000/market/v2/missions';\nmsg.headers = {'authorization': 'Bearer ' + token, 'accept': 'application/json'};\nmsg._opToken = token;\nreturn msg;",
+        "outputs": 1,
+        "x": 560,
+        "y": 200,
+        "wires": [["auto-fetch-missions"]]
+    },
+    {
+        "id": "auto-fetch-missions",
+        "z": "auto-sched",
+        "type": "http request",
+        "name": "Query active missions",
+        "method": "use",
+        "url": "",
+        "ret": "obj",
+        "senderr": false,
+        "x": 800,
+        "y": 200,
+        "wires": [["auto-dispatch-armed"]]
+    },
+    {
+        "id": "auto-dispatch-armed",
+        "z": "auto-sched",
+        "type": "function",
+        "name": "Dispatch only if armed",
+        "func": "if (msg.statusCode !== 200 || !msg.payload) {\n    node.status({fill:'yellow', shape:'ring', text:'No active mission'});\n    return null;\n}\nconst items = Array.isArray(msg.payload.missions) ? msg.payload.missions : (msg.payload.mission_id ? [msg.payload] : []);\nconst armed = items.filter(m => m && m.lifecycle_state === 'armed');\nif (!armed.length) {\n    node.status({fill:'grey', shape:'ring', text:'Standby (unarmed)'});\n    return null;\n}\nconst out = armed.map(m => ({\n    method: 'POST',\n    url: 'http://api:8000/market/v2/missions',\n    headers: {'authorization': 'Bearer ' + msg._opToken, 'content-type': 'application/json'},\n    payload: {\n        action: 'refresh_session',\n        mission_id: m.mission_id,\n        expected_generation: m.generation\n    }\n}));\nnode.status({fill:'green', shape:'dot', text: msg.workflow_phase + ' (' + out.length + ')'});\nreturn [out];",
+        "outputs": 1,
+        "x": 1030,
+        "y": 200,
+        "wires": [["auto-post-refresh"]]
+    },
+    {
+        "id": "auto-post-refresh",
+        "z": "auto-sched",
+        "type": "http request",
+        "name": "Execute workflow cycle",
+        "method": "use",
+        "url": "",
+        "ret": "txt",
+        "senderr": false,
+        "x": 1270,
+        "y": 200,
+        "wires": [[]]
+    },
+    {
+        "id": "v2", "type": "tab", "label": "01 Mission control",
+        "info": "Session observations and operator commands go to the worker."
+    },
+    {
+        "id": "research", "type": "tab", "label": "02 Research and replay",
+        "info": "Source inventory, acquisition preview, event research and run controls."
+    },
+    {
+        "id": "portfolio", "type": "tab", "label": "03 Portfolio",
+        "info": "Dashboard reads and operator-only execution controls."
+    },
+    {
+        "id": "transport", "type": "tab", "label": "04 Private API and recovery",
+        "info": "One fixed destination preserving status codes and auth boundaries."
+    },
+    {
+        "id": "missions-get", "z": "v2", "type": "http in", "name": "Read mission state",
+        "method": "get", "url": "/market/v2/missions", "x": 180, "y": 100, "wires": [["commands-in-direct"]]
+    },
+    {
+        "id": "mission-post", "z": "v2", "type": "http in", "name": "Mission command",
+        "method": "post", "url": "/market/v2/missions", "x": 170, "y": 160, "wires": [["commands-in-direct"]]
+    },
+    {
+        "id": "read", "z": "research", "type": "http in", "name": "Read committed status",
+        "method": "get", "url": "/market/v2/status", "x": 170, "y": 60, "wires": [["commands-in-direct"]]
+    },
+    {
+        "id": "sources", "z": "research", "type": "http in", "name": "Registered source inventory",
+        "method": "get", "url": "/market/v2/sources", "x": 160, "y": 120, "wires": [["commands-in-direct"]]
+    },
+    {
+        "id": "virtual-port-get", "z": "portfolio", "type": "http in", "name": "Read virtual portfolio & blotter",
+        "method": "get", "url": "/market/v2/virtual-portfolio", "x": 170, "y": 230, "wires": [["commands-in-direct"]]
+    },
+    {
+        "id": "market-search-get", "z": "research", "type": "http in", "name": "Universal NSE/BSE/MCX Search",
+        "method": "get", "url": "/market/v2/search", "x": 170, "y": 180, "wires": [["commands-in-direct"]]
+    },
+    {
+        "id": "market-chart-get", "z": "research", "type": "http in", "name": "Live Multi-TF Candlestick Chart",
+        "method": "get", "url": "/market/v2/chart", "x": 170, "y": 240, "wires": [["commands-in-direct"]]
+    },
+    {
+        "id": "market-analyze-post", "z": "research", "type": "http in", "name": "On-Demand Instrument AI Analysis",
+        "method": "post", "url": "/market/v2/analyze-instrument", "x": 180, "y": 300, "wires": [["commands-in-direct"]]
+    },
+    {
+        "id": "investor-runs", "z": "portfolio", "type": "http in", "name": "Book selector",
+        "method": "get", "url": "/market/v2/investor/runs", "x": 170, "y": 80, "wires": [["investor"]]
+    },
+    {
+        "id": "investor-summary", "z": "portfolio", "type": "http in", "name": "Saved investor summary",
+        "method": "get", "url": "/market/v2/investor/summary", "x": 170, "y": 160, "wires": [["investor"]]
+    },
+    {
+        "id": "investor", "z": "transport", "type": "function", "name": "Fixed viewer GETs only",
+        "func": "const req = msg.req;\nconst runs = req.path === '/market/v2/investor/runs';\nconst keys = runs ? ['experiment_id','book_id'] : ['experiment_id','book_id','run_id','as_of'];\nif (req.method !== 'GET' || (!runs && req.path !== '/market/v2/investor/summary') || Object.keys(req.query).length !== keys.length || keys.some(k => typeof req.query[k] !== 'string')) {\n    msg.statusCode = 422;\n    msg.payload = {detail:'Invalid dashboard selection'};\n    return [null, msg];\n}\nmsg.method = 'GET';\nmsg.url = 'http://api:8000/market/v2/investor/' + (runs ? 'runs' : 'summary') + '?' + keys.map(k => k + '=' + encodeURIComponent(req.query[k])).join('&');\nmsg.headers = {};\nif (req.headers.authorization) msg.headers.authorization = req.headers.authorization;\nmsg.followRedirects = false;\ndelete msg.payload;\nreturn [msg, null];",
+        "outputs": 2, "x": 380, "y": 180, "wires": [["relay"], ["finish"]]
+    },
+    {
+        "id": "commands-in-direct", "z": "transport", "type": "function", "name": "Fixed destination and allowlist",
+        "func": "const req = msg.req;\nconst get = req.method === 'GET';\nconst allowed = get ? ['status', 'sources', 'missions', 'leads', 'virtual-portfolio', 'search', 'chart'] : ['missions', 'missions/assisted', 'leads', 'analyze-instrument', 'start', 'advance', 'pause', 'resume', 'cancel', 'tracking-retry'];\nconst action = allowed.find(name => req.path === '/market/v2/' + name);\nif (!action || (!get && req.method !== 'POST')) {\n    msg.statusCode = 404;\n    msg.payload = {detail:'Unknown command'};\n    return [null, msg];\n}\nmsg.method = get ? 'GET' : 'POST';\nmsg.url = 'http://api:8000/market/v2/' + action;\nconst qs = Object.entries(req.query || {}).map(([k,v]) => k + '=' + encodeURIComponent(String(v))).join('&');\nif (get && qs) msg.url += '?' + qs;\nif (get) delete msg.payload;\nmsg.headers = {'content-type':'application/json'};\nif (req.headers.authorization) msg.headers.authorization = req.headers.authorization;\nmsg.followRedirects = false;\nreturn [msg, null];",
+        "outputs": 2, "x": 380, "y": 80, "wires": [["relay"], ["finish"]]
+    },
+    {
+        "id": "relay", "z": "transport", "type": "http request", "name": "Private API",
+        "method": "use", "url": "", "ret": "txt", "senderr": false,
+        "x": 650, "y": 120, "wires": [["finish"]]
+    },
+    {
+        "id": "finish", "z": "transport", "type": "function", "name": "Keep API response status",
+        "func": "if (msg.error || !Number.isInteger(msg.statusCode)) {\n    msg.statusCode = 502;\n    msg.payload = {detail:'Private API unavailable'};\n}\nmsg.headers = {'content-type':'application/json', 'x-market-flow':msg._msgid, 'cache-control':'no-store'};\nreturn msg;",
+        "x": 890, "y": 120, "wires": [["response"]]
+    },
+    {
+        "id": "response", "z": "transport", "type": "http response", "name": "Reply",
+        "x": 1110, "y": 120, "wires": []
+    }
+]

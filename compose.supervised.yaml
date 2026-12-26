@@ -51,6 +51,8 @@ services:
       research-db: {condition: service_healthy}
     environment:
       MARKET_MEMORY: supervised
+      MARKET_DATA_MODE: "${MARKET_DATA_MODE:-}"
+      MARKET_READER: "${MARKET_READER:-}"
       RESEARCH_DB_URL: !reset null
       RESEARCH_V2_CHECKPOINT_URL: "dbname=postgres user=r2p_checkpoint host=/var/run/postgresql connect_timeout=3"
       RESEARCH_V2_READER_URL: "dbname=postgres user=r2p_reader host=/var/run/postgresql connect_timeout=3"
@@ -75,6 +77,7 @@ services:
     user: "33:33"
     environment:
       MARKET_MEMORY: supervised
+      MARKET_DATA_MODE: "${MARKET_DATA_MODE:-}"
       MARKET_REPLAY: "${R2P_REPLAY:-off}"
       MARKET_TOKEN_FILE: /run/market/operator/operator_token
     volumes: !override ["operator_auth:/run/market/operator:ro"]
@@ -85,6 +88,7 @@ services:
     user: "33:33"
     environment:
       MARKET_MEMORY: supervised-viewer
+      MARKET_DATA_MODE: "${MARKET_DATA_MODE:-}"
       MARKET_TOKEN_FILE: /run/market/viewer/viewer_token
     volumes: !override ["viewer_auth:/run/market/viewer:ro"]
     ports: !override ["127.0.0.1:${R2P_VIEWER_PORT:-18505}:8501"]

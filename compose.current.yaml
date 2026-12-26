@@ -1,0 +1,130 @@
+# Private research core only. Never initialize or migrate a database on startup.
+name: lab-current-research
+
+x-private: &private
+  init: true
+  pull_policy: never
+  restart: "no"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=96m"]
+
+x-check: &check
+  interval: 10s
+  timeout: 5s
+  start_period: 30s
+  start_interval: 2s
+  retries: 5
+
+x-auth: &auth
+  driver: local
+  driver_opts:
+    type: tmpfs
+    device: tmpfs
+    o: "size=64k,uid=33,gid=33,mode=0700,nosuid,nodev,noexec"
+
+services:
+  research-db:
+    <<: *private
+    image: pgvector/pgvector:1.0.0-pg17-bookworm
+    user: postgres
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        test -s "$$PGDATA/PG_VERSION" || { echo 'Missing initialized research database.' >&2; exit 1; }
+        exec postgres -c cluster_name=lab-current-research -c listen_addresses='' -k /var/run/postgresql \
+          -c hba_file=/etc/supervised-hba.conf -c ident_file=/etc/supervised-ident.conf
+    volumes:
+      - research_data:/var/lib/postgresql/data
+      - research_socket:/var/run/postgresql
+      - ./scripts/supervised-hba.conf:/etc/supervised-hba.conf:ro
+      - ./scripts/supervised-ident.conf:/etc/supervised-ident.conf:ro
+    healthcheck:
+      <<: *check
+      test: ["CMD", "pg_isready", "-h", "/var/run/postgresql", "-U", "postgres", "-d", "postgres"]
+
+  api:
+    <<: *private
+    image: "agentic-trading-lab-worker:${R2P_TAG:?explicit local worker tag required}"
+    user: "33:33"
+    depends_on:
+      research-db: {condition: service_healthy}
+    networks: [workflow]
+    entrypoint: ["python", "-IB", "-m", "uvicorn"]
+    command: ["agentic_trading_lab.connected_market:start_private_api", "--factory", "--host=0.0.0.0", "--port=8000", "--workers=1", "--no-access-log"]
+    environment:
+      HOME: /tmp
+      MARKET_MEMORY: supervised
+      MARKET_REPLAY: "off"
+      MARKET_DATA_MODE: current-research
+      MARKET_READER: live_llm
+      CURRENT_RESEARCH_JSON: "${CURRENT_RESEARCH_JSON:?server-owned mission and feed scope required}"
+      RESEARCH_V2_CHECKPOINT_URL: "dbname=postgres user=r2p_checkpoint host=/var/run/postgresql connect_timeout=3"
+      RESEARCH_V2_READER_URL: "dbname=postgres user=r2p_reader host=/var/run/postgresql connect_timeout=3"
+      READER_API_BASE: https://omniroute-runtime:20128/v1
+      READER_ROUTE_CLASS: omniroute
+      READER_API_KEY_FILE: /run/secrets/omniroute_reader
+      READER_MODEL: "${READER_MODEL:?approved fast model ID required}"
+      READER_DEEP_MODEL: "${READER_DEEP_MODEL:?approved critic model ID required}"
+      OMNIROUTE_READER_MODEL: "${OMNIROUTE_READER_MODEL:?independently approved fast model ID required}"
+      OMNIROUTE_DEEP_MODEL: "${OMNIROUTE_DEEP_MODEL:?independently approved critic model ID required}"
+      OMNIROUTE_SHARED_MODEL: "${OMNIROUTE_SHARED_MODEL:-}"
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      LANGSMITH_TRACING: "false"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    volumes:
+      - research_socket:/var/run/postgresql:ro
+      - operator_auth:/run/market/operator
+      - viewer_auth:/run/market/viewer
+    healthcheck:
+      <<: *check
+      test:
+        - CMD
+        - python
+        - -IB
+        - -c
+        - |
+          import http.client, json
+          c = http.client.HTTPConnection("127.0.0.1", 8000, timeout=3)
+          c.request("GET", "/health")
+          r = c.getresponse()
+          data = json.load(r)
+          raise SystemExit(0 if r.status == 200 and data.get("mode") == "current-research" and data.get("status") == "alive" and data.get("live_orders_enabled") is False else 1)
+
+  node-red:
+    <<: *private
+    image: nodered/node-red:5.0.11-24
+    user: "33:33"
+    depends_on:
+      api: {condition: service_healthy}
+    networks: [workflow]
+    entrypoint: ["node", "node_modules/node-red/red.js"]
+    command: ["--no-telemetry", "--userDir", "/tmp/data", "--settings", "/opt/market/settings.js"]
+    environment:
+      HOME: /tmp
+    volumes:
+      - ./node-red/supervised-settings.js:/opt/market/settings.js:ro
+      - ./node-red/supervised-flow.json:/opt/market/supervised-flow.json:ro
+    healthcheck:
+      <<: *check
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:1880/market/v2/status',{redirect:'error'}).then(r=>process.exit(r.status===401?0:1))"]
+
+networks:
+  workflow:
+    internal: true
+
+volumes:
+  research_data:
+    external: true
+    name: lab-current-research-data
+  research_socket:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=999,gid=999,mode=0755,nosuid,nodev,noexec"
+  operator_auth: *auth
+  viewer_auth: *auth

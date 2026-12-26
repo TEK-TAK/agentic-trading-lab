@@ -7,6 +7,7 @@ import re
 
 import psycopg
 
+from .llm_reader import runtime_route_ready
 from .market import market_digest, market_json
 from .market_snapshot import FictionalMarket, read_snapshot
 from .portfolio import CLOCK
@@ -18,6 +19,7 @@ from .research_pool import Database, transaction
 from .research_runs import ResearchLog, book_policy, read_control
 from .simulator import IdempotencyConflictError
 from .supervised_book import _history
+from .supervised_metrics import MODEL_USAGE
 from .supervised_research import ResearchStep
 
 
@@ -61,6 +63,8 @@ def research_summary(step: ResearchStep) -> dict:
                         "venue": c.candidate.chosen_venue} for c in screen.ranked],
         "exclusions": [{"code": c.candidate.security.code, "reasons": c.reasons} for c in screen.excluded],
         "findings": findings,
+        **({"reader_plan": step.reader_plan.model_dump(mode="json")} if step.reader_plan else {}),
+        **({"deep_review": step.deep_review.model_dump(mode="json")} if step.deep_review else {}),
         "warnings": step.warnings, "reason": step.blocked_reason,
     }
 
@@ -147,16 +151,19 @@ def run_status(dsn: Database, run_id: str | None) -> dict | None:
     data_class = step.context.run.manifest.data_class if step else "fictional"
     reader_mode = (
         "live_llm"
-        if step and any(f.model_audit is not None and f.model_audit.reader_mode == "live_llm" for f in step.attempts)
+        if step and (step.reader_plan or any(f.model_audit is not None and f.model_audit.reader_mode == "live_llm"
+                                             for f in step.attempts))
         else "mock"
     )
     evaluation = "historical paper" if data_class == "historical" else "engineering only"
-    ready = bool(step and (step.estimates or step.stage == "blocked"))
+    ready = bool(step and (step.complete or step.stage == "blocked"))
     book_info = {
         "history": [_public_step(item) for item in history],
         "next_step": len(history) if len(history) < len(CLOCK) else None,
     }
     connected_summary = None
+    if log.saved_purpose == "research_only":
+        book_info = {"history": [], "next_step": None}
     if connected_link is not None:
         latest_window = max((w for w, _, _ in connected_stages), default=0)
         win_stages = [s for w, s, _ in connected_stages if w == latest_window]
@@ -204,7 +211,7 @@ def verified_export(
             WHERE d.experiment_id=%s AND d.book_id=%s AND d.run_id=%s ORDER BY r.review_id
         """, log.key).fetchall()
     step = log.restore(row)
-    if not step or not (step.estimates or step.stage == "blocked"):
+    if not step or not (step.complete or step.stage == "blocked"):
         raise IdempotencyConflictError("Research has not completed.")
     run = step.context.run
     if packets != {p.digest(): p.model_dump(mode="json") for p in step.attempts}:
@@ -216,12 +223,14 @@ def verified_export(
     data_class = run.manifest.data_class
     reader_mode = (
         "live_llm"
-        if any(p.model_audit is not None and p.model_audit.reader_mode == "live_llm" for p in step.attempts)
+        if step.reader_plan or any(p.model_audit is not None and p.model_audit.reader_mode == "live_llm"
+                                   for p in step.attempts)
         else "mock"
     )
     if data_class == "fictional":
         port = market_port if market_port is not None else FictionalMarket(request.session)
         snapshot = read_snapshot(request, port, at=run.manifest.retrieved_at,
+                                 purpose="research_only" if log.saved_purpose == "research_only" else "paper_book",
                                  policy=book_policy(request.policy_version), readiness=run.manifest.readiness)
         verified = freeze_research(request, snapshot, reader_dsn, query="fuel currency exchange flow",
                                    vector=(1.0, 0.0, 0.0), vector_version=vector_version)
@@ -259,6 +268,10 @@ def verified_export(
         lines.append(f"- Authorization: `{run.manifest.authorization_id}`")
     for decision_id, _, review_id, _ in decisions:
         lines.append(f"- Decision: `{decision_id}`; review: `{review_id or 'pending'}`")
+    if step.deep_review:
+        review = step.deep_review
+        lines.append(f"- Deep critique: {review.outcome}; requested `{review.requested_model}`; "
+                     f"reported `{review.audit.model_id}` (upstream unverified)")
     lines.extend(("", "## Original source references", ""))
     for packet in step.attempts:
         lines.append(f"### {packet.subject} / {packet.role} / attempt {packet.attempt}")
@@ -314,13 +327,11 @@ def system_readiness(dsn: Database, *, clock: Callable[[], datetime] = lambda: d
                 "SELECT vector_version, dimensions, provider_mode FROM research_v1.vector_models ORDER BY vector_version"
             ).fetchall()
         ]
-        llm_row = conn.execute("""
-            SELECT count(*),
-                   COALESCE(round(avg((packet->'model_audit'->>'latency_ms')::numeric))::int, 0),
-                   COALESCE(sum((packet->'model_audit'->>'input_tokens')::bigint
-                              + (packet->'model_audit'->>'output_tokens')::bigint), 0)
-            FROM research_v1.research_packets
-            WHERE packet->'model_audit'->>'reader_mode' = 'live_llm'
+        llm_row = conn.execute(f"""
+            SELECT count(*) FILTER (WHERE audit->>'tier' IS DISTINCT FROM 'deep'),
+                   COALESCE(round(avg((audit->>'latency_ms')::numeric))::int, 0),
+                   COALESCE(sum((audit->>'input_tokens')::bigint + (audit->>'output_tokens')::bigint), 0)
+            FROM ({MODEL_USAGE}) usage_rows
         """).fetchone()
         exp_confirmed, = conn.execute(
             "SELECT count(*) FROM research_v1.export_receipts WHERE status = 'confirmed'"
@@ -332,9 +343,11 @@ def system_readiness(dsn: Database, *, clock: Callable[[], datetime] = lambda: d
             WHERE COALESCE(r.status, 'pending') <> 'confirmed'
         """).fetchone()
 
-    reader_mode = _configuration_label("MARKET_READER", "mock")
+    reader_mode = _configuration_label("MARKET_READER", "unconfigured")
+    mock = reader_mode == "mock"
     live = reader_mode == "live_llm"
-    embedding = bool(os.getenv("EMBEDDING_MODEL", "").strip())
+    reader_ready = live and runtime_route_ready("READER")
+    embedding = runtime_route_ready("EMBEDDING")
     upstox = bool(os.getenv("UPSTOX_TOKEN_FILE", "").strip())
 
     return {
@@ -345,21 +358,25 @@ def system_readiness(dsn: Database, *, clock: Callable[[], datetime] = lambda: d
             "version": RUST_ACCEL_VERSION or "python-fallback",
         },
         "reader_socket": {
-            **_configuration_status(live, "No verified reader response." if live else "Live reader not selected."),
+            **_configuration_status(reader_ready,
+                                    "Runtime OmniRoute configuration only; no verified response."
+                                    if reader_ready else "No approved runtime reader route."),
             "mode": reader_mode,
-            "route_class": _configuration_label("READER_ROUTE_CLASS", "omniroute") if live else "in_process",
-            "model": _configuration_label("READER_MODEL", "unspecified") if live else "MockReader",
-            "prompt_version": _configuration_label("READER_PROMPT_VERSION", "r2p-specialist-v1") if live else "mock-v1",
+            "route_class": _configuration_label("READER_ROUTE_CLASS", "omniroute") if live else "in_process" if mock else None,
+            "model": _configuration_label("READER_MODEL", "unspecified") if live else "MockReader" if mock else None,
+            "deep_model": _configuration_label("READER_DEEP_MODEL", "unspecified") if live else None,
+            "prompt_version": _configuration_label("READER_PROMPT_VERSION", "r2p-specialist-v1") if live else "mock-v1" if mock else None,
             "live_packets": int(llm_row[0]),
             "avg_latency_ms": int(llm_row[1]),
             "total_tokens": int(llm_row[2]),
         },
         "embedding_socket": {
-            **_configuration_status(embedding, "No verified embedding response." if embedding
-                                    else "No embedding model configured."),
+            **_configuration_status(embedding,
+                                    "Runtime OmniRoute configuration only; no verified response."
+                                    if embedding else "No approved embedding route."),
             "model": _configuration_label("EMBEDDING_MODEL", "d1-synthetic-v1"),
             "vector_version": _configuration_label("EMBEDDING_VECTOR_VERSION", "unspecified")
-                              if embedding else "d1-synthetic-v1",
+                              if os.getenv("EMBEDDING_MODEL", "").strip() else "d1-synthetic-v1",
             "registered_models": vector_models,
         },
         "market_socket": {

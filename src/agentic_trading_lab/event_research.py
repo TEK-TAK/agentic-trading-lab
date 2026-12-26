@@ -16,17 +16,18 @@ from .advisory_findings import (
     AdvisoryAssessment,
     append_advisory_assessment_in,
     build_advisory_assessment,
+    build_disclosure_assessment,
     build_neutral_advisory_assessment,
     read_advisory_assessments,
 )
 from .event_journal import JournalWindow, MarketEvent, ReplayScope, append_event, read_window
 from .event_queue import EventQueue, JournalOnly, Work, WorkSpec
 from .event_scenarios import CONNECTED_CUTOFFS, EVENT_SCENARIOS, OIL_SCENARIO_ID, EventScenarioSpec
-from .evidence_records import Economic, EvidenceWindow, FictionalEvidence
+from .evidence_records import Economic, EvidenceWindow, FictionalEvidence, Filing
 from .exposure_graph import EventShock, ExposureReport, HeldPosition, RelationshipPack, explain_event_exposure
 from .fundamental_features import FundamentalMacroPack
 from .llm_reader import LiveLLMReader
-from .market import market_digest, market_json
+from .market import Fact, market_digest, market_json
 from .market_records import research_fixture_dir
 from .market_snapshot import FictionalMarket, MarketSnapshot, MarketSnapshotPort, read_snapshot
 from .readiness import scenario_checks
@@ -53,6 +54,35 @@ class OilComparison:
     shock: EventShock | None
 
 
+@dataclass(frozen=True)
+class FilingObservation:
+    snapshot_id: str
+    observation: MarketEvent
+    fact: Fact
+    reference: None = None
+    change_pct: None = None
+    shock: None = None
+
+
+def derive_event(window: JournalWindow, scenario_id: str) -> OilComparison | FilingObservation:
+    spec = EVENT_SCENARIOS.get(scenario_id)
+    if spec is None or spec.reference is not None:
+        return derive_oil_shock(window, scenario_id)
+    first = spec.releases[0]
+    selected = [row for group in window.evidence.reports for row in group
+                if row.source_id == first.delivery.source_id and row.event_id == first.delivery.event_id]
+    if window.quarantined or len(selected) != 1 or not isinstance(selected[0].data, Filing):
+        raise ValidationError("Missing or disputed filing.")
+    row = selected[0]
+    event = next((item for item in window.history if item.payload == row), None)
+    if (event is None or event.subject != first.subject or row.available_from >= window.cutoff
+            or row.revision > len(spec.releases)
+            or event.content_hash != spec.releases[row.revision - 1].content_hash):
+        raise ValidationError("Invalid disclosure revision.")
+    fact, = EvidenceWindow(window.cutoff, ((row,),), (), ()).publications
+    return FilingObservation(window.snapshot_id, event, fact)
+
+
 def _oil_point(window: JournalWindow, expected: MarketEvent) -> tuple[MarketEvent, Decimal]:
     source = expected.delivery.source_id
     key = expected.delivery.event_id
@@ -74,7 +104,7 @@ def _oil_point(window: JournalWindow, expected: MarketEvent) -> tuple[MarketEven
 def derive_oil_shock(window: JournalWindow, scenario_id: str = OIL_SCENARIO_ID) -> OilComparison:
     """Compare the current release to the registered base, never to the prior revision."""
     spec = EVENT_SCENARIOS.get(scenario_id)
-    if spec is None:
+    if spec is None or spec.reference is None:
         raise ValidationError(f"Unknown connected event scenario: {scenario_id}.")
     reference, base = _oil_point(window, spec.reference)
     observation, current = _oil_point(window, spec.releases[0])
@@ -513,7 +543,9 @@ def register_connected_run_in(
             raise IdempotencyConflictError("Run ID is already bound to an ordinary research run.")
         if req.window != 0:
             raise IdempotencyConflictError("Connected event research must start at window 0.")
-        ResearchLog("in-transaction", req.request).reserve_in(conn, port=port)
+        log = ResearchLog("in-transaction", req.request, purpose="research_only")
+        source = port if port is not None else FictionalMarket(req.request.session)
+        log.reserve_in(conn, port=source, connected=True)
         link = ConnectedRunLink.from_request(req)
         try:
             conn.execute(
@@ -605,8 +637,8 @@ class ConnectedQueueReport(_Record):
     scenario_id: Identifier
     window: int = Field(ge=0, lt=3)
     journal_snapshot_id: Digest
-    reference_event_id: Digest
-    reference_hash: Digest
+    reference_event_id: Digest | None
+    reference_hash: Digest | None
     event_id: Digest
     content_hash: Digest
     revision: int = Field(ge=1)
@@ -614,8 +646,8 @@ class ConnectedQueueReport(_Record):
     published_at: Instant
     received_at: Instant
     available_from: Instant
-    change_pct: Decimal
-    direction: Literal["up", "down", "flat"]
+    change_pct: Decimal | None
+    direction: Literal["up", "down", "flat", "disclosure"]
 
 
 @dataclass(frozen=True)
@@ -623,13 +655,31 @@ class ConnectedJournalStageResult:
     link: ConnectedRunLink
     receipt: ConnectedStageReceipt
     status: Literal["published", "reused", "blocked"]
-    comparison: OilComparison | None
+    comparison: OilComparison | FilingObservation | None
     queue_report: ConnectedQueueReport | None
 
 
 def _read_window_ro(reader_dsn: Database, scope: ReplayScope, cutoff: datetime) -> JournalWindow:
     with transaction(reader_dsn, read_only=True) as conn:
         return read_window(conn, scope, cutoff)
+
+
+def _filing_advisory(
+    req: EventResearchRequest, observation: FilingObservation, snapshot: MarketSnapshot,
+    step: ResearchStep, config_version: str, prior: AdvisoryAssessment | None = None,
+) -> AdvisoryAssessment:
+    event = observation.observation
+    fact = observation.fact
+    citation = f"{fact.document}-R{fact.revision}"
+    security = next((c.security for c in snapshot.research_candidates
+                     if c.security.code in event.affected_ids), None)
+    if security is None:
+        raise ValidationError("Missing disclosure issuer in the frozen snapshot.")
+    return build_disclosure_assessment(
+        step.context.run, event=event, security=security,
+        cutoff=req.cutoff, journal_snapshot_id=observation.snapshot_id,
+        event_id=event.event_id(req.replay_scope), citation=citation, config_version=config_version, prior=prior,
+    )
 
 
 def _iter_leaf_exceptions(exc: BaseException) -> tuple[BaseException, ...]:
@@ -647,13 +697,14 @@ async def process_connected_journal_window(
     checkpoint_dsn: Database,
     ingest_dsn: Database,
     reader_dsn: Database,
+    port: MarketSnapshotPort | None = None,
     expected_generation: int | None = None,
     before_stage_commit: Callable[[], None] | None = None,
     on_analyze: Callable[[Work], None] | None = None,
 ) -> ConnectedJournalStageResult:
     existing_jp: ConnectedStageReceipt | None = None
     with transaction(checkpoint_dsn) as conn:
-        link, _, _ = register_connected_run_in(conn, req)
+        link, _, _ = register_connected_run_in(conn, req, port=port)
         _, receipts = read_connected_receipts_in(
             conn,
             experiment_id=req.request.experiment_id,
@@ -686,7 +737,7 @@ async def process_connected_journal_window(
         if window.snapshot_id != existing_jp.journal_snapshot_id or window.quarantined:
             raise IdempotencyConflictError("Connected journal window changed after publication.")
         try:
-            comp = derive_oil_shock(window, req.event_scenario_id)
+            comp = derive_event(window, req.event_scenario_id)
         except ValidationError as exc:
             raise IdempotencyConflictError("Connected journal window changed after publication.") from exc
         prog = EventQueue(reader_dsn, req.replay_scope).status(existing_jp.work_id)
@@ -737,7 +788,7 @@ async def process_connected_journal_window(
         )
 
     with transaction(ingest_dsn) as iconn:
-        ref_rcpt = append_event(iconn, scope, spec.reference)
+        ref_rcpt = append_event(iconn, scope, spec.reference) if spec.reference is not None else None
         for idx in range(req.window):
             append_event(iconn, scope, spec.releases[idx])
         target_event = spec.releases[req.window]
@@ -748,10 +799,10 @@ async def process_connected_journal_window(
                 raise IdempotencyConflictError("Unexpected early connected release eligibility.")
         admitted_window = read_window(iconn, scope, req.cutoff)
 
-    if ref_rcpt.status == "conflict" or admitted_window.quarantined or isinstance(job, JournalOnly):
+    if (ref_rcpt and ref_rcpt.status == "conflict") or admitted_window.quarantined or isinstance(job, JournalOnly):
         return _record_blocked("Disputed, quarantined or unavailable journal evidence.")
     try:
-        derive_oil_shock(admitted_window, req.event_scenario_id)
+        derive_event(admitted_window, req.event_scenario_id)
     except ValidationError as exc:
         return _record_blocked(str(exc))
 
@@ -761,21 +812,22 @@ async def process_connected_journal_window(
         w = await asyncio.to_thread(_read_window_ro, reader_dsn, scope, req.cutoff)
         if w.quarantined:
             raise ValidationError("Quarantined journal evidence during analysis.")
-        comp = derive_oil_shock(w, req.event_scenario_id)
+        comp = derive_event(w, req.event_scenario_id)
         if (
             comp.observation.event_id(scope) != work.event.event_id(scope)
             or comp.observation.content_hash != work.event.content_hash
         ):
-            raise IdempotencyConflictError("Eligible oil observation changed during analysis.")
-        direction: Literal["up", "down", "flat"] = (
+            raise IdempotencyConflictError("Eligible observation changed during analysis.")
+        direction: Literal["up", "down", "flat", "disclosure"] = (
+            "disclosure" if comp.change_pct is None else
             "flat" if comp.change_pct == 0 else ("up" if comp.change_pct > 0 else "down")
         )
         rep = ConnectedQueueReport(
             scenario_id=req.event_scenario_id,
             window=req.window,
             journal_snapshot_id=comp.snapshot_id,
-            reference_event_id=comp.reference.event_id(scope),
-            reference_hash=comp.reference.content_hash,
+            reference_event_id=comp.reference.event_id(scope) if comp.reference else None,
+            reference_hash=comp.reference.content_hash if comp.reference else None,
             event_id=comp.observation.event_id(scope),
             content_hash=comp.observation.content_hash,
             revision=comp.observation.delivery.revision,
@@ -816,7 +868,7 @@ async def process_connected_journal_window(
     if final_window.quarantined:
         return _record_blocked("Quarantined journal evidence after queue processing.")
     try:
-        comp = derive_oil_shock(final_window, req.event_scenario_id)
+        comp = derive_event(final_window, req.event_scenario_id)
     except ValidationError as exc:
         return _record_blocked(str(exc))
 
@@ -963,7 +1015,7 @@ class ConnectedSupervisionResult:
             self.blocked_receipt is None
             and self.step is not None
             and self.step.stage == "challenged"
-            and bool(self.step.estimates)
+            and self.step.complete
         )
 
 
@@ -990,6 +1042,7 @@ async def supervise_connected_research(
 
     j_res = await process_connected_journal_window(
         req,
+        port=port,
         checkpoint_dsn=checkpoint_dsn,
         ingest_dsn=ingest_dsn,
         reader_dsn=reader_dsn,
@@ -1032,10 +1085,13 @@ async def supervise_connected_research(
     if req.request.scenario:
         with transaction(reader_dsn, read_only=True) as rconn:
             readiness = scenario_checks(rconn, req.request.scenario, req.request.cutoff, before_cutoff=True)
+    comparison = j_res.comparison
     snapshot = read_snapshot(
         req.request,
         active_port,
         at=now_at,
+        journal_filings=(comparison.fact,) if isinstance(comparison, FilingObservation) else (),
+        purpose="research_only",
         policy=book_policy(req.request.policy_version),
         readiness=readiness,
     )
@@ -1087,7 +1143,7 @@ async def supervise_connected_research(
             req.request,
             snapshot,
             reader_dsn,
-            query="fuel currency exchange flow",
+            query=comparison.fact.text if isinstance(comparison, FilingObservation) else "fuel currency exchange flow",
             vector=(1.0, 0.0, 0.0),
         )
         planned_ctx = attach_selective_plan(
@@ -1125,7 +1181,7 @@ async def supervise_connected_research(
     if step.context.selective_plan is None:
         raise IdempotencyConflictError("Connected research step is missing its selective plan.")
 
-    if not step.estimates and step.stage != "blocked":
+    if not step.complete and step.stage != "blocked":
         with transaction(reader_dsn, read_only=True) as rconn:
             generation = require_running(rconn, req.request, expected_generation)
         if step.generation != generation:
@@ -1170,7 +1226,7 @@ async def supervise_connected_research(
         with transaction(reader_dsn, read_only=True) as rconn:
             require_running(rconn, req.request, expected_generation)
 
-    if step.stage == "blocked" or not step.estimates:
+    if step.stage == "blocked" or not step.complete:
         with transaction(checkpoint_dsn) as conn:
             lock_run(conn, req.request.run_id)
             gen = require_running(conn, req.request, expected_generation)
@@ -1301,7 +1357,7 @@ class ConnectedWindowOutcome:
     status: Literal["published", "reused", "blocked"]
     receipt: ConnectedStageReceipt
     assessment: AdvisoryAssessment | None
-    comparison: OilComparison | None
+    comparison: OilComparison | FilingObservation | None
     step: ResearchStep | None
 
 
@@ -1377,7 +1433,7 @@ async def publish_connected_window_zero(
             w_saved = _read_window_ro(reader_dsn, req.replay_scope, req.cutoff)
             if w_saved.snapshot_id != pub_rcpt.journal_snapshot_id or w_saved.quarantined:
                 raise IdempotencyConflictError("Connected journal window changed after publication.")
-            comp = derive_oil_shock(w_saved, req.event_scenario_id)
+            comp = derive_event(w_saved, req.event_scenario_id)
             return ConnectedWindowOutcome(
                 link=saved_link,
                 window=0,
@@ -1438,8 +1494,18 @@ async def publish_connected_window_zero(
         )
 
     joined = join_research(sup.step.context, sup.step.attempts)
-    if joined.objections:
-        reason = "; ".join(f"{item.subject}/{item.role}: {item.reason}" for item in joined.objections)
+    reason = "; ".join(f"{item.subject}/{item.role}: {item.reason}" for item in joined.objections)
+    comparison = sup.journal.comparison
+    if isinstance(comparison, FilingObservation):
+        fact = comparison.fact
+        if not any(
+            claim.citation == f"{fact.document}-R{fact.revision}" and claim.statement == fact.text
+            and claim.predicate == "filing" and claim.subject in comparison.observation.affected_ids
+            for finding in joined.attempts if finding.role == "company_ownership"
+            for claim in finding.claims
+        ):
+            reason = "No verified company finding for the disclosure."
+    if reason:
         with transaction(checkpoint_dsn) as conn:
             lock_run(conn, req.request.run_id)
             gen = require_running(conn, req.request, expected_generation)
@@ -1474,7 +1540,11 @@ async def publish_connected_window_zero(
         raise IdempotencyConflictError("Journal-published receipt is missing required provenance.")
 
     supp_findings = tuple(a for a in joined.attempts if a.role in SUPPLEMENTAL_BRANCHES)
-    if sup.exposure_report is not None:
+    if isinstance(sup.journal.comparison, FilingObservation):
+        if sup.snapshot is None:
+            raise IdempotencyConflictError("Missing frozen disclosure snapshot.")
+        adv = _filing_advisory(req, sup.journal.comparison, sup.snapshot, sup.step, config_version)
+    elif sup.exposure_report is not None:
         adv = build_advisory_assessment(
             sup.step.run,
             exposure_report=sup.exposure_report,
@@ -1746,7 +1816,7 @@ async def execute_connected_window(
         w_saved = _read_window_ro(reader_dsn, req.replay_scope, req.cutoff)
         if w_saved.snapshot_id != pub_rcpt.journal_snapshot_id or w_saved.quarantined:
             raise IdempotencyConflictError("Connected journal window changed after publication.")
-        comp = derive_oil_shock(w_saved, req.event_scenario_id)
+        comp = derive_event(w_saved, req.event_scenario_id)
         return ConnectedWindowOutcome(
             link=saved_link,
             window=req.window,
@@ -1785,7 +1855,7 @@ async def execute_connected_window(
         raise IdempotencyConflictError("Complete the preceding connected research window first.")
 
     step = ResearchLog(reader_dsn, req.request).load()
-    if step is None or step.stage != "challenged" or not step.estimates:
+    if step is None or step.stage != "challenged" or not step.complete:
         raise IdempotencyConflictError("Morning connected research run is incomplete.")
 
     all_advs = read_advisory_assessments(
@@ -1879,10 +1949,19 @@ async def execute_connected_window(
     if req.request.scenario:
         with transaction(reader_dsn, read_only=True) as rconn:
             readiness = scenario_checks(rconn, req.request.scenario, req.request.cutoff, before_cutoff=True)
+    morning_filings = ()
+    if isinstance(j_res.comparison, FilingObservation):
+        morning = _read_window_ro(reader_dsn, req.replay_scope, req.request.cutoff)
+        original = derive_event(morning, req.event_scenario_id)
+        if not isinstance(original, FilingObservation) or morning.snapshot_id != w0_pub.journal_snapshot_id:
+            raise IdempotencyConflictError("Original disclosure window changed.")
+        morning_filings = (original.fact,)
     snapshot = read_snapshot(
         req.request,
         active_port,
         at=start_wall,
+        journal_filings=morning_filings,
+        purpose="research_only",
         policy=book_policy(req.request.policy_version),
         readiness=readiness,
     )
@@ -1921,7 +2000,9 @@ async def execute_connected_window(
         raise IdempotencyConflictError("Morning connected research run has unresolved objections.")
     supp_findings = tuple(a for a in joined.attempts if a.role in SUPPLEMENTAL_BRANCHES)
 
-    if j_res.comparison.shock is not None:
+    if isinstance(j_res.comparison, FilingObservation):
+        adv = _filing_advisory(req, j_res.comparison, snapshot, step, config_version, prior_adv)
+    elif j_res.comparison.shock is not None:
         later_exp = explain_event_exposure(
             snapshot,
             relationships=rels,

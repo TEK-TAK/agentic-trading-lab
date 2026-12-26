@@ -1,0 +1,86 @@
+# Standalone deployment. Never merge with the trading application or its database.
+name: lab-upstox-check
+
+x-worker: &worker
+  image: agentic-trading-lab-worker:${UPSTOX_WORKER_TAG:?verified worker tag required}
+  pull_policy: never
+  restart: "no"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:rw,size=64m,nosuid,nodev"]
+  volumes: ["registry_socket:/var/run/postgresql:ro"]
+
+services:
+  registry:
+    image: pgvector/pgvector:1.0.0-pg17-bookworm
+    pull_policy: never
+    restart: "no"
+    network_mode: none
+    user: postgres
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,size=64m,nosuid,nodev"]
+    volumes:
+      - registry_data:/var/lib/postgresql/data
+      - registry_socket:/var/run/postgresql
+      - ./scripts/supervised-hba.conf:/etc/lab-hba.conf:ro
+      - ./scripts/supervised-ident.conf:/etc/lab-ident.conf:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          initdb --auth-local=peer --auth-host=reject --encoding=UTF8 --no-locale
+        fi
+        exec postgres -c cluster_name=lab-upstox-check -c listen_addresses='' -k /var/run/postgresql \
+          -c hba_file=/etc/lab-hba.conf -c ident_file=/etc/lab-ident.conf
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "/var/run/postgresql", "-U", "postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  bootstrap:
+    <<: *worker
+    user: "999:999"
+    network_mode: none
+    depends_on:
+      registry: {condition: service_healthy}
+    entrypoint: ["python", "-IB", "-m", "agentic_trading_lab.upstox_status"]
+    command: ["bootstrap"]
+
+  worker:
+    <<: *worker
+    user: "33:33"
+    depends_on:
+      bootstrap: {condition: service_completed_successfully}
+    networks: [loopback]
+    volumes:
+      - registry_socket:/var/run/postgresql:ro
+      - reports:/var/tmp:ro
+    ports: ["127.0.0.1:${UPSTOX_STATUS_PORT:-18506}:8000"]
+    environment:
+      HOME: /tmp
+      RESEARCH_INGEST_URL: "host=/var/run/postgresql dbname=postgres user=r2p_ingest connect_timeout=3"
+    entrypoint: ["python", "-IB", "-m", "uvicorn"]
+    command: ["agentic_trading_lab.upstox_status:app", "--host=0.0.0.0", "--port=8000", "--no-access-log"]
+    healthcheck:
+      test: ["CMD", "python", "-IB", "-c", "import httpx; httpx.get('http://127.0.0.1:8000/health',trust_env=False,timeout=4).raise_for_status()"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 10s
+
+networks:
+  loopback:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    ipam:
+      config: [{subnet: "${UPSTOX_STATUS_SUBNET:?unused private subnet required}"}]
+
+volumes:
+  registry_data:
+  registry_socket:
+  reports:

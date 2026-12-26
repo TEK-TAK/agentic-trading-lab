@@ -92,6 +92,10 @@ time { display: block; margin-top: 4px; font-size: 15px; font-weight: 650; }
   box-shadow: 0 3px 6px #122e3104;
 }
 .scope { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 16px 0; margin: 26px 0 22px; }
+.open-book { max-width: 48rem; margin: 10vh auto; padding: 1rem; }
+.open-book .scope { gap: 1rem; padding: 1rem; align-items: end; }
+.open-book input, .open-book button { width: 100%; font: inherit; padding: .6rem; border: 1px solid var(--line); border-radius: 6px; }
+.open-book button { background: var(--teal); color: white; }
 .picker {
   --inset: clamp(14px, 2vw, 32px);
   --gap: 14px;

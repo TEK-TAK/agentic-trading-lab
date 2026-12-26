@@ -67,7 +67,7 @@ class OfflineResearchTests(unittest.TestCase):
             return httpx.Response(200, request=httpx.Request("POST", url), headers={"x-market-flow": "mock"},
                                   content=market_json(data))
 
-        with patch.dict("os.environ", {"MARKET_MEMORY": "portfolio-research"}), \
+        with patch.dict("os.environ", {"MARKET_MEMORY": "portfolio-research", "MARKET_DATA_MODE": "fixture-test"}), \
                 patch("agentic_trading_lab.db_config.read_secret", return_value="test-only"), \
                 patch("httpx.post", side_effect=post):
             path = files("agentic_trading_lab").joinpath("market_app.py")
@@ -112,7 +112,7 @@ class OfflineResearchTests(unittest.TestCase):
             return httpx.Response(200, request=httpx.Request("POST", url), headers={"x-market-flow": "mock"},
                                   content=market_json({"book": book}))
 
-        with patch.dict("os.environ", {"MARKET_MEMORY": "portfolio-research"}), \
+        with patch.dict("os.environ", {"MARKET_MEMORY": "portfolio-research", "MARKET_DATA_MODE": "fixture-test"}), \
                 patch("agentic_trading_lab.db_config.read_secret", return_value="test-only"), \
                 patch("httpx.post", side_effect=book_only), \
                 patch("agentic_trading_lab.research_reader._simulate", side_effect=AssertionError):

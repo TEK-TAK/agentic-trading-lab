@@ -30,6 +30,7 @@ from agentic_trading_lab.migration_runner import migrate_research_database
 from agentic_trading_lab.portfolio import CLOCK
 from agentic_trading_lab.research_contracts import ResearchRunRequest
 from agentic_trading_lab.research_runs import ResearchLog, book_policy, research_run
+from agentic_trading_lab.specialists import MockReader
 from agentic_trading_lab.retrieval import session_cutoff_ist
 from agentic_trading_lab.supervised_book import AdvanceRequest, advance_book
 from agentic_trading_lab.trial_store import DriftReview, record_drift_review
@@ -84,7 +85,7 @@ def export():
                                   true,'not_required','permitted',%s,60,120,'complete')
                     """, (request.cutoff - timedelta(seconds=10), request.cutoff - timedelta(seconds=120)))
             port = MissingBenchmark(session) if delayed else FictionalMarket(session)
-            asyncio.run(research_run(request, reader_dsn=dsn, checkpoint_dsn=dsn, port=port))
+            asyncio.run(research_run(request, reader_dsn=dsn, checkpoint_dsn=dsn, port=port, reader=MockReader()))
             loaded_step = ResearchLog(dsn, request).load()
             if loaded_step is not None:
                 snap = read_snapshot(

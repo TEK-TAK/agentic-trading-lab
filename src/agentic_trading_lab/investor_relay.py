@@ -39,7 +39,8 @@ def _fetch(action: Literal["runs", "summary"], scope: BookScope) -> httpx.Respon
     return response
 
 
-def create_viewer_relay() -> FastAPI:
+def create_viewer_relay(*, allow_historical: bool = False) -> FastAPI:
+    allowed_classes = ("fictional", "historical") if allow_historical else ("fictional",)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
@@ -67,22 +68,22 @@ def create_viewer_relay() -> FastAPI:
     @app.get("/api/investor/runs")
     def runs(scope: Annotated[BookScope, Query()]) -> RunList:
         result = RunList.model_validate_json(_fetch("runs", scope).content)
-        if (result.experiment_id, result.book_id) != (scope.experiment_id, scope.book_id):
+        if (result.experiment_id, result.book_id) != (scope.experiment_id, scope.book_id) or result.data_class not in allowed_classes:
             raise HTTPException(502, "Mismatched dashboard response.")
         return result
 
     @app.get("/api/investor/summary")
     def summary(scope: Annotated[Selection, Query()]) -> Summary:
         result = Summary.model_validate_json(_fetch("summary", scope).content)
-        if any(getattr(result, key) != value for key, value in scope.model_dump().items()):
+        if any(getattr(result, key) != value for key, value in scope.model_dump().items()) or result.data_class not in allowed_classes:
             raise HTTPException(502, "Mismatched dashboard response.")
         return result
 
     return app
 
 
-def create_dashboard() -> FastAPI:
+def create_dashboard(*, allow_historical: bool = False) -> FastAPI:
     """Opt-in same-origin host for the compiled client, never the project directory."""
-    app = create_viewer_relay()
+    app = create_viewer_relay(allow_historical=allow_historical)
     app.mount("/", StaticFiles(directory="/opt/market/dashboard", html=True), name="dashboard")
     return app

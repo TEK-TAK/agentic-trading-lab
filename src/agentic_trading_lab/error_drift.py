@@ -528,3 +528,126 @@ def list_drift_drafts(
                 ORDER BY r.as_of ASC, d.recorded_at ASC, d.draft_id ASC
             """, (experiment_id, book_id, until)).fetchall()
     return tuple(DraftHypothesis.model_validate_json(market_json(r[0])) for r in rows)
+
+
+class CounterfactualCandidate(_Record):
+    session: date
+    code: Identifier
+    issuer: Text
+    sector: Text
+    regime: Literal["rising", "declining", "sideways", "volatile", "unknown"]
+    disposition: Literal["executed", "rejected", "deferred"]
+    decision_id: Digest
+    review_id: Digest
+    settled_at: Instant
+    entry_open: Decimal = Field(gt=0)
+    exit_open: Decimal = Field(gt=0)
+    notional_inr: Decimal = Field(default=Decimal(6000), gt=0)
+    round_trip_cost_inr: Decimal = Field(ge=0)
+    buffer_inr: Decimal = Field(default=Decimal(15), ge=0)
+    baseline_prob: float = Field(ge=0.0, le=1.0)
+    candidate_prob: float = Field(ge=0.0, le=1.0)
+    linked_lead_id: Identifier | None = None
+
+
+class CounterfactualSummary(_Record):
+    settled_scored_count: int = Field(ge=0)
+    rejected_missed_winners: int = Field(ge=0)
+    deferred_missed_winners: int = Field(ge=0)
+    mean_counterfactual_net_inr: float | None
+    counterfactual_net_ci_95: tuple[float, float] | None
+    linked_lead_ids: tuple[Identifier, ...] = ()
+    ledger_fills_created: Literal[0] = 0
+    activates_change: Literal[False] = False
+    report_id: Digest
+    inserted_draft_ids: tuple[Digest, ...]
+    deduplicated_draft_ids: tuple[Digest, ...]
+
+
+def evaluate_settled_counterfactuals(
+    dsn: Database,
+    *,
+    experiment_id: str,
+    book_id: str,
+    as_of: datetime,
+    config: DriftRuleConfig,
+    candidates: tuple[CounterfactualCandidate, ...] | list[CounterfactualCandidate],
+    data_class: Literal["fictional", "historical"] = "fictional",
+) -> CounterfactualSummary:
+    """Score settled rejected/deferred candidates net of simulated costs once without creating fills."""
+    if as_of.utcoffset() is None:
+        raise ValidationError("Counterfactual evaluation as_of cutoff requires a timezone.")
+
+    seen_keys: set[tuple[date, str]] = set()
+    observations: list[OutcomeObservation] = []
+    net_by_day: dict[date, list[float]] = defaultdict(list)
+    net_vals: list[float] = []
+    rej_misses = 0
+    def_misses = 0
+    lead_ids: list[str] = []
+
+    for cand in sorted(candidates, key=lambda c: (c.session, c.code, c.decision_id)):
+        if cand.settled_at >= as_of or not (config.window_start <= cand.session <= config.window_end):
+            continue
+        if (cand.session, cand.code) in seen_keys:
+            continue
+        seen_keys.add((cand.session, cand.code))
+
+        shares = int(cand.notional_inr // cand.entry_open)
+        gross_pnl = Decimal(shares) * (cand.exit_open - cand.entry_open)
+        net_after_cost = gross_pnl - cand.round_trip_cost_inr
+        rose_net = net_after_cost > cand.buffer_inr
+
+        if cand.disposition in ("rejected", "deferred"):
+            net_f = float(net_after_cost)
+            net_vals.append(net_f)
+            net_by_day[cand.session].append(net_f)
+            if rose_net:
+                if cand.disposition == "rejected":
+                    rej_misses += 1
+                else:
+                    def_misses += 1
+                if cand.linked_lead_id and cand.linked_lead_id not in lead_ids:
+                    lead_ids.append(cand.linked_lead_id)
+
+        act_label: Literal["CONSIDER", "SKIP"] = "CONSIDER" if cand.disposition == "executed" else "SKIP"
+        observations.append(OutcomeObservation(
+            session=cand.session,
+            code=cand.code,
+            issuer=cand.issuer,
+            sector=cand.sector,
+            regime=cand.regime,
+            decision_id=cand.decision_id,
+            review_id=cand.review_id,
+            status="SCORED",
+            settled_at=cand.settled_at,
+            rose=rose_net,
+            action=act_label,
+            baseline_prob=cand.baseline_prob,
+            candidate_prob=cand.candidate_prob,
+        ))
+
+    report = analyze_recurring_errors(
+        experiment_id=experiment_id,
+        book_id=book_id,
+        data_class=data_class,
+        as_of=as_of,
+        config=config,
+        observations=observations,
+    )
+    saved = save_drift_report(dsn, report)
+    mean_net = round(float(fmean(net_vals)), 6) if net_vals else None
+    net_ci = _session_bootstrap_ci(net_by_day)
+
+    return CounterfactualSummary(
+        settled_scored_count=len(observations),
+        rejected_missed_winners=rej_misses,
+        deferred_missed_winners=def_misses,
+        mean_counterfactual_net_inr=mean_net,
+        counterfactual_net_ci_95=net_ci,
+        linked_lead_ids=tuple(lead_ids),
+        report_id=saved["report_id"],
+        inserted_draft_ids=saved["inserted_draft_ids"],
+        deduplicated_draft_ids=saved["deduplicated_draft_ids"],
+    )
+

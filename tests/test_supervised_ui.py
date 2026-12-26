@@ -51,7 +51,7 @@ class SupervisedUITests(unittest.TestCase):
         self.replay = {"generation": 0, "next_step": 0, "control": "running", "history": []}
         self.headers = {"x-market-flow": "mock"}
         self.status = 200
-        self.enterContext(patch.dict("os.environ", {"MARKET_MEMORY": "supervised"}))
+        self.enterContext(patch.dict("os.environ", {"MARKET_MEMORY": "supervised", "MARKET_DATA_MODE": "fixture-test"}))
         self.secret = self.enterContext(patch("agentic_trading_lab.db_config.read_secret", return_value="mock-token"))
         self.enterContext(patch("httpx.get", side_effect=self.get))
         self.enterContext(patch("httpx.post", side_effect=self.post))
@@ -160,6 +160,14 @@ class SupervisedUITests(unittest.TestCase):
         next(b for b in app.button if b.label == label).click().run()
         self.assertFalse(app.exception)
         self.assertFalse(app.error)
+
+    def test_unconfigured_worker_does_not_offer_a_sample_investigation(self):
+        with patch.dict("os.environ", MARKET_DATA_MODE=""):
+            app = AppTest.from_file(APP, default_timeout=15).run()
+        self.assertFalse(app.exception)
+        self.assertIn("No authorized market source", app.error[0].value)
+        self.assertFalse(app.button)
+        self.secret.assert_not_called()
 
     def test_empty_operator_starts_only_the_selected_scope_and_refreshes_without_work(self):
         self.detail = None

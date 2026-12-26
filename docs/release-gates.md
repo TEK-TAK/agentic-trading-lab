@@ -113,7 +113,7 @@ journey from [the integration suite](../tests/test_ami_integrated_journey.py)
 using only a fresh socket-only `r2p-migration-test` cluster, private socket
 mount and `R2P_MIGRATION_TEST=1`. No source, fixture or working database mounts.
 Test Node-RED with [the fixed-flow test](../tests/investor-flow.test.cjs)
-and dashboard types, tests and a separate build per the [preview guide](../README.md#investor-dashboard-local-fixture-preview).
+and dashboard types, tests and a separate build per the [viewer guide](../LAB-GUIDE.md#investor-dashboard-read-only-viewer).
 
 ## Deployment inventory and rollback
 

@@ -581,7 +581,7 @@ class ConnectedPersistenceTests(JournalDatabase):
             batch_id="candidate-market-17",
             policy_version="fictional-long-only-v1",
         )
-        self.assertTrue(ResearchLog(self.dsn, ordinary_req).reserve())
+        self.assertTrue(ResearchLog(self.dsn, ordinary_req).reserve(port=FictionalMarket(ordinary_req.session)))
 
         hijack_req = EventResearchRequest(
             version="r2p.v1",
@@ -1719,6 +1719,53 @@ class _CountingReader(MockReader):
 
 
 class ConnectedAtomicPublicationTests(_ConnectedRoleDatabase):
+    def test_unpriced_disclosures_publish_once_without_economic_state(self):
+        req = self._make_request("unpriced")
+        base = FictionalMarket(req.request.session)
+        batch = base.read(req.request.session)
+        port = Mock(spec=MarketSnapshotPort, source=replace(
+            base.source, coverage=base.source.coverage.model_copy(update={"market": "missing"}),
+        ))
+        port.read.return_value = replace(batch, day=replace(batch.day, history=()))
+
+        def assert_no_book():
+            for table in ("books", "book_classes", "decisions", "reviews", "portfolio_steps",
+                          "positions", "pending_exports"):
+                count = self.conn.execute(sql.SQL("SELECT count(*) FROM research_v1.{}").format(
+                    sql.Identifier(table))).fetchone()
+                self.assertEqual(count, (0,), table)
+
+        assert_no_book()
+        result = self._run_window_zero(req, port=port)
+        self.assertEqual(result.status, "published")
+        self.assertFalse(result.step.estimates)
+        self.assertIsNone(result.step.verdict().decision)
+        self.assertTrue(any("prices unavailable" in f.unknowns for f in result.step.attempts))
+        claims = [c for f in result.step.attempts for c in f.claims]
+        self.assertTrue(any(c.predicate == "filing" and c.citation for c in claims))
+        self.assertTrue(any(c.predicate == "macro" and c.citation for c in claims))
+        retry = self._run_window_zero(req, port=port)
+        self.assertEqual(retry.status, "reused")
+        self.assertEqual(retry.step, result.step)
+        standalone = req.request.model_copy(update={"run_id": "facts", "book_id": "notes"})
+        port.source = base.source
+        review = asyncio.run(research_run(
+            standalone, reader_dsn=self.reader_dsn, checkpoint_dsn=self.checkpoint_dsn,
+            port=port, purpose="research_only", reader=MockReader(),
+        ))
+        self.assertIsNone(review.decision)
+        self.assertEqual(review.audit["status"], "COMPLETE")
+        self.assertEqual(self.conn.execute(
+            "SELECT run_purpose FROM research_v1.runs ORDER BY run_id"
+        ).fetchall(), [("research_only",), ("research_only",)])
+        with self.assertRaises(IdempotencyConflictError):
+            advance_book(self.checkpoint_dsn, AdvanceRequest(request=standalone, step=0, generation=0))
+        with self.assertRaises(IdempotencyConflictError):
+            ResearchLog(self.checkpoint_dsn, standalone).reserve(port=port)
+        with self.assertRaises(IdempotencyConflictError):
+            ResearchLog(self.checkpoint_dsn, standalone.model_copy(update={"run_id": "reuse"})).reserve(port=port)
+        assert_no_book()
+
     def test_injected_error_between_advisory_and_receipt_rolls_back_both_and_retry_resumes(self):
         req = self._make_request("oil-atomic-crash-23", window=0)
         counting_reader = _CountingReader()
@@ -2038,6 +2085,54 @@ class ConnectedAtomicPublicationTests(_ConnectedRoleDatabase):
 
 
 class ConnectedMultiWindowTimelineTests(_ConnectedRoleDatabase):
+    def test_disclosure_lineage_and_dispute(self):
+        scenario = "disclosure-research.v1"
+        requests = [self._make_request("filing", window=i, scenario_id=scenario) for i in range(3)]
+        first = requests[0].scenario_spec.releases[0]
+        with transaction(self.ingest_dsn) as conn:
+            for status in ("inserted", "duplicate"):
+                self.assertEqual(append_event(conn, requests[0].replay_scope, first).status, status)
+        morning, update, correction = [self._execute_window(req) for req in requests]
+        self.assertEqual([o.receipt.event_revision for o in (morning, update, correction)], [1, 2, 3])
+        self.assertTrue(all(o.status == "published" for o in (morning, update, correction)))
+        self.assertEqual(morning.assessment.outlooks[0].subject, "B")
+        self.assertEqual([o.assessment.outlooks[0].apparent_direction for o in (morning, update, correction)],
+                         ["tailwind", "tailwind", "headwind"])
+        self.assertEqual(len({o.assessment.snapshot_hash for o in (morning, update, correction)}), 1)
+        self.assertEqual(len({o.assessment.evidence_digest for o in (morning, update, correction)}), 3)
+        self.assertNotIn("+5%", morning.assessment.outlooks[0].summary)
+        self.assertIn("+8%", morning.assessment.outlooks[0].summary)
+        self.assertIn("+5%", update.assessment.outlooks[0].summary)
+        self.assertIn("-3%", correction.assessment.outlooks[0].summary)
+        self.assertTrue(any(c.statement == first.payload.data.text and c.citation in
+                            morning.assessment.outlooks[0].evidence_refs
+                            for a in morning.step.attempts if a.role == "company_ownership" for c in a.claims))
+        self.assertEqual(correction.assessment.supersedes_assessment_id, update.assessment.assessment_id)
+        self.assertTrue(correction.assessment.outlooks[0].direction_reversed)
+        self.assertIn("contradicts", correction.assessment.disagreements[0])
+        self.assertIn(correction.receipt.event_id, correction.assessment.outlooks[0].evidence_refs)
+        repeated = self._execute_window(requests[0])
+        self.assertEqual((repeated.status, repeated.assessment, repeated.step),
+                         ("reused", morning.assessment, morning.step))
+        disputed = self._make_request("disputed-filing", scenario_id=scenario)
+        with transaction(self.ingest_dsn) as conn:
+            append_event(conn, disputed.replay_scope, with_data(first, text="Other guidance"))
+        self.assertEqual(self._execute_window(disputed).status, "blocked")
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM research_v1.advisory_assessments").fetchone(), (3,))
+
+    def test_filing_without_prices_is_cited_without_a_forecast(self):
+        req = self._make_request("unpriced-filing", scenario_id="disclosure-research.v1")
+        base = FictionalMarket(req.request.session)
+        batch = base.read(req.request.session)
+        port = Mock(spec=MarketSnapshotPort, source=base.source)
+        port.read.return_value = replace(batch, day=replace(batch.day, history=()))
+        result = self._execute_window(req, port=port)
+        self.assertEqual(result.status, "published")
+        self.assertTrue(result.step.findings_only)
+        self.assertFalse(result.step.estimates)
+        self.assertEqual(result.assessment.outlooks[0].issuer, "Baywing")
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM research_v1.books").fetchone(), (0,))
+
     def test_dispute_between_analysis_and_commit_prevents_publication(self):
         for window in range(3):
             run_id = f"dispute-before-commit-{window}"
@@ -2434,6 +2529,7 @@ class ConnectedMultiWindowTimelineTests(_ConnectedRoleDatabase):
         verdict = asyncio.run(
             research_run(
                 trade_req,
+                port=FictionalMarket(trade_req.session), reader=MockReader(),
                 reader_dsn=self.reader_dsn,
                 checkpoint_dsn=self.checkpoint_dsn,
             )
@@ -2566,11 +2662,124 @@ class SourceInventoryTests(_ConnectedRoleDatabase):
         append_event(self.conn, SCOPE, with_data(OIL_RELEASES[1], value=Decimal("97")))
         self.assertFalse(status("09:00")["latest_storage_matched"])
 
+    def test_eight_group_registry_distinguishes_candidates_from_enabled_fixtures_with_zero_io(self):
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from pydantic import ValidationError as SchemaError
+        from agentic_trading_lab.connected_market import create_fixture_market_app as create_market_app
+        from agentic_trading_lab.readiness import (
+            SOURCE_GROUPS,
+            SOURCE_REGISTRY,
+            SourceGroupEntry,
+            SourceRegistryEntry,
+            registry_entry,
+        )
+
+        expected_groups = (
+            ("prices", "market"),
+            ("listing_lifecycle", "market"),
+            ("financials", "company"),
+            ("announcements_news", "company"),
+            ("ownership", "company"),
+            ("flows", "participants"),
+            ("domestic_macro", "macro"),
+            ("global_macro", "macro"),
+        )
+        self.assertEqual([(g.group, g.family) for g in SOURCE_GROUPS], list(expected_groups))
+        self.assertTrue(all(isinstance(g, SourceGroupEntry) for g in SOURCE_GROUPS))
+        self.assertTrue(all(isinstance(e, SourceRegistryEntry) for e in SOURCE_REGISTRY))
+        self.assertEqual(len({e.source_id for e in SOURCE_REGISTRY}), len(SOURCE_REGISTRY))
+
+        angel = registry_entry("angel-one")
+        self.assertIsNotNone(angel)
+        assert angel is not None
+        self.assertEqual((angel.adapter_state, angel.data_class, angel.access_method),
+                         ("candidate", "historical", "authenticated_rest_post"))
+        self.assertEqual(angel.permitted_uses, ())
+        self.assertIn("live_orders", angel.rights.prohibited_uses)
+        self.assertTrue(angel.unknowns)
+        with self.assertRaises((SchemaError, TypeError)):
+            angel.source_id = "mutated"  # type: ignore[misc]
+        with self.assertRaises(SchemaError):
+            SourceRegistryEntry.model_validate({
+                **angel.model_dump(mode="json"),
+                "permitted_uses": ["paper"],
+                "rights": {**angel.rights.model_dump(mode="json"), "permitted_uses": ["paper"]},
+            })
+        with self.assertRaises(SchemaError):
+            SourceRegistryEntry.model_validate({
+                **angel.model_dump(mode="json"),
+                "unknowns": [],
+            })
+
+        fixture_stats = registry_entry("fixture-statistics")
+        self.assertIsNotNone(fixture_stats)
+        assert fixture_stats is not None
+        self.assertEqual((fixture_stats.adapter_state, fixture_stats.data_class, fixture_stats.access_method),
+                         ("enabled_fixture", "fictional", "local_fixture_json"))
+        self.assertIn("paper", fixture_stats.permitted_uses)
+
+        app = create_market_app(
+            token="operator-secret",
+            viewer_token="viewer-secret",
+            supervised_dsn=self.checkpoint_dsn,
+            reader_dsn=self.reader_dsn,
+            replay_dsn=None,
+        )
+        table_counts_sql = """
+            SELECT (SELECT count(*) FROM research_v1.readiness_observations),
+                   (SELECT count(*) FROM research_v1.market_events),
+                   (SELECT count(*) FROM research_v1.event_work),
+                   (SELECT count(*) FROM research_v1.runs),
+                   (SELECT count(*) FROM research_v1.books)
+        """
+        before_counts = self.conn.execute(table_counts_sql).fetchone()
+        with TestClient(app) as client, \
+                patch("socket.socket.connect", side_effect=AssertionError("Unexpected provider socket")), \
+                patch("httpx.Client.send", side_effect=AssertionError("Unexpected HTTP call")), \
+                patch("httpx.AsyncClient.send", side_effect=AssertionError("Unexpected async HTTP call")):
+            resp = client.get("/market/v2/sources", headers={"Authorization": "Bearer viewer-secret"})
+            self.assertEqual(resp.status_code, 200, resp.text)
+            payload = resp.json()
+        after_counts = self.conn.execute(table_counts_sql).fetchone()
+        self.assertEqual(before_counts, after_counts)
+        self.assertEqual(payload["provider_access"], "unverified")
+        self.assertEqual([(g["group"], g["family"]) for g in payload["groups"]], list(expected_groups))
+        for grp in payload["groups"]:
+            self.assertTrue(grp["candidates"], f"expected candidate sources in {grp['group']}")
+            self.assertIsInstance(grp["enabled_fixtures"], list)
+            self.assertTrue(grp["entries"])
+            by_id = {entry["source_id"]: entry for entry in grp["entries"]}
+            self.assertEqual(
+                [e["source_id"] for e in grp["entries"] if e["adapter_state"] == "candidate"],
+                grp["candidates"],
+            )
+            self.assertEqual(
+                [e["source_id"] for e in grp["entries"] if e["adapter_state"] == "enabled_fixture"],
+                grp["enabled_fixtures"],
+            )
+            for entry in by_id.values():
+                self.assertIn(grp["group"], entry["groups"])
+                self.assertTrue(entry["access_method"])
+                self.assertTrue(entry["cadence"])
+                self.assertTrue(entry["retention"])
+                self.assertIsInstance(entry["dependencies"], list)
+                self.assertTrue(entry["unknowns"])
+                self.assertEqual(entry["permitted_uses"], entry["rights"]["permitted_uses"])
+                if entry["adapter_state"] == "candidate":
+                    self.assertEqual(entry["data_class"], "historical")
+                    self.assertEqual(entry["permitted_uses"], [])
+                    self.assertTrue(entry["rights"]["requires_authorization"])
+                else:
+                    self.assertEqual(entry["adapter_state"], "enabled_fixture")
+                    self.assertEqual(entry["data_class"], "fictional")
+                    self.assertEqual(entry["access_method"], "local_fixture_json")
+
 
 class ConnectedOperatorApiTests(_ConnectedRoleDatabase):
     def _api_client(self, *, enabled: bool = True, reader: MockReader | None = None):
         from fastapi.testclient import TestClient
-        from agentic_trading_lab.connected_market import create_market_app
+        from agentic_trading_lab.connected_market import create_fixture_market_app as create_market_app
 
         return TestClient(
             create_market_app(
@@ -2742,7 +2951,7 @@ class ConnectedOperatorApiTests(_ConnectedRoleDatabase):
 
 class ConnectedControlRecoveryTests(_ConnectedRoleDatabase):
     def _create_app(self, *, reader: MockReader | None = None):
-        from agentic_trading_lab.connected_market import create_market_app
+        from agentic_trading_lab.connected_market import create_fixture_market_app as create_market_app
 
         return create_market_app(
             token="operator-secret",
@@ -2995,7 +3204,7 @@ class ConnectedInvestorRelayTimelineTests(_ConnectedRoleDatabase):
     def test_sanitized_investor_timeline_at_1131_without_portfolio_step_excludes_earlier_and_prevents_leaks(self):
         from fastapi.testclient import TestClient
         from unittest.mock import patch
-        from agentic_trading_lab.connected_market import create_market_app
+        from agentic_trading_lab.connected_market import create_fixture_market_app as create_market_app
         from agentic_trading_lab.investor_relay import create_viewer_relay
 
         # Seed a raw DB passage (< 09:00 IST) so freeze_research pulls a DB-... excerpt;

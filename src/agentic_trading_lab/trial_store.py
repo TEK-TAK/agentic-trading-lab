@@ -131,9 +131,20 @@ class TrialReview(_Contract):
 
 
 def _require_human_reviewer_role(conn: psycopg.Connection) -> str:
-    role_name, = conn.execute("SELECT current_user").fetchone()
+    role_name, role_sep = conn.execute("""
+        SELECT current_user,
+               EXISTS (
+                   SELECT 1 FROM pg_roles
+                   WHERE rolname = 'r2p_review'
+                     AND has_table_privilege(oid, 'research_v1.trial_reviews', 'INSERT')
+               )
+    """).fetchone()
     if role_name in AUTOMATED_WORKER_ROLES:
         raise PermissionError(f"Automated worker role {role_name!r} cannot record human reviews.")
+    if role_sep and role_name != "r2p_review":
+        raise PermissionError(
+            f"Positive reviewer role 'r2p_review' required; {role_name!r} is not authorized."
+        )
     return str(role_name)
 
 
@@ -233,9 +244,9 @@ def record_review(dsn: str, command: TrialReview) -> str:
             if command.action == "approve_paper" and result["judgement"] != "review required":
                 raise ValidationError("An inconclusive or rejected trial cannot be approved.")
         if command.reference:
-            required = "draft" if command.action == "approve_lesson" else "approve_paper"
+            allowed_parents = ("draft",) if command.action == "approve_lesson" else ("approve_paper", "approve_lesson")
             parent = prior.get(command.reference)
-            if not parent or parent["action"] != required or parent["result_hash"] != command.result_hash:
+            if not parent or parent["action"] not in allowed_parents or parent["result_hash"] != command.result_hash:
                 raise ValidationError("The referenced review does not match the required prior action.")
             if is_human and parent.get("review_origin") != "human_review":
                 raise ValidationError("Human approval cannot reference an unverified or demonstration parent.")
@@ -245,6 +256,11 @@ def record_review(dsn: str, command: TrialReview) -> str:
             INSERT INTO research_v1.trial_reviews (trial_id, review_id, review_origin, review, saved_at)
             VALUES (%s, %s, %s, %s, clock_timestamp()) RETURNING saved_at
         """, (plan.trial_id, key, command.review_origin, Jsonb(payload))).fetchone()
+        if command.action == "rollback" and is_human and command.reference:
+            conn.execute("""
+                INSERT INTO research_v1.review_revocations (review_id, reason)
+                VALUES (%s, %s) ON CONFLICT (review_id) DO NOTHING
+            """, (command.reference, command.reason))
         if command.action == "approve_lesson" and is_human:
             _publish_lesson(conn, plan, result, LessonDraft.model_validate_json(market_json(parent["draft"])),
                             key, saved_at)
@@ -391,19 +407,25 @@ def record_drift_review(dsn: str, command: DriftReview) -> str:
             parent = prior.get(command.reference)
             if (
                 parent is None
-                or parent["action"] != "approve_paper"
+                or parent["action"] not in ("approve_paper", "approve_lesson")
                 or parent["report_id"] != command.report_id
                 or (is_human and parent.get("review_origin") != "human_review")
             ):
-                raise ValidationError("rollback must reference a verified approve_paper review on this draft.")
+                raise ValidationError("rollback must reference a verified approve_paper or approve_lesson review on this draft.")
             if is_human and any(r.get("reference") == command.reference for r in human_prior):
                 raise IdempotencyConflictError("This approval has already been rolled back.")
 
         saved_at, = conn.execute("""
             INSERT INTO research_v1.drift_reviews (draft_id, report_id, review_id, review_origin, review, saved_at)
-            VALUES (%s, %s, %s, %s, %s, COALESCE(%s, clock_timestamp()))
+            VALUES (%s, %s, %s, %s, %s, clock_timestamp())
             RETURNING saved_at
-        """, (command.draft_id, command.report_id, key, command.review_origin, Jsonb(payload), command.reviewed_at)).fetchone()
+        """, (command.draft_id, command.report_id, key, command.review_origin, Jsonb(payload))).fetchone()
+
+        if command.action == "rollback" and is_human and command.reference:
+            conn.execute("""
+                INSERT INTO research_v1.review_revocations (review_id, reason)
+                VALUES (%s, %s) ON CONFLICT (review_id) DO NOTHING
+            """, (command.reference, command.reason))
 
         if command.action == "approve_lesson" and is_human:
             assert settled_ts is not None and command.target_batch and command.issuer and command.lesson
@@ -443,3 +465,27 @@ def record_drift_review(dsn: str, command: DriftReview) -> str:
                     VALUES (%s, %s, %s, %s)
                 """, (doc_id, p_id, heading, text))
     return key
+
+
+def revoke_review(dsn: str, *, review_id: str, reason: str) -> str:
+    """Explicitly revoke a human review / approved lesson via positive r2p_review identity."""
+    if not dsn.strip():
+        raise ValidationError("An isolated review database is required.")
+    clean_reason = str(reason).strip()
+    if not clean_reason:
+        raise ValidationError("Revocation requires a non-empty reason.")
+    with psycopg.connect(dsn) as conn:
+        _require_human_reviewer_role(conn)
+        exists = conn.execute("""
+            SELECT 1 FROM research_v1.trial_reviews WHERE review_id = %s AND review_origin = 'human_review'
+            UNION ALL
+            SELECT 1 FROM research_v1.drift_reviews WHERE review_id = %s AND review_origin = 'human_review'
+            LIMIT 1
+        """, (review_id, review_id)).fetchone()
+        if exists is None:
+            raise ValidationError("No verified human review matches review_id.")
+        conn.execute("""
+            INSERT INTO research_v1.review_revocations (review_id, reason)
+            VALUES (%s, %s) ON CONFLICT (review_id) DO NOTHING
+        """, (review_id, clean_reason))
+    return review_id

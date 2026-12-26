@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING, Literal, Self, Sequence
 from pydantic import Field, TypeAdapter, model_serializer, model_validator
 
 from .market import MarketScreen, market_digest, market_json
-from .market_snapshot import MarketSnapshot
+from .market_snapshot import MarketSnapshot, research_candidates
 from .offline_research import indicators
 from .research_contracts import (
-    Digest, EvidenceRef, FrozenRun, Identifier, Instant, MarketManifest, ResearchRunRequest, Text, _Record,
+    ConstituentRevision, Digest, EvidenceRef, FrozenRun, Identifier, Instant, MarketManifest, ResearchRunRequest, Text, _Record,
 )
 from .simulator import ValidationError
 
@@ -38,6 +38,8 @@ class ResearchSource(_Record):
     authorization_id: Identifier | None
     origin: Text
     permitted_uses: tuple[Identifier, ...]
+    permitted_destinations: tuple[Identifier, ...] | None = Field(default=None, exclude_if=lambda v: v is None)
+    constituent_revisions: tuple[ConstituentRevision, ...] = Field(default=(), exclude_if=lambda v: not v)
     prohibited_uses: tuple[Identifier, ...] = ()
     expires_at: Instant | None = None
     local_revision: Digest | None = None
@@ -48,6 +50,7 @@ class ResearchSource(_Record):
     def from_manifest(cls, manifest: MarketManifest, origin: str) -> Self:
         return cls(source_id=manifest.source_id, batch_id=manifest.batch_id, data_class=manifest.data_class,
                    authorization_id=manifest.authorization_id, origin=origin, permitted_uses=manifest.permitted_uses,
+                   permitted_destinations=manifest.permitted_destinations, constituent_revisions=manifest.constituent_revisions,
                    expires_at=manifest.expires_at)
 
     def allows(self, use: str) -> bool:
@@ -200,7 +203,7 @@ class FrozenResearchContext(_Record):
             if max(ref.available_from, ref.settled_at or ref.available_from) >= self.run.request.cutoff:
                 raise ValueError("Late evidence cannot enter a frozen context.")
         if self.selective_plan is not None:
-            ranked_codes = {r.candidate.security.code for r in screen.ranked}
+            ranked_codes = {c.security.code for c in research_candidates(screen, self.run.manifest)}
             seen_sel: set[str] = set()
             for item in self.selective_plan.selected:
                 if item.subject in seen_sel or item.subject not in ranked_codes:
@@ -222,7 +225,7 @@ class FrozenResearchContext(_Record):
 
     def questions(self, role: Branch) -> tuple[Question, ...]:
         screen = self.screen()
-        all_companies = tuple(r.candidate.security for r in screen.ranked)
+        all_companies = tuple(c.security for c in research_candidates(screen, self.run.manifest))
         by_code = {s.code: s for s in all_companies}
 
         if self.selective_plan is None:
@@ -263,6 +266,8 @@ class FrozenResearchContext(_Record):
                 unknowns.extend(("fuel hedge ratio unknown", "currency hedge ratio unknown"))
             elif role == "technical_liquidity":
                 selected = [e for e in own if e.category in ("liquidity", "momentum", "volatility")]
+                if self.run.manifest.coverage.market == "missing":
+                    unknowns.append("prices unavailable")
             elif role == "memory_cases":
                 selected = [e for e in own if e.category in ("case", "counterexample")]
                 if not selected:
@@ -313,7 +318,7 @@ class FrozenResearchContext(_Record):
 def _market_excerpts(screen: MarketScreen, manifest: MarketManifest) -> list[Excerpt]:
     records = []
     facts = [("GLOBAL", f) for f in screen.context]
-    facts.extend((row.candidate.security.code, f) for row in screen.ranked for f in row.candidate.evidence)
+    facts.extend((c.security.code, f) for c in research_candidates(screen, manifest) for f in c.evidence)
     counts = Counter((f.document, f.revision) for _, f in facts)
     granularity = {"participant": "exchange_aggregate", "participant_final": "exchange_aggregate_final"}
     for subject, fact in facts:

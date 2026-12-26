@@ -83,20 +83,22 @@ class ScopedRetrievalTests(unittest.TestCase):
             received_at=self.early, available_from=self.early, requires_settlement=False,
             settlement_status=None, settled_at=None,
         )
+        fields["verified_review_id"] = None
         fields.update(overrides)
         document_id, = conn.execute(
             """INSERT INTO research_v1.evidence_documents (
                    batch_id, scope, experiment_id, book_id, data_class, evidence_id, revision_id,
                    supersedes_revision_id, evidence_type, issuer_id, trading_horizon, scope_level,
                    granularity, source_path, title, document_sha256, publication_status, access_roles,
-                   published_at, received_at, available_from, requires_settlement, settlement_status, settled_at
+                   published_at, received_at, available_from, requires_settlement, settlement_status, settled_at,
+                   verified_review_id
                ) VALUES (
                    %(batch_id)s, %(scope)s, %(experiment_id)s, %(book_id)s, 'fictional',
                    %(evidence_id)s, %(revision_id)s, %(supersedes_revision_id)s, %(evidence_type)s,
                    %(issuer_id)s, %(trading_horizon)s, %(scope_level)s, %(granularity)s, 'fixture.md',
                    'Fictional', %(document_sha256)s, %(publication_status)s, %(access_roles)s,
                    %(published_at)s, %(received_at)s, %(available_from)s, %(requires_settlement)s,
-                   %(settlement_status)s, %(settled_at)s
+                   %(settlement_status)s, %(settled_at)s, %(verified_review_id)s
                ) RETURNING document_id""",
             fields,
         ).fetchone()
@@ -219,7 +221,7 @@ class ScopedRetrievalTests(unittest.TestCase):
 
         def execute(request):
             return asyncio.run(research_run(request, reader_dsn=self.dsn, checkpoint_dsn=self.dsn,
-                                            reader=MissingCitation()))
+                                            port=FictionalMarket(request.session), reader=MissingCitation()))
 
         with psycopg.connect(self.dsn) as conn:
             self.document(conn, "aggregate_fii_flow", scope="shared_fixture", experiment_id=None,
@@ -250,9 +252,19 @@ class ScopedRetrievalTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.research_packets").fetchone(), (31,))
             self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.portfolio_steps").fetchone(), (0,))
 
+    def reviewed_lesson(self, conn, revision, passage):
+        plan = {"trial_id": "memory", "data_class": "fictional"}
+        review = {"trial_id": "memory", "action": "approve_lesson", "reference": market_digest(passage)}
+        conn.execute("INSERT INTO research_v1.trials VALUES ('memory', %s, %s)", (market_digest(plan), Jsonb(plan)))
+        conn.execute("""
+            INSERT INTO research_v1.trial_reviews (trial_id, review_id, review, review_origin, saved_at)
+            VALUES ('memory', %s, %s, 'human_review', %s)
+        """, (market_digest(review), Jsonb(review), self.early))
+        self.document(conn, revision, evidence_type="lesson", passage=passage, verified_review_id=market_digest(review))
+
     def test_reviewed_lesson_and_open_question_are_local_even_with_external_market(self):
         with psycopg.connect(self.dsn) as conn:
-            self.document(conn, "reviewed", evidence_type="lesson", passage="Reserve check")
+            self.reviewed_lesson(conn, "reviewed", "Reserve check")
             conn.execute("""
                 INSERT INTO research_v1.evidence_passages (document_id, passage_id, heading, passage)
                 SELECT document_id, 'question-1', 'Review', 'Reserve still adequate?'
@@ -269,7 +281,7 @@ class ScopedRetrievalTests(unittest.TestCase):
         self.assertEqual(question.reviewed_lessons[0].source.source_id, "reviewed")
         self.assertEqual(question.open_questions[0].source.permitted_uses, ("paper",))
         before = asyncio.run(dispatch(ctx, MockReader()))
-        reader = LiveLLMReader(api_base="https://fixture.invalid/v1", model_id="demo", reader_dsn=self.dsn)
+        reader = LiveLLMReader(api_base="https://omniroute-runtime:20128/v1", model_id="vio/demo", reader_dsn=self.dsn)
         with patch("socket.socket.connect", side_effect=AssertionError("No network")), \
                 patch.object(MockReader, "read", side_effect=AssertionError("No fallback")), \
                 patch.object(reader, "read", side_effect=AssertionError("No partial fan-out")), \
@@ -287,7 +299,7 @@ class ScopedRetrievalTests(unittest.TestCase):
         with psycopg.connect(self.dsn) as conn:
             self.document(conn, "case", evidence_type="settled_case", requires_settlement=True,
                           settlement_status="settled", settled_at=self.early)
-            self.document(conn, "lesson", evidence_type="lesson")
+            self.reviewed_lesson(conn, "lesson", "Reserve check")
             self.document(conn, "draft", evidence_type="lesson", publication_status="draft")
         matches = {r["evidence_type"]: r for r in self.lookup(query="reserve")}
         self.assertEqual(set(matches), {"settled_case", "lesson"})

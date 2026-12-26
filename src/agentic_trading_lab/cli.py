@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from html import escape
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -50,6 +52,70 @@ def _write_html(path: Path, html: str) -> None:
         print(json.dumps({"html": str(path), "fictional": True}))
 
 
+def upstox_check_digest(
+    *,
+    authorization_id: str,
+    batch_id: str,
+    venue: str,
+    isin: str,
+    session: date,
+    verify_auth: bool = False,
+    full_suite: bool = False,
+    symbol: str | None = None,
+) -> str:
+    if not (verify_auth or full_suite or symbol):
+        return market_digest(("upstox-check.v1", authorization_id, batch_id, venue, isin, session))
+    return market_digest((
+        "upstox-check.v2",
+        authorization_id,
+        batch_id,
+        venue,
+        isin,
+        session,
+        bool(verify_auth or full_suite),
+        bool(full_suite),
+        symbol or "",
+    ))
+
+
+def _upstox_report(path: Path | None, result: dict) -> None:
+    if path is None:
+        return
+    labels = {
+        "delivery": "Historical candle delivery", "authentication": "Token authentication",
+        "market_status": "Exchange status", "reason": "Reason", "venue": "Exchange",
+        "isin": "Instrument", "session": "Session (IST)", "candle_at": "Candle timestamp",
+        "received_at": "Received at", "request_digest": "Request SHA-256", "evidence_key": "Evidence key",
+    }
+    rows = "".join(f"<tr><th>{label}</th><td>{escape(str(result[key]))}</td></tr>"
+                   for key, label in labels.items() if key in result)
+    if result.get("endpoints_verified"):
+        rows += (
+            "<tr><th>Verified Upstox endpoints</th><td>"
+            f"{escape(', '.join(str(x) for x in result['endpoints_verified']))}</td></tr>"
+        )
+    if isinstance(result.get("suite_counts"), dict):
+        counts_summary = ", ".join(f"{k}={v}" for k, v in result["suite_counts"].items())
+        rows += f"<tr><th>Suite record counts</th><td>{escape(counts_summary)}</td></tr>"
+    auth_banner = (
+        "<strong style='color:#0c6b3d'>Token authentication verified via Upstox OAuth2.</strong>"
+        if result.get("authentication") == "verified_oauth2"
+        else "<strong>Authentication not independently verified.</strong>"
+    )
+    with path.open("x", encoding="utf-8") as report:
+        report.write(f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Upstox delivery check</title><style>
+body{{font:16px/1.5 system-ui;background:#eff5f6;color:#16334a;margin:5% auto;max-width:52rem;padding:1rem}}
+table{{background:white;border-collapse:collapse;width:100%;table-layout:fixed}}
+th,td{{text-align:left;padding:1rem;border-bottom:1px solid #dde7eb;overflow-wrap:anywhere}}
+th{{width:32%}}strong{{color:#875000}}</style>
+<main><h1>Upstox delivery check</h1><p>Read-only diagnostic · {datetime.now(UTC).isoformat()}</p>
+<table>{rows}</table><p>{auth_banner}
+No price stored, AI analysis requested or order placed. This is not a live portfolio.</p></main></html>""")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agentic-lab",
@@ -59,7 +125,10 @@ def main(argv: list[str] | None = None) -> int:
 
     scan = sub.add_parser("scan-market", help="Compare fictional NSE/BSE shares at 09:00 IST, offline.")
     research = sub.add_parser("research-market", help="Run offline indicators, forecast comparison and simulated readers.")
-    sub.add_parser("supervised-research", help="Run or reopen fictional V2 research from a JSON request on stdin.")
+    sub.add_parser("supervised-research", help="Reopen a completed V2 research checkpoint from a JSON request.")
+    probe = sub.add_parser("omniroute-check", allow_abbrev=False,
+                           help="Check OmniRoute configuration; no requests by default.")
+    probe.add_argument("--probe", action="store_true", help="Send two non-financial challenges with explicit approval.")
     trial = sub.add_parser("paper-trial", help="Evaluate isolated fictional books. Never activate a candidate.")
     actions = trial.add_subparsers(dest="action", required=True)
     actions.add_parser("register", help="Read a preregistration plan from stdin before opening either book.")
@@ -125,7 +194,24 @@ def main(argv: list[str] | None = None) -> int:
     ingest_actions = ingest.add_subparsers(dest="ingest_action", required=True)
     ingest_bars = ingest_actions.add_parser("bars", help="Collect read-only Upstox bars into data/market/<batch_id>/.")
     ingest_bars.add_argument("--batch-dir", type=Path, required=True, help="Target batch directory for Parquet files.")
-    ingest_bars.add_argument("--token-path", type=Path, default=None, help="Mounted read-only Upstox token file.")
+    check_upstox = ingest_actions.add_parser("upstox-check", allow_abbrev=False,
+                                            help="Check one historical daily candle without storing prices.")
+    check_upstox.add_argument("--venue", choices=("NSE", "BSE"), required=True)
+    check_upstox.add_argument("--isin", required=True)
+    check_upstox.add_argument("--session", type=date.fromisoformat, required=True)
+    check_upstox.add_argument("--batch-id", required=True)
+    check_upstox.add_argument("--authorization-id", required=True)
+    check_upstox.add_argument("--report-html", type=Path, help="Save a new local, metadata-only HTML report.")
+    check_upstox.add_argument("--verify-auth", action="store_true",
+                              help="Verify Bearer token via OAuth2-protected /v2/market/status and /v2/instruments/search.")
+    check_upstox.add_argument("--full-suite", action="store_true",
+                              help="Verify OAuth2 + V3 candles + V3 LTP quotes + fundamentals + shareholding + news + FII/DII.")
+    check_upstox.add_argument("--symbol", default=None,
+                              help="Optional equity trading symbol (e.g. RELIANCE) to cross-check ISIN in instrument search.")
+    check_upstox.add_argument("--confirm-fetch", action="store_true",
+                              help="Without this flag only print the request digest for review.")
+    for command in (ingest_bars, check_upstox):
+        command.add_argument("--token-path", type=Path, help="Read-only token mount (default UPSTOX_TOKEN_FILE).")
     ingest_ev = ingest_actions.add_parser(
         "evidence", help="Write authorized disclosures, flows and macro releases from stdin JSON via RESEARCH_INGEST_URL."
     )
@@ -154,6 +240,28 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.command == "omniroute-check":
+        import asyncio
+
+        try:
+            from .llm_reader import LiveLLMReader, ReaderPermissionError, ReaderUnavailableError
+        except ImportError:
+            parser.error("Use the full research worker for OmniRoute checks.")
+        try:
+            reader = LiveLLMReader.from_env()
+            if not args.probe:
+                print(json.dumps({"configuration": "valid", "inference": "not_tested"}))
+                return 0
+            audits = asyncio.run(reader.probe_tiers())
+        except ReaderUnavailableError as exc:
+            parser.error(f"OmniRoute probe failed ({exc.category}): {exc}")
+        except (ReaderPermissionError, RuntimeError) as exc:
+            parser.error(str(exc))
+        except ValueError:
+            parser.error("Invalid OmniRoute reader configuration.")
+        print(json.dumps({"inference": "responded", "tiers": [a.model_dump(mode="json") for a in audits]}))
+        return 0
+
     if args.command == "ingest-market":
         try:
             import psycopg
@@ -179,10 +287,67 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"Use the full research worker with the pinned dependencies: {exc}")
 
         try:
+            if args.ingest_action == "upstox-check":
+                if args.report_html and args.report_html.exists():
+                    parser.error("Choose a new report path; existing reports are not overwritten.")
+                digest = upstox_check_digest(
+                    authorization_id=args.authorization_id,
+                    batch_id=args.batch_id,
+                    venue=args.venue,
+                    isin=args.isin,
+                    session=args.session,
+                    verify_auth=args.verify_auth,
+                    full_suite=args.full_suite,
+                    symbol=args.symbol,
+                )
+                preview = {"request_digest": digest, "delivery": "not_tested"}
+                if not args.confirm_fetch:
+                    _upstox_report(args.report_html, preview)
+                    print(market_json(preview))
+                    return 0
             dsn = connection_dsn("RESEARCH_INGEST", required=False)
             if not dsn:
                 parser.error("Set RESEARCH_INGEST_URL for the isolated authorization registry.")
             require_research_socket(dsn)
+            def upstox_token_path() -> Path:
+                if args.token_path is not None:
+                    return args.token_path
+                configured = os.getenv("UPSTOX_TOKEN_FILE", "").strip()
+                if not configured:
+                    raise ValidationError("Set UPSTOX_TOKEN_FILE or --token-path to a read-only Analytics Token mount.")
+                return Path(configured)
+
+            if args.ingest_action == "upstox-check":
+                coverage = (
+                    FamilyCoverage(market="partial", company="partial", participants="partial", macro="missing")
+                    if args.full_suite
+                    else FamilyCoverage(market="partial", company="missing", participants="missing", macro="missing")
+                )
+                with transaction(dsn, read_only=True) as conn:
+                    policy, terms = registered_policy(
+                        conn, authorization_id=args.authorization_id, source_id="upstox-analytics",
+                        batch_id=args.batch_id, at=datetime.now(UTC), universe="single daily delivery check",
+                        coverage=coverage,
+                    )
+
+                def check_delivery_grant() -> None:
+                    with transaction(dsn, read_only=True) as conn:
+                        require_ingestion_grants(conn, policy, terms, at=datetime.now(UTC), revisions={digest})
+
+                collector = UpstoxAnalyticsCollector(policy, check_grant=check_delivery_grant,
+                                                     token_path=upstox_token_path())
+                result = collector.check_daily_delivery(
+                    args.venue,
+                    args.isin,
+                    args.session,
+                    verify_oauth=args.verify_auth or args.full_suite,
+                    include_suite=args.full_suite,
+                    symbol=args.symbol,
+                )
+                result["request_digest"] = digest
+                _upstox_report(args.report_html, result)
+                print(market_json(result))
+                return 0
             if args.ingest_action == "verify":
                 from .research_contracts import ResearchRunRequest
                 port = HistoricalMarket(args.batch_dir)
@@ -260,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
                                                  revisions={request_digest})
 
                 check_bars()
+                if spec.get("broker", "upstox") != "upstox" or policy.source_id != "upstox-analytics":
+                    raise ValidationError("Full batch ingestion currently supports only Upstox; no broker fallback.")
                 if not isinstance(spec.get("evidence"), dict) or not spec["evidence"]:
                     raise ValidationError("Historical collection requires independently dated observation evidence.")
                 if (args.batch_dir / "manifest.json").exists() and HistoricalMarket(args.batch_dir).source != policy:
@@ -268,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
                     policy,
                     check_grant=check_bars,
                     evidence=spec.get("evidence"),
-                    token_path=args.token_path,
+                    token_path=upstox_token_path(),
                     base_url=spec.get("base_url", "https://api.upstox.com"),
                     scopes=tuple(spec.get("scopes", ("read_only_analytics",))),
                 )
@@ -364,6 +531,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except (KeyError, ValueError, ReaderPermissionError, ReaderUnavailableError, IdempotencyConflictError) as exc:
             parser.error(str(exc))
+        except ConnectionError as exc:
+            parser.error(f"Market transport unavailable ({exc}). No successful delivery confirmed.")
+        except OSError:
+            if args.ingest_action != "upstox-check":
+                raise
+            parser.error("Unable to create the local Upstox report. Check the output path and permissions.")
         except psycopg.Error:
             parser.error("Ingestion storage unavailable. Check RESEARCH_INGEST_URL and privileges.")
 

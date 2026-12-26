@@ -8,6 +8,7 @@ from statistics import fmean
 from typing import Literal
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
 
 from .cpu_training import BudgetMonitor, TrainingBudget, run_bounded_cpu_job
 from .market import market_digest
@@ -37,6 +38,14 @@ ARM_SPECS: dict[BanditArm, dict[str, int | bool]] = {
 }
 
 CONTEXT_DIM = 5  # [bias, breadth_share, trend_5_pct, volatility_pct, settled_cash_share]
+
+
+class BanditDecision(BaseModel):
+    """Immutable paper allocation evidence saved with the entry fill."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False, extra="forbid")
+    arm: BanditArm
+    context: tuple[float, ...] = Field(min_length=CONTEXT_DIM, max_length=CONTEXT_DIM)
 
 
 @dataclass(frozen=True)
@@ -189,6 +198,15 @@ def build_fictional_bandit_episode() -> tuple[BanditSessionInput, ...]:
             valid_days.append(day_cursor.isoformat())
         day_cursor += timedelta(days=1)
 
+    b_prices: list[Decimal] = [Decimal("500.00")]
+    d_prices: list[Decimal] = [Decimal("250.00")]
+    for i in range(12):
+        volatile_i = (i % 3 == 1)
+        b_prices.append(b_prices[-1] + (Decimal("-8.00") if volatile_i else Decimal("9.00")))
+        d_prices.append(d_prices[-1] + (Decimal("-5.00") if volatile_i else Decimal("6.00")))
+
+    unpriced_open_idx = 10  # Session 10 opening is missing -> Session 9 next_open_marks are None!
+
     for i in range(12):
         d_str = valid_days[i]
         next_d_str = valid_days[i + 1]
@@ -205,19 +223,18 @@ def build_fictional_bandit_episode() -> tuple[BanditSessionInput, ...]:
         top_code = "B" if i % 2 == 0 else "D"
         top_venue: Literal["NSE", "BSE"] = "NSE" if top_code == "B" else "BSE"
 
-        b_open = Decimal("500.00") + Decimal(i * 2)
-        d_open = Decimal("250.00") + Decimal(i)
-        quotes = {
-            ("B", "NSE"): Opening(known_at=open_at, price=b_open, capacity=100),
-            ("D", "BSE"): Opening(known_at=open_at, price=d_open, capacity=100),
-        }
-        # Session 9 has missing next-day marks (unresolved!)
-        if i == 9:
-            next_marks: dict[str, Decimal | None] = {"B": None, "D": None}
-        elif volatile:
-            next_marks = {"B": b_open - Decimal("8.00"), "D": d_open - Decimal("5.00")}
+        if i == unpriced_open_idx:
+            quotes: dict[tuple[str, str], Opening] = {}
         else:
-            next_marks = {"B": b_open + Decimal("9.00"), "D": d_open + Decimal("6.00")}
+            quotes = {
+                ("B", "NSE"): Opening(known_at=open_at, price=b_prices[i], capacity=100),
+                ("D", "BSE"): Opening(known_at=open_at, price=d_prices[i], capacity=100),
+            }
+
+        if (i + 1) == unpriced_open_idx:
+            next_marks: dict[str, Decimal | None] = {"B": None, "D": None}
+        else:
+            next_marks = {"B": b_prices[i + 1], "D": d_prices[i + 1]}
 
         rows.append(BanditSessionInput(
             session=d_str,
@@ -233,6 +250,25 @@ def build_fictional_bandit_episode() -> tuple[BanditSessionInput, ...]:
             next_open_marks=next_marks,
         ))
     return tuple(rows)
+
+
+def validate_bandit_episode_parity(episode: tuple[BanditSessionInput, ...]) -> None:
+    """Enforce single-instant price truth: step i next_open_marks MUST equal step i+1 open_quotes at the same 09:16 instant."""
+    for i in range(len(episode) - 1):
+        cur_step = episode[i]
+        nxt_step = episode[i + 1]
+        if cur_step.next_mark_at != nxt_step.open_at:
+            continue
+        seen_codes = set(cur_step.next_open_marks) | {code for code, _ in nxt_step.open_quotes}
+        for code in sorted(seen_codes):
+            nxt_quotes = [q.price for (c, _v), q in nxt_step.open_quotes.items() if c == code]
+            expected = nxt_quotes[0] if nxt_quotes else None
+            actual = cur_step.next_open_marks.get(code)
+            if actual != expected:
+                raise ValidationError(
+                    f"Single-instant price mismatch at {nxt_step.open_at.isoformat()} for {code}: "
+                    f"step[{i}].next_open_marks={actual} != step[{i + 1}].open_quotes={expected}"
+                )
 
 
 def _compute_net_reward(
@@ -261,6 +297,7 @@ def simulate_disposable_policy(
     alpha: float = 0.5,
     monitor: BudgetMonitor | None = None,
 ) -> tuple[PolicyEpisodeSummary, SeededLinUCB | None]:
+    validate_bandit_episode_parity(episode)
     initial_cash = Decimal("100000.00")
     balance = Balance(cash=initial_cash, unsettled=Decimal("0.00"))
     peak_equity = initial_cash
@@ -478,11 +515,17 @@ def run_contextual_bandit_benchmark(
 
         # 2. Verify delayed observation: perturbing Day 0's outcome (ready at Day 1 09:16) cannot change Day 1 09:00's arm!
         ep_orig = episode[:2]
+        pert_quotes_d1 = {
+            k: Opening(known_at=q.known_at, price=Decimal("999.00"), capacity=q.capacity)
+            for k, q in episode[1].open_quotes.items()
+        }
         ep_pert = (
             BanditSessionInput(
                 **{**episode[0].__dict__, "next_open_marks": {"B": Decimal("999.00"), "D": Decimal("999.00")}},
             ),
-            episode[1],
+            BanditSessionInput(
+                **{**episode[1].__dict__, "open_quotes": pert_quotes_d1},
+            ),
         )
         _, b_orig = simulate_disposable_policy(ep_orig, policy_kind="bandit", seed=0)
         _, b_pert = simulate_disposable_policy(ep_pert, policy_kind="bandit", seed=0)

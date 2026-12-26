@@ -85,7 +85,8 @@ def _single_positions(snapshot: dict, previous: dict | None) -> list[dict]:
 def _verified_plan(research: ResearchStep) -> PlanReview:
     """A stored forecast alone is not authority to select a new position."""
     if research.estimates:
-        joined = join_research(research.context, research.attempts)
+        joined = join_research(research.context, research.attempts,
+                               deferred=research.reader_plan.deferred_roles if research.reader_plan else ())
         candidates = research.context.screen().ranked
         if (joined.objections or joined.attempts != research.attempts
                 or [e.code for e in research.estimates] != [r.candidate.security.code for r in candidates]):
@@ -296,6 +297,8 @@ def advance_book(
         prior = _review_input(conn, scope, step, history)
 
     research = log.restore(checkpoint)
+    if log.saved_purpose == "research_only":
+        raise IdempotencyConflictError("Research-only runs cannot advance a paper book.")
     if not research or not (research.estimates or research.stage == "blocked"):
         raise IdempotencyConflictError("An original, completed research verdict is required.")
     screen = research.context.screen()

@@ -18,7 +18,7 @@ from prometheus_client.parser import text_string_to_metric_families
 import psycopg
 from psycopg import sql
 
-from agentic_trading_lab.connected_market import ExperimentLog, create_market_app
+from agentic_trading_lab.connected_market import ExperimentLog, create_fixture_market_app as create_market_app
 from agentic_trading_lab.fictional_market import market_day, opening_observations
 from agentic_trading_lab.investor_relay import create_viewer_relay
 from agentic_trading_lab.market import Policy, scan_market
@@ -27,6 +27,7 @@ from agentic_trading_lab.portfolio import plan_entry
 from agentic_trading_lab.research_context import freeze_research
 from agentic_trading_lab.research_contracts import ResearchRunRequest
 from agentic_trading_lab.research_runs import ControlRequest, ResearchLog, change_control, research_run
+from agentic_trading_lab.market_snapshot import FictionalMarket
 from agentic_trading_lab.run_status import system_readiness, verified_export
 from agentic_trading_lab.simulator import Balance, IdempotencyConflictError
 from agentic_trading_lab.specialists import MockReader, ReaderPort
@@ -58,6 +59,15 @@ class FrozenEntryTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("R2P_MIGRATION_TEST") == "1", "Needs a disposable migration cluster.")
 class SupervisedBookTests(unittest.TestCase):
+    def test_missing_source_or_reader_cannot_create_a_run(self):
+        request = request_for()
+        for options in ({"reader": MockReader()}, {"port": FictionalMarket(request.session)}):
+            with self.assertRaisesRegex(ValueError, "explicit"):
+                asyncio.run(research_run(request, reader_dsn=self.dsn, checkpoint_dsn=self.dsn, **options))
+        with psycopg.connect(self.dsn) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.runs").fetchone(), (0,))
+            self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.books").fetchone(), (0,))
+
     def setUp(self):
         socket = "host=/run/r2p-test connect_timeout=3"
         database = f"portfolio_test_{uuid4().hex}"
@@ -76,7 +86,8 @@ class SupervisedBookTests(unittest.TestCase):
         return TestClient(app, headers={"Authorization": "Bearer test"})
 
     def research(self, request, reader=None):
-        return asyncio.run(research_run(request, reader_dsn=self.dsn, checkpoint_dsn=self.dsn, reader=reader))
+        return asyncio.run(research_run(request, reader_dsn=self.dsn, checkpoint_dsn=self.dsn,
+                                        port=FictionalMarket(request.session), reader=reader or MockReader()))
 
     def post(self, request, step, generation=0):
         return self.client.post("/market/v2/advance", json={
@@ -352,6 +363,7 @@ class SupervisedBookTests(unittest.TestCase):
             self.assertEqual((result["data_class"], result["currency"], result["research"]),
                              ("fictional", "INR", "complete"))
             self.assertEqual(len(result["findings"]), 15)
+            self.assertEqual(result["markets"]["price_series"], [])
             self.assertEqual(result["coverage"]["securities"], 6)
             self.assertTrue(result["recorded_at"].endswith("+05:30"))
             last = result["history"][-1]

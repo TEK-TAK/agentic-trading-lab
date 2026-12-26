@@ -1,6 +1,7 @@
 """Chronological, fictional policy trials. No fitted model is installed in the worker."""
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -16,7 +17,7 @@ from sklearn.preprocessing import StandardScaler
 from .exposure_graph import RelationshipPack, build_exposure_graph
 from .fictional_market import A, B, C, D, E, F, SESSIONS, market_day
 from .fundamental_features import FundamentalMacroPack, normalize_pct
-from .market import NOTIONAL_INR, MarketScreen, Move, market_digest
+from .market import NOTIONAL_INR, MarketScreen, Move, market_digest, screen_market
 from .offline_research import Indicators, indicators
 from .research_contracts import Identifier, Probability, Text, _Contract, _Record
 from .retrieval import session_cutoff_ist
@@ -421,3 +422,149 @@ def walk_forward(
                 "candidate": float(sigmoid.predict_proba(raw)[0, 1]),
             }
     return folds
+
+
+def leave_one_input_out_attribution(
+    plan: TrialPlan,
+    *,
+    fundamentals_pack: FundamentalMacroPack | None = None,
+    relationships: RelationshipPack | None = None,
+) -> dict[str, object]:
+    """Deterministically attribute candidate score and Brier deltas by removing one input at a time."""
+    samples = training_sample(plan, fundamentals_pack=fundamentals_pack, relationships=relationships)
+    if not samples:
+        raise ValidationError("Insufficient training samples for leave-one-input-out attribution.")
+    f_names = _feature_names(samples[0].features, samples[0].shadow_features)
+    by_date: dict[date, list] = defaultdict(list)
+    for row in samples:
+        by_date[row.session].append(row)
+
+    def _eligible_group(group: list[TrainingRow], boundary: date) -> bool:
+        at = session_cutoff_ist(boundary.isoformat(), "09:00")
+        return all(
+            row.target_end < boundary and row.known_at is not None and row.known_at < at and row.rose is not None
+            for row in group
+        )
+
+    def _fit_and_predict_masked(drop_idx: int | None) -> dict[tuple[str, str], tuple[float, bool | None]]:
+        preds: dict[tuple[str, str], tuple[float, bool | None]] = {}
+        for day in plan.test_sessions:
+            screen = screen_market(market_day(day.isoformat()), plan.market)
+            earlier = sorted(d for d in by_date if d < day and _eligible_group(by_date[d], day))
+            if len(earlier) <= plan.calibration_sessions:
+                continue
+            calibration = earlier[-plan.calibration_sessions:]
+            fitting = [d for d in earlier[:-plan.calibration_sessions] if _eligible_group(by_date[d], calibration[0])]
+            train = [r for d in fitting for r in by_date[d]]
+            calibrate = [r for d in calibration for r in by_date[d]]
+            if len(calibration) != plan.calibration_sessions or any({r.rose for r in g} != {False, True} for g in (train, calibrate)):
+                continue
+
+            def _vec(r_feat, r_shad) -> list[float]:
+                vals = list(_values(r_feat, r_shad))
+                if drop_idx is not None:
+                    vals.pop(drop_idx)
+                return vals
+
+            scale = StandardScaler()
+            x_tr = scale.fit_transform([_vec(r.features, r.shadow_features) for r in train])
+            x_cal = scale.transform([_vec(r.features, r.shadow_features) for r in calibrate])
+            if plan.candidate == "lightgbm-sigmoid-v1":
+                from lightgbm import LGBMClassifier
+
+                clf = LGBMClassifier(
+                    n_estimators=25, max_depth=3, learning_rate=0.1, min_child_samples=1,
+                    min_data_in_bin=1, subsample_for_bin=200, deterministic=True,
+                    force_col_wise=True, n_jobs=1, random_state=0, verbose=-1,
+                ).fit(x_tr, [r.rose for r in train])
+                cal_raw = clf.predict(x_cal, raw_score=True).reshape(-1, 1)
+            else:
+                clf = LogisticRegression(solver="lbfgs", max_iter=500).fit(x_tr, [r.rose for r in train])
+                cal_raw = clf.decision_function(x_cal).reshape(-1, 1)
+            sig = LogisticRegression(solver="lbfgs", max_iter=500).fit(cal_raw, [r.rose for r in calibrate])
+
+            settled_lookup = {r.code: r.rose for r in by_date.get(day, ())}
+            u_moves = {
+                item.candidate.security.code: item.candidate.history
+                for item in (*screen.ranked, *screen.excluded)
+                if item.candidate.security.code in plan.universe
+            }
+            m_moves = tuple(screen.benchmarks.get("market", ()))
+            for ranked in screen.ranked:
+                cand = ranked.candidate
+                if cand.security.code not in plan.universe:
+                    continue
+                feats = indicators(cand.history, screen.benchmarks["sector"], screen.cutoff)
+                shad = shadow_features_at_cutoff(
+                    plan.shadow_feature_family,
+                    code=cand.security.code,
+                    moves=cand.history,
+                    universe_moves=u_moves,
+                    market_moves=m_moves,
+                    cutoff=screen.cutoff,
+                    fundamentals_pack=fundamentals_pack,
+                    relationships=relationships,
+                )
+                x_te = scale.transform([_vec(feats, shad)])
+                raw = (
+                    clf.predict(x_te, raw_score=True).reshape(-1, 1)
+                    if plan.candidate == "lightgbm-sigmoid-v1"
+                    else clf.decision_function(x_te).reshape(-1, 1)
+                )
+                prob = float(sig.predict_proba(raw)[0, 1])
+                preds[(day.isoformat(), cand.security.code)] = (prob, settled_lookup.get(cand.security.code))
+        return preds
+
+    full_preds = _fit_and_predict_masked(None)
+    matched_keys = sorted(full_preds)
+    if not matched_keys:
+        raise ValidationError("No matched fold predictions produced for leave-one-out attribution.")
+
+    full_scored = [(p, r) for p, r in (full_preds[k] for k in matched_keys) if r is not None]
+    full_brier = fmean((p - float(r)) ** 2 for p, r in full_scored) if full_scored else None
+
+    attributions: list[dict[str, object]] = []
+    for idx, name in enumerate(f_names):
+        ablated = _fit_and_predict_masked(idx)
+        shared = [k for k in matched_keys if k in ablated]
+        prob_deltas = [full_preds[k][0] - ablated[k][0] for k in shared]
+        mean_abs_delta = fmean(abs(d) for d in prob_deltas) if prob_deltas else 0.0
+        mean_signed_delta = fmean(prob_deltas) if prob_deltas else 0.0
+        ablated_scored = [(ablated[k][0], full_preds[k][1]) for k in shared if full_preds[k][1] is not None]
+        ablated_brier = fmean((p - float(r)) ** 2 for p, r in ablated_scored) if ablated_scored else None
+        brier_contribution = (
+            (ablated_brier - full_brier)
+            if (ablated_brier is not None and full_brier is not None)
+            else None
+        )
+        attributions.append({
+            "input_name": name,
+            "matched_pairs": len(shared),
+            "mean_signed_probability_delta": round(mean_signed_delta, 8),
+            "mean_abs_probability_delta": round(mean_abs_delta, 8),
+            "brier_without_input": round(ablated_brier, 8) if ablated_brier is not None else None,
+            "brier_improvement_from_input": round(brier_contribution, 8) if brier_contribution is not None else None,
+        })
+
+    return {
+        "trial_id": plan.trial_id,
+        "candidate": plan.candidate,
+        "shadow_feature_family": plan.shadow_feature_family,
+        "matched_pairs": len(matched_keys),
+        "full_model_brier": round(full_brier, 8) if full_brier is not None else None,
+        "inputs": attributions,
+    }
+
+
+def validate_unseen_draft_trial(plan: TrialPlan, *, earliest_unseen_start: date, reserved_holdouts: Sequence[date] = ()) -> TrialPlan:
+    """Enforce that a trial derived from a drift draft evaluates strictly on unseen post-window sessions."""
+    if plan.test_sessions[0] < earliest_unseen_start:
+        raise ValidationError(
+            f"Draft trial test_sessions[0] ({plan.test_sessions[0]}) precedes earliest_unseen_evaluation_start ({earliest_unseen_start})."
+        )
+    overlap = set(plan.test_sessions) & set(reserved_holdouts)
+    if overlap:
+        raise ValidationError(f"Draft trial reuses reserved holdout dates: {sorted(d.isoformat() for d in overlap)}.")
+    return plan
+
+

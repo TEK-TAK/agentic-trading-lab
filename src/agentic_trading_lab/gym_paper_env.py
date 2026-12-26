@@ -1,8 +1,10 @@
 """Gymnasium paper-trading environment wrapping the multi-position simulator and risk vetoes."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+import math
 from typing import Any, Literal
 
 import numpy as np
@@ -28,7 +30,7 @@ from .multi_position import (
     _risk,
 )
 from .retrieval import session_cutoff_ist
-from .simulator import Opening, ReconciliationError, _q2
+from .simulator import Opening, ReconciliationError, ValidationError, _q2
 
 ACTION_NAMES = (
     "HOLD_OR_SETTLE",
@@ -99,14 +101,20 @@ def build_fictional_rl_episode(
     include_missing_mark_step: bool = True,
     include_partial_fill_step: bool = True,
 ) -> tuple[GymSessionStep, ...]:
-    """Construct a deterministic fictional multi-session episode with T+1, partial fills, and missing marks."""
+    """Construct a deterministic fictional multi-session episode with disjoint dates and paths per variant."""
     tz = session_cutoff_ist("2026-12-17", "09:00").tzinfo
-    day = datetime(2026, 11, 2, tzinfo=tz).date() + timedelta(days=variant * 7)
+    stride_days = math.ceil(num_sessions * 7 / 5) + 7
+    day = datetime(2026, 11, 2, tzinfo=tz).date() + timedelta(days=variant * stride_days)
     sessions: list[str] = []
     while len(sessions) < num_sessions:
         if day.weekday() < 5:
             sessions.append(day.isoformat())
         day += timedelta(days=1)
+
+    b_base = Decimal("500.00") + Decimal(variant * 17)
+    e_base = Decimal("250.00") + Decimal(variant * 9)
+    b_slope = 3 + (variant % 3)
+    e_slope = 2 + (variant % 2)
 
     steps: list[GymSessionStep] = []
     for idx, s_day in enumerate(sessions):
@@ -119,7 +127,7 @@ def build_fictional_rl_episode(
             issuer="Baywing",
             sector="Passenger airlines",
             venue="NSE",
-            expected_net_inr=90 if shock else 240,
+            expected_net_inr=90 if shock else (240 + variant * 5),
             momentum_5_pct=-1.2 if shock else 1.8,
             est_cost_inr=Decimal("18.00"),
         )
@@ -128,13 +136,13 @@ def build_fictional_rl_episode(
             issuer="Elm Freight",
             sector="Air cargo",
             venue="NSE",
-            expected_net_inr=180 if shock else 160,
+            expected_net_inr=180 if shock else (160 + variant * 3),
             momentum_5_pct=0.9 if shock else 1.1,
             est_cost_inr=Decimal("20.00"),
         )
 
-        b_open = Decimal("500.00") + Decimal(idx * 3)
-        e_open = Decimal("250.00") + Decimal(idx * 2)
+        b_open = b_base + Decimal(idx * b_slope)
+        e_open = e_base + Decimal(idx * e_slope)
         # Step 2 has constrained liquidity (capacity=6 shares) to exercise partial fills!
         b_cap = 6 if (include_partial_fill_step and idx == 2) else 200
         e_cap = 8 if (include_partial_fill_step and idx == 2) else 200
@@ -164,6 +172,31 @@ def build_fictional_rl_episode(
             due_exit_codes=due_out,
         ))
     return tuple(steps)
+
+
+def validate_disjoint_rl_splits(
+    *splits: Sequence[tuple[GymSessionStep, ...]],
+) -> None:
+    """Reject RL evaluation splits that share session dates or candidate price trajectories."""
+    seen_dates: set[str] = set()
+    seen_paths: set[tuple] = set()
+    for split_idx, episodes in enumerate(splits):
+        for ep in episodes:
+            ep_dates = {step.session for step in ep}
+            overlap = seen_dates & ep_dates
+            if overlap:
+                raise ValidationError(
+                    f"RL split {split_idx} shares session dates with an earlier split: {sorted(overlap)[:3]}"
+                )
+            seen_dates.update(ep_dates)
+
+            path_sig = tuple(
+                tuple((k, str(q.price)) for k, q in sorted(step.open_quotes.items()))
+                for step in ep
+            )
+            if path_sig in seen_paths:
+                raise ValidationError(f"RL split {split_idx} duplicates an identical candidate price path.")
+            seen_paths.add(path_sig)
 
 
 def make_paper_trading_env(
@@ -261,12 +294,12 @@ def make_paper_trading_env(
             # Settle prior day's unsettled proceeds ONLY when checking next cutoff's pre-open budget,
             # unless force_intraday_unsettled was left on self.balance before cutoff.
             avail = self.balance.available
-            if self.risk.blocks:
+            if self.risk.blocks or any(p.mark is None for p in self.positions):
                 return mask
 
             cur = self._episode[self._step_idx]
             exp_tuples = [
-                (p.issuer, p.sector, p.shares * p.mark)
+                (p.code, p.issuer, p.sector, p.shares * p.mark)
                 for p in self.positions if p.mark is not None
             ]
             for act_id, slot_idx, notional in (
@@ -277,7 +310,7 @@ def make_paper_trading_env(
                 cand = cur.candidates[slot_idx]
                 est_fee = _assess(RL_BUY_SCHEDULE, notional).total
                 needed = notional + max(cand.est_cost_inr, est_fee)
-                cap_err = _cap(exp_tuples, cand.issuer, cand.sector, notional)
+                cap_err = _cap(exp_tuples, cand.code, cand.issuer, cand.sector, notional)
                 if needed <= avail and cap_err is None:
                     mask[act_id] = True
             return mask
@@ -335,15 +368,16 @@ def make_paper_trading_env(
             step_fills: list[Fill] = []
             debited_dp: set[str] = set()
 
-            # 1. Execute mandatory due exits OR action 4 (50% reduction / exit) first!
+            # 1. Execute mandatory due exits STRICTLY FIRST before partial reductions (action 4) or entries!
             #    Note: proceeds from today's 09:16 sale enter `unsettled` (T+1) and CANNOT fund today's buy!
             survivors: list[Position] = []
             for pos in start_positions:
-                wanted_sell = pos.due
-                if act == 4:
-                    wanted_sell = max(wanted_sell, (pos.shares + 1) // 2)
-                elif pos.code in cur.due_exit_codes:
+                if pos.code in cur.due_exit_codes:
                     wanted_sell = pos.shares
+                elif act == 4:
+                    wanted_sell = max(pos.due, (pos.shares + 1) // 2)
+                else:
+                    wanted_sell = pos.due
 
                 quote = cur.open_quotes.get(pos.key)
                 sold = 0
@@ -384,6 +418,7 @@ def make_paper_trading_env(
 
             # 2. Evaluate and independently veto/execute buy actions (1, 2, 3)
             open_risk = _risk(self.balance.cash, survivors, start_eq, self.risk.peak_equity)
+            has_prior_missing_mark = any(p.mark is None for p in start_positions) or any(p.mark is None for p in survivors)
             if act in (1, 2, 3):
                 slot_idx = 0 if act in (1, 2) else 1
                 notional = Decimal("5000") if act in (1, 3) else Decimal("10000")
@@ -392,15 +427,16 @@ def make_paper_trading_env(
                 reserve_needed = notional + max(cand.est_cost_inr, est_fee)
 
                 exp_before = [
-                    (p.issuer, p.sector, p.shares * p.mark)
+                    (p.code, p.issuer, p.sector, p.shares * p.mark)
                     for p in survivors if p.mark is not None
                 ]
-                if open_risk.blocks:
-                    step_vetoes.append(f"risk_block:{','.join(open_risk.blocks)}")
+                if open_risk.blocks or has_prior_missing_mark:
+                    reasons = open_risk.blocks or ["Missing holding mark"]
+                    step_vetoes.append(f"risk_block:{','.join(reasons)}")
                 elif reserve_needed > self.balance.available:
                     step_vetoes.append("insufficient_settled_cash_or_t1_unsettled")
                 else:
-                    cap_veto = _cap(exp_before, cand.issuer, cand.sector, notional)
+                    cap_veto = _cap(exp_before, cand.code, cand.issuer, cand.sector, notional)
                     if cap_veto is not None:
                         step_vetoes.append(f"limit_veto:{cap_veto}")
                     else:
@@ -419,7 +455,7 @@ def make_paper_trading_env(
                                 buy_act = "BUY" if qty == wanted_qty else "PARTIAL BUY"
                                 fill = _fill(cand.code, RL_BUY_SCHEDULE, buy_act, qty, exec_px, quote.price)
                                 total_cost = fill.turnover + fill.charges
-                                post_cap = _cap(exp_before, cand.issuer, cand.sector, fill.turnover)
+                                post_cap = _cap(exp_before, cand.code, cand.issuer, cand.sector, fill.turnover)
                                 if post_cap is not None:
                                     step_vetoes.append(f"limit_veto:{post_cap}")
                                 elif total_cost > self.balance.available:

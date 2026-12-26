@@ -11,7 +11,7 @@ import httpx
 from mlflow.exceptions import MlflowException
 import psycopg
 
-from agentic_trading_lab.connected_market import ExperimentLog, create_market_app
+from agentic_trading_lab.connected_market import ExperimentLog, create_fixture_market_app as create_market_app, start_private_api
 from agentic_trading_lab.fictional_market import PORTFOLIOS, market_day, opening_observations, review_times, verify_receipt
 from agentic_trading_lab.market import market_json, review_decision, scan_market
 from agentic_trading_lab.portfolio import CLOCK, _BALANCE, _advance, plan_entry
@@ -24,6 +24,41 @@ from agentic_trading_lab.simulator import (
 
 
 class ConnectedMarketTests(unittest.TestCase):
+    def test_current_mode_rejects_mock_or_missing_mission_before_storage(self):
+        from tests.test_llm_reader import GATEWAY, RUNTIME
+
+        config = {**RUNTIME, "READER_API_BASE": GATEWAY, "READER_MODEL": "vio/analyst",
+                  "MARKET_MEMORY": "supervised", "MARKET_DATA_MODE": "current-research"}
+        with patch.dict("os.environ", config, clear=True), \
+                patch("agentic_trading_lab.connected_market._rotate_token", side_effect=AssertionError), \
+                patch("psycopg.connect", side_effect=AssertionError):
+            with patch.dict("os.environ", MARKET_READER="mock"), self.assertRaisesRegex(RuntimeError, "reader"):
+                start_private_api()
+            with patch.dict("os.environ", MARKET_READER="live_llm"), self.assertRaisesRegex(RuntimeError, "configuration"):
+                start_private_api()
+
+    def test_fixture_mode_cannot_implicitly_select_a_reader(self):
+        for reader in ("", "live_llm"):
+            with patch.dict("os.environ", MARKET_DATA_MODE="fixture-test", MARKET_READER=reader), \
+                    self.assertRaisesRegex(RuntimeError, "explicit mock reader"):
+                start_private_api()
+
+    def test_unconfigured_deployment_does_not_start_a_demo_or_consume_credentials(self):
+        with patch.dict("os.environ", {"MARKET_MEMORY": "supervised"}, clear=True), \
+                patch("agentic_trading_lab.connected_market._rotate_token", side_effect=AssertionError), \
+                patch("psycopg.connect", side_effect=AssertionError), \
+                TestClient(start_private_api()) as client:
+            health = client.get("/health").json()
+            self.assertEqual(client.get("/ready").status_code, 503)
+            self.assertFalse(health["data_ready"])
+            self.assertFalse(health["llm_enabled"])
+            for path in ("/market", "/market/v2/start", "/market/v2/collections/preview",
+                         "/market/v2/event-research", "/market/v2/advance"):
+                response = client.post(path, json=self.scenario)
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("source", response.json()["detail"])
+            self.assertEqual(client.get("/market/v2/investor/runs").status_code, 503)
+
     def setUp(self):
         self.tracker = Mock(spec=ExperimentLog)
         self.tracker.record.return_value = "fictional-run"

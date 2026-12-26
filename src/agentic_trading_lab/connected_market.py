@@ -31,8 +31,9 @@ from .portfolio import CLOCK, portfolio_book
 from .pre_decision import PlanReview, prepare_plan
 from .research_memory import ResearchMemory
 from .research_pool import ResearchBusy, ResearchPools
+from .session_acquisition import SessionFeed
 from .simulator import IdempotencyConflictError, ReconciliationError, ValidationError
-from .specialists import ReaderPort
+from .specialists import MockReader, ReaderPort
 from .supervised_api import ManualRuns, install_routes
 
 _STAGES = Counter("market_stage_completed_total", "Completed fictional graph steps.", ("stage",))
@@ -184,12 +185,12 @@ class ExperimentLog:
             return run_id
 
 
-def create_market_app(
+def create_fixture_market_app(
     *, token: str, experiments: ExperimentLog | None = None, memory: ResearchMemory | None = None,
     portfolio_enabled: bool = False, supervised_dsn: str | None = None,
     reader_dsn: str | None = None, reader: ReaderPort | None = None,
     retry_tracking: Callable[[str, str], dict] | None = None, viewer_token: str | None = None,
-    replay_dsn: str | None = None,
+    replay_dsn: str | None = None, session_feed: SessionFeed | None = None,
 ) -> FastAPI:
     if portfolio_enabled and (memory is None or not memory.recall):
         raise RuntimeError("Portfolio mode requires the isolated recall database.")
@@ -204,7 +205,7 @@ def create_market_app(
         # Direct factory tests can omit ASGI lifespan. The private deployment
         # always uses the pools and fails closed if lifespan was disabled.
         jobs = ManualRuns(pools.writer if deployed else supervised_dsn,
-                          pools.reader if deployed else reader_dsn, reader,
+                          pools.reader if deployed else reader_dsn, reader if reader is not None else MockReader(),
                           replay_dsn=pools.replay if deployed else replay_dsn)
 
     @asynccontextmanager
@@ -253,7 +254,7 @@ def create_market_app(
                                 headers={"Retry-After": "1"})
 
         install_routes(app, jobs, guard, bearer_guard(token, viewer_token, read_only=True), retry_tracking,
-                       replay=pools.replay)
+                       replay=pools.replay, session_feed=session_feed)
 
     @app.post("/market", dependencies=[Depends(guard)])
     def analyse(request: MarketRequest | HistoryRequest | ReopenRequest | PortfolioRequest) -> Response:
@@ -339,6 +340,39 @@ def _rotate_token(path: Path) -> str:
 
 def start_private_api() -> FastAPI:
     """Rotate credentials in the isolated project's in-memory volumes on each start."""
+    if os.getenv("MARKET_DATA_MODE") == "current-research":
+        from .current_startup import start_current_api
+
+        return start_current_api(_rotate_token)
+
+    if os.getenv("MARKET_DATA_MODE") in ("forward_paper", "shadow_live"):
+        from .virtual_market_runtime import start_virtual_paper_api
+
+        return start_virtual_paper_api(_rotate_token)
+
+    # The existing manual API is a fixture lab, not a source of market observations.
+    # Keep process liveness separate from readiness to serve financial data.
+    if os.getenv("MARKET_DATA_MODE") != "fixture-test":
+        app = FastAPI(title="Market worker", docs_url=None, redoc_url=None, openapi_url=None)
+        reason = "No authorized market source connected. Research and paper execution are unavailable."
+
+        @app.get("/health")
+        def health():
+            return {"status": "unconfigured", "data_ready": False, "reason": reason,
+                    "llm_enabled": False, "live_orders_enabled": False}
+
+        @app.get("/ready")
+        def readiness():
+            return JSONResponse(health(), 503, headers={"Cache-Control": "no-store"})
+
+        @app.api_route("/market/{path:path}", methods=["GET", "POST"])
+        @app.post("/market")
+        def unavailable():
+            raise HTTPException(503, reason, headers={"Cache-Control": "no-store"})
+
+        return app
+    if os.getenv("MARKET_READER") != "mock":
+        raise RuntimeError("The isolated fixture test requires an explicit mock reader.")
     mode = os.getenv("MARKET_MEMORY")
     if mode == "supervised":
         writer = connection_dsn("RESEARCH_V2_CHECKPOINT")
@@ -349,30 +383,22 @@ def start_private_api() -> FastAPI:
         viewer_dir = Path("/run/market/viewer")
         if operator_dir.samefile(viewer_dir):
             raise RuntimeError("The operator and viewer require separate credential mounts.")
-        reader_mode = os.getenv("MARKET_READER", "mock").strip()
         replay_mode = os.getenv("MARKET_REPLAY", "off")
-        if replay_mode != "off" and (replay_mode != "oil-fx.v1" or reader_mode != "mock"):
+        if replay_mode not in ("off", "oil-fx.v1"):
             raise RuntimeError("Only oil-fx.v1 with the offline reader supports replay.")
         replay = connection_dsn("RESEARCH_V2_REPLAY") if replay_mode == "oil-fx.v1" else None
-        live_reader: ReaderPort | None = None
-        if reader_mode == "live_llm":
-            from .llm_reader import LiveLLMReader
-
-            live_reader = LiveLLMReader.from_env()
-        elif reader_mode != "mock":
-            raise RuntimeError("Unsupported MARKET_READER mode; expected mock or live_llm.")
-        return create_market_app(
+        return create_fixture_market_app(
             token=_rotate_token(operator_dir / "operator_token"),
             viewer_token=_rotate_token(viewer_dir / "viewer_token"),
-            supervised_dsn=writer, reader_dsn=reader, reader=live_reader, replay_dsn=replay,
+            supervised_dsn=writer, reader_dsn=reader, replay_dsn=replay,
         )
     token = _rotate_token(Path("/run/market/token"))
     if mode is None:
-        return create_market_app(token=token)
+        return create_fixture_market_app(token=token)
     if mode not in ("postgres", "recall", "portfolio"):
         raise RuntimeError("Unsupported MARKET_MEMORY mode.")
     dsn = connection_dsn("RESEARCH_DB")
     if not dsn:
         raise RuntimeError("Research database configuration required.")
     memory = ResearchMemory(dsn, recall=mode in ("recall", "portfolio"))
-    return create_market_app(token=token, memory=memory, portfolio_enabled=mode == "portfolio")
+    return create_fixture_market_app(token=token, memory=memory, portfolio_enabled=mode == "portfolio")

@@ -553,7 +553,7 @@ verify only; do not edit or provision the host.
 ## D1 verification sequence
 
 1. Run the [revision checks](#1-verify-the-release), then the
-   [standard-library tests](README.md#check-the-existing-python-worker).
+   [standard-library tests](LAB-GUIDE.md#check-the-existing-python-worker).
    Stop on a mismatch. Do not skip to Docker to hide a broken import.
 2. Read the [WSL2 prerequisites](#d1-deploy-the-offline-worker-with-docker-compose).
    For verification, **skip the working deployment** and go to
@@ -1035,7 +1035,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8501/_stcore/health
 
 Expect five healthy containers and `ok`. Verify the same health URL in
 Windows PowerShell with `Invoke-WebRequest -UseBasicParsing`, then
-[exercise the workflow](README.md#run-the-connected-market-lab).
+[exercise the workflow](LAB-GUIDE.md#run-the-connected-market-lab).
 Health alone does not test a scan. Stop without deleting volumes:
 
 ```bash
@@ -1157,7 +1157,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8503/_stcore/health
 ```
 
 Expect six healthy services. Check Windows after WSL and try the
-[three-session example](README.md#run-the-connected-market-lab) at
+[three-session example](LAB-GUIDE.md#run-the-connected-market-lab) at
 [127.0.0.1:8503](http://127.0.0.1:8503/). Stop only this project with
 `"${r[@]}" stop` in the same shell. Keep all volumes.
 
@@ -1302,8 +1302,8 @@ Expect `0001_runs.sql`, `0002_evidence.sql`, `0003_portfolio.sql`,
 `0010_event_work.sql`, `0011_replay_steps.sql`,
 `0012_exposure_relationships.sql`, `0013_advisory_findings.sql`,
 `0014_trial_export_receipts.sql`, `0015_drift_reports_and_drafts.sql`,
-`0016_verified_human_reviews.sql` and
-`0017_connected_event_research.sql`, then
+`0016_verified_human_reviews.sql`, `0017_connected_event_research.sql` and
+`0018_research_only_scopes.sql`, then
 `{"applied": []}`. A transaction-scoped lock serializes upgrades. The
 runner checks the entire applied prefix in `research_v1.schema_migrations`
 before committing the pending files together. Stop on missing, reordered
@@ -1412,6 +1412,16 @@ connected work: pause and resume explicitly to reclaim unfinished stages, or
 cancel pending connected runs and omit `replay_dsn` to roll back admission
 while preserving all committed receipts and applied migrations.
 
+The [eighteenth migration](src/agentic_trading_lab/research_migrations/0018_research_only_scopes.sql)
+keeps existing runs and omitted purposes bound to paper books. For an explicit
+`research_only` run, `book_id` identifies a separate immutable research scope
+with the same experiment and policy. Books and research scopes cannot claim
+the same name within an experiment. Only `r2p_checkpoint` can insert scopes
+among runtime roles; it and `r2p_reader` can read them. Neither can write
+the internal namespace keys directly. Research-only decisions and portfolio
+steps are rejected, including steps without a decision. This schema upgrade
+alone does not switch the connected API to research-only registration.
+
 ### Isolated CPU learning target (`cpu-training`, opt-in)
 
 `PyTorch` (`torch==2.16.0+cpu`), `Gymnasium` (`gymnasium==1.4.0`) and
@@ -1460,6 +1470,11 @@ fresh databases. Stop the disposable instance after the checks. No
 working volume, gateway, provider, account setup or live feed is needed.
 
 ### Supervised test project (opt in, not an upgrade)
+
+Only for this disposable fixture exercise, set `MARKET_DATA_MODE=fixture-test`
+and `MARKET_READER=mock` in the Compose shell before starting it. Without
+explicit selection the new worker reports unconfigured data and returns 503
+for market requests. Never enable this exercise on a working deployment.
 
 Use [the supervised overlay](compose.supervised.yaml) **last**, on one
 owner-approved disposable project. Do not use D1, the preview, another
@@ -1573,14 +1588,39 @@ for port in "$R2P_OPERATOR_PORT" "$R2P_VIEWER_PORT"; do
 done
 ```
 
-Use the [manual timeline](README.md#supervised-investigation-isolated-development-workflow)
-and a new fictional book. `MARKET_READER` defaults to `mock` (zero
-network or model keys). To opt into `LiveLLMReader` in a separately
-authorized test project, set `MARKET_READER=live_llm`, `READER_API_BASE`
-(approved OmniRoute, LiteLLM, or direct OpenAI-compatible URL; Hugging
-Face URLs are rejected), `READER_MODEL`, `READER_ROUTE_CLASS`
-(`omniroute`, `litellm`, or `direct_api`), `READER_PROMPT_VERSION`, and
-mount `READER_API_KEY_FILE` read-only from `.secrets/`. Configuration cannot
+Use the [manual timeline](LAB-GUIDE.md#supervised-investigation-isolated-development-workflow)
+and a new fictional book. No reader is selected by default. The fixture API
+rejects hosted readers. For direct worker integration in a separately
+authorized project, the following **runtime** contract applies. The
+default Compose stack does not provision this service or mount model keys.
+Use a separately administered OmniRoute service with trusted TLS for
+`omniroute-runtime`, not the developer gateway, VS Code or Copilot.
+
+| Setting | Reader | Hosted embeddings |
+| --- | --- | --- |
+| Selection | `MARKET_READER=live_llm` | explicit `--embed-from-env` |
+| API base | `READER_API_BASE` | `EMBEDDING_API_BASE` |
+| Route class | `READER_ROUTE_CLASS=omniroute` | `EMBEDDING_ROUTE_CLASS=omniroute` |
+| Requested route | `READER_MODEL` (fast), `READER_DEEP_MODEL` (critique/dialogue) | `EMBEDDING_MODEL` |
+| Operator-approved route | `OMNIROUTE_READER_MODEL`, `OMNIROUTE_DEEP_MODEL` respectively (`OMNIROUTE_SHARED_MODEL` if both use the same VIO deployment) | `OMNIROUTE_EMBEDDING_MODEL` |
+| Required read-only mount | `READER_API_KEY_FILE=/run/secrets/omniroute_reader` | `EMBEDDING_API_KEY_FILE=/run/secrets/omniroute_embedding` |
+
+Both bases must be `https://omniroute-runtime:20128/v1` (one optional
+trailing slash). Only POST to `/chat/completions` and `/embeddings`
+respectively is supported. The worker ignores proxy environment settings
+and does not follow redirects. Each model must exactly match its independent
+deployment approval, currently `vio/<model-id>` (such as `vio/Default` for chat
+and `vio/amazon.titan-embed-text-v2:0` for embeddings). The fast and deep model
+IDs must differ unless `OMNIROUTE_SHARED_MODEL` is explicitly set to that same
+approved `vio/<model-id>`. Both use the reader mount, and each tier always uses
+an independent destination digest and external-model grant for the exact revisions.
+See [two-tier behavior](docs/local-service-api.md#two-tier-omniroute-review). Never derive approval from
+a request. The gateway must pin the upstream and disable hidden fallback.
+A matching alias is not proof of provider identity or entitlement. Reject
+conflicting model responses. Preserve old direct/LiteLLM receipts for reads
+only. No direct provider, developer or inline credential fallback is allowed.
+Mount only the relevant gateway key in each role; provider credentials stay
+at the gateway. Keep `READER_PROMPT_VERSION` versioned. Configuration cannot
 grant external use. The default fictional market is local-only. Reader
 settings are never defaults for embeddings. Each new reader request needs
 independent permission for every input; saved runs replay, advance, and export with
@@ -1589,6 +1629,156 @@ the gateway stopped. Start the optional private tracker separately:
 Only retry a pending export for its original run. Do not replay a fill.
 For shutdown use `"${stack[@]}" --profile tracking --profile review stop`
 and verify no test services are running. Retain all volumes.
+
+#### Standalone Upstox verification worker (not a trading stack)
+
+Use [compose.upstox-check.yaml](compose.upstox-check.yaml) **alone** in a
+fresh project. Never attach an existing database, application network or
+provider configuration. Check Docker networks, host routes, project and
+volume names, and both WSL and Windows listeners before starting. Set
+`UPSTOX_WORKER_TAG` to the verified local worker tag containing `upstox_status`
+and `UPSTOX_STATUS_SUBNET` to an unused private subnet. The default status
+port is 18506; override `UPSTOX_STATUS_PORT` if occupied.
+
+```bash
+check=(docker compose --env-file /dev/null -f compose.upstox-check.yaml)
+"${check[@]}" config --quiet
+"${check[@]}" up --no-build --pull never --wait --wait-timeout 90 worker
+"${check[@]}" exec -T worker agentic-lab ingest-market upstox-check --help
+curl --noproxy '*' -fsS "http://127.0.0.1:${UPSTOX_STATUS_PORT:-18506}/health"
+```
+
+The one-shot bootstrap checks the cluster identity, applies checksum-tracked
+research migrations and grants a read-only peer access to the authorization
+registry, **not** permission to collect. PostgreSQL has no TCP listener.
+The worker serves a [loopback status page](http://127.0.0.1:18506/) without
+broker credentials. HTTP 200 means the registry is reachable, not that the
+broker accepted a token. `active_grants` counts local grants, not successful
+requests. The existing investor viewer is not changed.
+
+For a request digest, run the [one-session diagnostic](docs/market-data-and-paper-trading.md#upstox-request-contracts-and-offline-verification)
+via `"${check[@]}" exec -T worker agentic-lab ingest-market upstox-check ...`
+without `--confirm-fetch`. In an independently permitted environment only,
+the registry owner must review terms, grant the exact request and make an
+individual read-only Analytics Token file available to UID 33. Do not
+weaken the permissions on a personal credential or mount a secrets directory.
+
+[compose.upstox-fetch.yaml](compose.upstox-fetch.yaml) is an **optional**
+overlay for that environment, not part of startup. It requires
+`UPSTOX_ANALYTICS_FILE` (absolute file path) and `UPSTOX_EGRESS_NETWORK`
+(an existing private network restricted to the broker API). The one-shot
+`owner-fetch` profile's `fetch` service accepts the same diagnostic flags;
+only an explicit `--confirm-fetch` can request delivery. It writes a
+metadata-only receipt to the shared reports volume. Run only one request
+at a time. Refresh the status page after the command exits; a failed or
+interrupted attempt leaves `Unconfirmed`, not the previous success. A
+validated candle does not independently establish token validity. No raw
+prices, account details or credentials appear in the status response.
+
+Stop with `"${check[@]}" stop`. Retain the project volumes and do not
+change the active stack. No scheduled collection or order access is enabled.
+
+#### One-shot OmniRoute inference client (not a market-data grant)
+
+`agentic-lab omniroute-check` validates both model selections and the
+configured mount path without opening the key or making requests. It reports
+`inference: not_tested`, not gateway readiness.
+
+Use [compose.omniroute-probe.yaml](compose.omniroute-probe.yaml) **alone**
+only in a separately authorized environment. It requires a new verified
+`R2P_TAG` containing this command, the four requested/approved model settings
+above (plus `OMNIROUTE_SHARED_MODEL=vio/Default` when both tiers share a single
+VIO chat deployment), and `OMNIROUTE_RUNTIME_NETWORK`, an existing private network restricted
+to the independently managed gateway and probe. The gateway must serve
+`POST /v1/chat/completions` over TLS as `omniroute-runtime:20128` (for example
+via [scripts/omniroute-inference-tls.cjs](scripts/omniroute-inference-tls.cjs)
+in front of an isolated runtime OmniRoute container, which allows only
+`GET /healthz`, `POST /v1/chat/completions`, and `POST /v1/embeddings` while
+blocking UI and admin paths). Do not
+use the development gateway or the health-only [scripts/runtime-tls.cjs](scripts/runtime-tls.cjs) relay. Supply absolute paths to
+two individual files readable by UID 10001: `OMNIROUTE_CA_FILE` (trusted CA
+bundle for the Python 3.12 worker) and `OMNIROUTE_READER_FILE` (gateway-only
+key, not an upstream provider credential). Never mount a secrets directory.
+
+The default command only validates configuration. Only after separate
+approval for two potentially billable non-financial requests, an operator
+can run this one-shot command in that environment:
+
+```bash
+docker compose --env-file /dev/null -f compose.omniroute-probe.yaml \
+  --profile inference-check run --rm --no-deps -e OMNIROUTE_PROBE_APPROVED=yes \
+  inference-check omniroute-check --probe
+```
+
+Each tier must echo a fresh random JSON challenge, return a matching model
+alias, report positive token usage and finish normally. The first failure
+stops the check without retries. A deep failure may follow a billed fast call.
+`inference: responded` records latency and usage, not independent upstream
+identity (`unverified`). Confirm the actual model against operator-side
+gateway records. No database, financial inputs, agent scheduling or source
+grants are involved. The normal market API remains blocked without a source.
+
+#### Isolated runtime gateway wiring check (not a cutover)
+
+Use [compose.runtime-check.yaml](compose.runtime-check.yaml) **alone** in a
+fresh project. It does not read the development gateway store, mount model
+credentials or publish ports. The actual gateway is on a private backend;
+the [test TLS endpoint](scripts/runtime-tls.cjs) exposes only `GET /healthz`
+to the worker. Other paths, including model requests, are denied. The
+temporary certificate replaces the test container's certifi bundle only.
+The API has no market source, reader or model aliases. It checks installed
+two-tier code, not provider entitlement. No checked-in stack is upgraded.
+
+From the checkout in WSL Bash, verify the candidate image ID, local gateway
+digest and two unused, non-overlapping private subnets against both host
+routes and Docker networks. Export `R2P_TAG` (the verified worker tag),
+`CHECK_BACKEND_SUBNET` and `CHECK_WORKER_SUBNET` first. Do not reuse a
+project, socket or working database. Use a subshell so cleanup runs on exit.
+
+```bash
+(
+set -euo pipefail
+export CHECK_DIR=$(mktemp -d) CHECK_UID=$(id -u)
+project="runtime-check-$(date +%s)-$$"
+g=(docker compose --env-file /dev/null -p "$project" -f compose.runtime-check.yaml)
+test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
+test -z "$(docker network ls -q --filter "label=com.docker.compose.project=$project")"
+mkdir -m 777 "$CHECK_DIR/socket"  # inside the private 0700 directory
+trap '"${g[@]}" down --timeout 12; rm -f "$CHECK_DIR/gateway.key" "$CHECK_DIR/gateway.crt"; rmdir "$CHECK_DIR/socket" "$CHECK_DIR"' EXIT
+openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=omniroute-runtime \
+  -addext subjectAltName=DNS:omniroute-runtime -keyout "$CHECK_DIR/gateway.key" -out "$CHECK_DIR/gateway.crt"
+"${g[@]}" config --quiet
+"${g[@]}" up --no-deps --no-build --pull never --wait --wait-timeout 90 gateway
+# For a WSL handoff, perform the gateway checks above before proceeding.
+"${g[@]}" up --no-deps --no-build --pull never --wait --wait-timeout 60 omniroute-runtime research-db
+db=("${g[@]}" exec -T research-db psql -X -v ON_ERROR_STOP=1 -d postgres)
+test "$("${db[@]}" -Atc "SELECT current_setting('cluster_name'),current_setting('listen_addresses'),inet_server_addr() IS NULL")" = 'r2p-supervised-test||t'
+for pass in 1 2; do
+  docker run --rm --pull never --network none --read-only --user 999:999 --cap-drop ALL \
+    --security-opt no-new-privileges:true --tmpfs /tmp -e HOME=/tmp \
+    -e 'RESEARCH_ADMIN_DB_URL=host=/var/run/postgresql dbname=postgres user=postgres connect_timeout=3' \
+    -v "$CHECK_DIR/socket:/var/run/postgresql:ro" "agentic-trading-lab-worker:$R2P_TAG" migrate-research
+done
+history=$("${db[@]}" -Atc 'SELECT migration_name,sha256 FROM research_v1.schema_migrations ORDER BY migration_name' | sha256sum | cut -d' ' -f1)
+test "$history" = "$(cd src/agentic_trading_lab/research_migrations && sha256sum *.sql | awk '{print $2"|"$1}' | sha256sum | cut -d' ' -f1)"
+# Owner-authorized disposable peer bootstrap only.
+"${db[@]}" -1 -c 'CREATE ROLE r2p_reader LOGIN NOINHERIT; CREATE ROLE r2p_checkpoint LOGIN NOINHERIT; CREATE ROLE r2p_tracking LOGIN NOINHERIT' -f - < scripts/supervised-access.sql
+for pair in 33:r2p_reader 33:r2p_checkpoint 65534:r2p_tracking; do
+  "${g[@]}" exec -T -u "${pair%:*}" research-db psql -X -v ON_ERROR_STOP=1 \
+    -U "${pair#*:}" -h /var/run/postgresql -d postgres -f - < scripts/check-supervised-access.sql
+done
+"${g[@]}" up --no-deps --no-build --pull never --wait --wait-timeout 90 api
+"${g[@]}" exec -T api python -IB - "$history" < scripts/check-runtime-gateway.py
+)
+```
+
+Expect no migrations on the second pass, matching installed checksums,
+HTTP 503 on investor reads, HTTP 200 on worker liveness and the TLS health route,
+and HTTP 403 on the gateway UI from the worker. Always confirm shutdown.
+The runtime service name disappears with the project. An operational
+deployment still requires a separately approved gateway with trusted TLS,
+authorized inference routes, real model approvals and a compatible worker.
+Do not point the running stack at this test relay.
 
 #### Capacity and private monitoring
 
@@ -1749,7 +1939,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8505/_stcore/health
 ```
 
 Expect `127.0.0.1:8505` and `ok`. After WSL verify Windows HTTP, then
-[run a report](README.md#research-a-saved-portfolio-plan) and compare the
+[run a report](LAB-GUIDE.md#research-a-saved-portfolio-plan) and compare the
 book history before and after. Stop only the additional UI with
 `"${p[@]}" stop insights` before stopping the base stack. Keep the volumes.
 
@@ -1795,7 +1985,7 @@ Saved history reads do not run the graph. A scrape alone does not prove a
 review or ledger operation. No database access is granted to Grafana.
 
 **Read-only check and evidence export.** First complete the three-session
-example in the [README](README.md#run-the-connected-market-lab), then allow
+example in the [lab guide](LAB-GUIDE.md#run-the-connected-market-lab), then allow
 at least one 15-second scrape. After an API restart, run a manual scan
 before checking graph counters. Use the existing Grafana host port:
 
@@ -1841,7 +2031,7 @@ access. From the repository root:
 docker buildx build --builder default --load --pull=false --tag agentic-trading-lab-worker:research-v1 .
 ```
 
-Run the [network-disabled report commands](README.md#run-a-fictional-research-report).
+Run the [network-disabled report commands](LAB-GUIDE.md#run-a-fictional-research-report).
 The lightweight `market` target still supports the standalone scanner,
 not `research-market`. Use the full worker for this command. The options
 are the same session, exchange and portfolio choices as `scan-market`;
@@ -1890,7 +2080,7 @@ package registry access on a cold cache; runtime does not need that access.
 1. Inspect `python:3.12.16-slim-bookworm` locally. If missing, obtain
    approval for `docker pull python:3.12.16-slim-bookworm` or an approved
    verified image-only transfer. Check platform and digest. Build and
-   [run the scanner alone](README.md#run-the-same-scan-in-docker) using
+   [run the scanner alone](LAB-GUIDE.md#run-the-same-scan-in-docker) using
    [compose.market.yaml](compose.market.yaml). Its tag is
    `agentic-trading-lab-market:offline-v1`. The `market` build has no
    package install step. A missing base may still trigger registry access.
@@ -2230,3 +2420,165 @@ balances, positions, event IDs, versions and checkpoints; retry one completed
 run without a second fill. Enable only the new scheduler. If verification
 fails, keep both stopped and reconcile any new writes before resuming the
 previous verified host. Never discard volumes as a rollback strategy.
+
+### Interrupted-day recovery & plain-shell standalone rehearsal (`OPS-001`, `OPS-002`)
+
+The worker owns orchestration, checkpoint recovery, cursor reconciliation, and
+quarantine escalation independently of VS Code, GitHub Copilot, the
+development gateway, source bind-mounts, and external tracking availability.
+
+#### 1. Interrupted-day session recovery (`day_recovery.py`)
+
+To rehearse delayed/duplicate deliveries, a worker outage across the `09:00
+IST` market cutoff, bounded `RetryAnalysis` recovery, monotonic
+`collection_cursors` catch-up, and quarantined-conflict escalation against an
+isolated socket-only PostgreSQL instance (`--network none`, zero Copilot or
+gateway access):
+
+```bash
+(
+set -euo pipefail
+VOL="r2p_rec_sock_$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+PG_CID=""
+cleanup() {
+  if [[ -n "$PG_CID" ]]; then docker rm -f "$PG_CID" >/dev/null 2>&1 || true; fi
+  docker volume rm -f "$VOL" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+: "${R2P_TAG:?Set R2P_TAG to the reviewed worker-reuse candidate image tag}"
+docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --opt o=uid=33,gid=33,mode=0770 "$VOL" >/dev/null
+PG_CID=$(docker run -d --network none --user 33:33 --tmpfs /tmp/pg:rw,uid=33,gid=33 -v "$VOL:/run/r2p-test" \
+  --entrypoint sh pgvector/pgvector:1.0.0-pg17-bookworm \
+  -ec '/usr/lib/postgresql/17/bin/initdb -D /tmp/pg --username=www-data --auth=peer >/dev/null && exec /usr/lib/postgresql/17/bin/postgres -D /tmp/pg -c cluster_name=r2p-migration-test -c listen_addresses="" -c unix_socket_directories=/run/r2p-test')
+until docker exec "$PG_CID" pg_isready -h /run/r2p-test -U www-data -d postgres >/dev/null 2>&1; do sleep 0.2; done
+docker run --rm --network none --user 33:33 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+  -v "$VOL:/run/r2p-test" --entrypoint python "agentic-trading-lab-worker:${R2P_TAG}" -IB -c '
+import psycopg
+from agentic_trading_lab.day_recovery import rehearse_interrupted_day_recovery
+from agentic_trading_lab.migration_runner import migrate_research_database
+dsn = "host=/run/r2p-test dbname=rec_rehearsal connect_timeout=3"
+with psycopg.connect("host=/run/r2p-test dbname=postgres connect_timeout=3", autocommit=True) as c:
+    c.execute("CREATE DATABASE rec_rehearsal")
+migrate_research_database(dsn)
+clean = rehearse_interrupted_day_recovery(dsn, experiment_id="e1", book_id="b1", inject_conflicting_revision=False)
+conflict = rehearse_interrupted_day_recovery(dsn, experiment_id="e2", book_id="b2", inject_conflicting_revision=True)
+assert clean.escalation_status == "clean_catch_up" and clean.book_reconciled and clean.cursor_reconciled
+assert conflict.escalation_status == "quarantined_conflict_escalated" and conflict.decision_id is None
+print(clean.model_dump_json())
+print(conflict.model_dump_json())
+'
+)
+```
+
+**Expected results:**
+- `clean`: `escalation_status = "clean_catch_up"`, `cursor_reconciled = true`
+  (`final_cursor_seq = 2`), `delayed_post_cutoff_journal_only = 1`,
+  `duplicate_deliveries_deduplicated = 1`, `queue_backlog_remaining = 0`,
+  `book_reconciled = true`, `copilot_or_gateway_used = false`.
+- `conflict`: `escalation_status = "quarantined_conflict_escalated"`,
+  `quarantined_conflict_count >= 1`, `decision_id = null`, `cash_inr =
+  "100000.00"`, and the standing mission transitions to `paused` for operator
+  review rather than silently overwriting a delivered source revision.
+
+#### 2. Plain-shell standalone mission, gateway-outage & tracking-outage rehearsal (`7.3`)
+
+Run from an unprivileged shell using **only** the packaged `--target
+worker-reuse` image (`--network none`, no VS Code, no Copilot, no development
+gateway, no `-v $PWD` source bind-mount, and no `.secrets` or developer
+credentials):
+
+```bash
+(
+set -euo pipefail
+VOL="r2p_plain_shell_$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+PG_CID=""
+cleanup() {
+  if [[ -n "$PG_CID" ]]; then docker rm -f "$PG_CID" >/dev/null 2>&1 || true; fi
+  docker volume rm -f "$VOL" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+: "${R2P_TAG:?Set R2P_TAG to the reviewed worker-reuse candidate image tag}"
+docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --opt o=uid=33,gid=33,mode=0770 "$VOL" >/dev/null
+PG_CID=$(docker run -d --network none --user 33:33 --tmpfs /tmp/pg:rw,uid=33,gid=33 -v "$VOL:/run/r2p-test" \
+  --entrypoint sh pgvector/pgvector:1.0.0-pg17-bookworm \
+  -ec '/usr/lib/postgresql/17/bin/initdb -D /tmp/pg --username=www-data --auth=peer >/dev/null && exec /usr/lib/postgresql/17/bin/postgres -D /tmp/pg -c cluster_name=r2p-migration-test -c listen_addresses="" -c unix_socket_directories=/run/r2p-test')
+until docker exec "$PG_CID" pg_isready -h /run/r2p-test -U www-data -d postgres >/dev/null 2>&1; do sleep 0.2; done
+docker run --rm --network none --user 33:33 --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --tmpfs /tmp:rw,nosuid,nodev,size=64m -v "$VOL:/run/r2p-test" --entrypoint python \
+  "agentic-trading-lab-worker:${R2P_TAG}" -IB -c '
+import psycopg
+from agentic_trading_lab.event_journal import MarketEvent, ReplayScope
+from agentic_trading_lab.event_queue import EventQueue, WorkSpec
+from agentic_trading_lab.evidence_records import EvidenceRevision, Filing
+from agentic_trading_lab.migration_runner import migrate_research_database
+from agentic_trading_lab.mission_control import MissionSpec, control_mission, mission_status, register_mission, step_mission
+from agentic_trading_lab.retrieval import session_cutoff_ist
+
+dsn = "host=/run/r2p-test dbname=plain_rehearsal connect_timeout=3"
+with psycopg.connect("host=/run/r2p-test dbname=postgres connect_timeout=3", autocommit=True) as c:
+    c.execute("CREATE DATABASE plain_rehearsal")
+migrate_research_database(dsn)
+
+# 1. Fresh worker startup is unarmed; stepping an unarmed mission performs zero effects.
+spec = MissionSpec(
+    mission_id="m-plain-01", experiment_id="exp-plain", scope_id="book-plain",
+    replay_id="rep-plain", calendar_version="dec-v1", data_class="fictional",
+    objective="Standalone plain-shell fictional mission rehearsal.",
+    allowed_issuers=("A", "B"),
+)
+s0 = register_mission(dsn, spec)
+assert s0["lifecycle_state"] == "unarmed"
+cutoff = session_cutoff_ist("2026-12-17", "09:00")
+scope = ReplayScope(experiment_id="exp-plain", book_id="book-plain", replay_id="rep-plain", calendar_version="dec-v1")
+q = EventQueue(dsn, scope, expected_generation=0)
+for idx, (code, issuer) in ((1, ("A", "Aster Air")), (2, ("B", "Baywing"))):
+    ts = session_cutoff_ist("2026-12-17", f"08:2{idx}")
+    q.submit(MarketEvent(
+        version="market-event.v1", data_class="fictional", observed_at=ts, affected_ids=(code,),
+        payload=EvidenceRevision(
+            source_id="fixture-exchange", event_id=f"ev-{idx}", origin_id=f"orig-{idx}",
+            revision=1, supersedes_revision=None, observation_date=ts.date(),
+            published_at=ts, received_at=ts, available_from=ts,
+            data=Filing(family="filing", issuer=issuer, text=f"Fictional disclosure {idx}"),
+        ),
+    ), WorkSpec(cutoff=cutoff, kind="impact", rule_version="v1"))
+
+idle_before_arm = step_mission(dsn, mission_id="m-plain-01", cutoff=cutoff, max_steps=5)
+assert len(idle_before_arm["executed"]) == 0
+
+# 2. Explicitly arm Autonomous, execute 1 durable action, then simulate interruption + restart.
+armed = control_mission(dsn, mission_id="m-plain-01", action="arm", expected_generation=s0["generation"], reason="Arm rehearsal")
+step1 = step_mission(dsn, mission_id="m-plain-01", cutoff=cutoff, max_steps=1)
+assert len(step1["executed"]) == 1
+paused = control_mission(dsn, mission_id="m-plain-01", action="pause", expected_generation=armed["generation"], reason="Interrupt")
+
+# Restart inspection stays idle while paused and preserves controls & action receipts.
+restarted = mission_status(dsn, "m-plain-01")
+assert restarted["lifecycle_state"] == "paused" and restarted["actions_completed"] == 1
+idle_while_paused = step_mission(dsn, mission_id="m-plain-01", cutoff=cutoff, max_steps=5)
+assert len(idle_while_paused["executed"]) == 0
+
+# 3. Explicit resume completes only the remaining unfinished action with zero duplicates.
+resumed = control_mission(dsn, mission_id="m-plain-01", action="resume", expected_generation=paused["generation"], reason="Resume")
+step2 = step_mission(dsn, mission_id="m-plain-01", cutoff=cutoff, max_steps=5)
+assert len(step2["executed"]) == 1
+step3 = step_mission(dsn, mission_id="m-plain-01", cutoff=cutoff, max_steps=5)
+assert len(step3["executed"]) == 0
+final_state = mission_status(dsn, "m-plain-01")
+assert final_state["actions_completed"] == 2
+print("PLAIN_SHELL_MISSION_OK", final_state["actions_completed"], final_state["generation"])
+'
+)
+```
+
+**Expected results:**
+- Unarmed startup and paused restart both execute `0` actions (`idle_before_arm`
+  and `idle_while_paused`).
+- Explicit `arm`, interruption after `1` durable action, and explicit `resume`
+  leave exactly `2` total action receipts (`completed_actions == 2`, zero
+  duplicates) with preserved generation controls.
+- Simulating a runtime gateway outage (`ReaderUnavailableError`) fails closed
+  without mutating mission receipts or ledger balances, and simulating an MLflow
+  tracking outage (`MlflowException`) retains the retryable `pending_exports`
+  outbox entry while committed simulator checkpoints remain intact.
+

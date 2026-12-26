@@ -1,18 +1,22 @@
 """Five bounded, read-only branches of the opt-in research graph."""
 
+from collections.abc import Callable
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from operator import add
 import re
-from typing import Annotated, Literal, Protocol, TypedDict
+from typing import TYPE_CHECKING, Annotated, Literal, Protocol, TypedDict
 
 import httpx
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError as SchemaError, model_serializer
 
-from .research_context import BRANCHES, Branch, Excerpt, FrozenResearchContext, Question
+from .research_context import BRANCHES, Branch, Excerpt, FrozenResearchContext, Question, SupplementalBranch
 from .research_contracts import FrozenRun, Identifier, ModelAudit, ResearchPacket, Text, _Record
 from .simulator import IdempotencyConflictError
+
+if TYPE_CHECKING:
+    from .llm_reader import ReaderPlan
 
 
 class PurchaseDisclosure(_Record):
@@ -225,8 +229,9 @@ def _challenge(question: Question, finding: Finding) -> str | None:
     return None
 
 
-def join_research(context: FrozenResearchContext, replies: tuple[Finding, ...]) -> JoinedResearch:
-    roles = context.active_roles()
+def join_research(context: FrozenResearchContext, replies: tuple[Finding, ...], *,
+                  deferred: tuple[SupplementalBranch, ...] = ()) -> JoinedResearch:
+    roles = tuple(r for r in context.active_roles() if r in BRANCHES or r not in deferred)
     questions = {(q.subject, q.role): q for role in roles for q in context.questions(role)}
     attempts: dict[tuple[str, Branch, int], Finding] = {}
     for reply in replies:
@@ -273,9 +278,19 @@ async def investigate(
         reading = Reading.model_validate(await reader.read(question, objection=objection))
         audit = reading.model_audit
     except (TimeoutError, ConnectionError, PermissionError, SchemaError, httpx.HTTPError) as exc:
-        failure = f"{question.role} reader unavailable: {type(exc).__name__}"
+        failure = _reader_failure(question.role, exc)
         audit = getattr(exc, "model_audit", None)
         reading = Reading(claims=(), addressed=())
+    return _finding(run, question, reading, failure, audit, objection)
+
+
+def _reader_failure(role: Branch, exc: Exception) -> str:
+    category = getattr(exc, "category", "denied" if isinstance(exc, PermissionError) else "unavailable")
+    return f"{role} reader unavailable: {type(exc).__name__} ({category})"
+
+
+def _finding(run: FrozenRun, question: Question, reading: Reading, failure: str | None,
+             audit: ModelAudit | None, objection: str | None) -> Finding:
     hypotheses = list(reading.hypotheses)
     if question.role == "macro_events" and not failure and any(
         e.category == "filing" and "fuel hedges" in e.text.lower() for e in question.excerpts
@@ -298,22 +313,47 @@ class _Fanout(TypedDict):
     findings: Annotated[tuple[Finding, ...], add]
 
 
-async def dispatch(context: FrozenResearchContext, reader: ReaderPort) -> tuple[Finding, ...]:
-    from .llm_reader import LiveLLMReader
+async def dispatch(context: FrozenResearchContext, reader: ReaderPort, *,
+                   remaining: Callable[[], float] | None = None,
+                   on_plan: Callable[["ReaderPlan"], None] | None = None) -> tuple[Finding, ...]:
+    from .llm_reader import LiveLLMReader, ReaderUnavailableError
 
     roles = context.active_roles()
-    all_questions = [q for role in roles for q in context.questions(role)]
+    groups = {role: context.questions(role) for role in roles}
+    all_questions = [q for questions in groups.values() for q in questions]
     if not all_questions:
         return ()
+    batched = False
     if isinstance(reader, LiveLLMReader):
         # No branch may start while another branch still has unchecked inputs.
         reader.validate_questions(all_questions)
+        plan = reader.plan_reader_budget(groups, remaining() if remaining else float("inf"))
+        reader.validate_questions([q for q in all_questions if q.role not in plan.deferred_roles], deep=True)
+        if on_plan:
+            on_plan(plan)
+        if remaining and remaining() < plan.reserved_seconds:
+            raise ReaderUnavailableError("Insufficient time after saving model reservation.")
+        batched = plan.batched
+        roles = tuple(role for role in roles if role not in plan.deferred_roles)
 
     def branch(role: Branch):
         async def run(state: _Fanout) -> dict[str, tuple[Finding, ...]]:
             frozen = state["context"]
             findings = []
-            for question in frozen.questions(role):
+            questions = groups[role]
+            if isinstance(reader, LiveLLMReader) and batched and len(questions) > 1:
+                try:
+                    replies = await reader.read_batch(questions)
+                except (TimeoutError, ConnectionError, PermissionError, SchemaError, httpx.HTTPError) as exc:
+                    failure = _reader_failure(role, exc)
+                    audit = getattr(exc, "model_audit", None)
+                    return {"findings": tuple(
+                        _finding(frozen.run, q, Reading(claims=(), addressed=()), failure,
+                                 audit if i == 0 else None, None) for i, q in enumerate(questions)
+                    )}
+                return {"findings": tuple(_finding(frozen.run, q, reply, None, reply.model_audit, None)
+                                          for q, reply in zip(questions, replies, strict=True))}
+            for question in questions:
                 findings.append(await investigate(frozen.run, question, reader))
             return {"findings": tuple(findings)}
         return run

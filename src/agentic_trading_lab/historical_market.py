@@ -1,4 +1,4 @@
-"""Read-only Upstox Analytics market collector and DuckDB/Parquet MarketSnapshotPort."""
+"""Read-only broker candle adapters and DuckDB/Parquet MarketSnapshotPort."""
 
 from __future__ import annotations
 
@@ -15,10 +15,12 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
+import stat
 import threading
 import time
 import zlib
-from typing import Any
+from typing import Any, Literal, Protocol, Self
 from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -27,6 +29,7 @@ import duckdb
 import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
+from pydantic import Field, model_validator
 
 from .market import Fact, Listing, MarketDay, Move, NOTIONAL_INR, Security, market_digest, market_json
 from .market_observations import Bar, BarSeries, Release, Split, Vintage
@@ -34,7 +37,8 @@ from .market_records import CorporateActionRecord, OpeningRecord
 from .market_snapshot import (
     ListingPeriod, MarketBatch, SourcePolicy, Surveillance, Universe,
 )
-from .research_contracts import FamilyCoverage
+from .readiness import registry_entry
+from .research_contracts import FamilyCoverage, Identifier, Text, _Record
 from .retrieval import session_cutoff_ist
 from .simulator import IdempotencyConflictError, Opening, PAISE, ValidationError
 
@@ -56,9 +60,9 @@ def _candle_interval(interval: str) -> tuple[str, int, int]:
     raise ValidationError(f"Unsupported candle interval {interval!r}.")
 
 
-def market_evidence_key(kind: str, instrument: str, payload: object) -> str:
+def market_evidence_key(kind: str, instrument: str, payload: object, *, broker: str = "upstox") -> str:
     """Bind separately recorded timing and semantics to one exact provider observation."""
-    return market_digest(("upstox-v3", kind, instrument, payload))
+    return market_digest((_candle_adapter(broker).version, kind, instrument, payload))
 
 _FORBIDDEN_SCOPE_TOKENS = (
     "order",
@@ -490,6 +494,8 @@ def _write_batch_tables(
             existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise ValidationError("Existing manifest.json is malformed.") from exc
+        if _policy_from_manifest(existing_manifest).permitted_destinations != source_policy.permitted_destinations:
+            raise ValidationError("Cannot change destination restrictions within a stored batch.")
 
     key_fns = _canonical_sort_keys()
     immutable_map: dict[str, tuple[str, ...]] = {
@@ -570,6 +576,8 @@ def _write_batch_tables(
         "content_hash": content_hash,
         "files": files_meta,
     }
+    if source_policy.permitted_destinations is not None:
+        manifest["permitted_destinations"] = list(source_policy.permitted_destinations)
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
     for filename in PARQUET_FILES:
@@ -663,17 +671,21 @@ def _validate_collector_policy(source: SourcePolicy, *, at: datetime) -> None:
     if at.tzinfo is None or at.utcoffset() is None:
         raise ValidationError("Permission checks require an aware timestamp.")
     reasons: list[str] = []
+    if source.constituent_revisions:
+        reasons.append("A broker collector requires an individual source policy.")
     if "virtual_trading_prohibited" in source.prohibited_uses:
         reasons.append("Prohibited use: virtual_trading_prohibited")
     if "paper" in source.prohibited_uses:
         reasons.append("Prohibited use: paper")
     if "paper" not in source.permitted_uses:
         reasons.append("Missing permission: paper")
+    if source.permitted_destinations is not None and "local" not in source.permitted_destinations:
+        reasons.append("Missing permission for local destination")
     if source.expires_at is not None:
         if source.expires_at.tzinfo is None or source.expires_at.utcoffset() is None or source.expires_at <= at:
             reasons.append("Permission expired or expiry unknown")
     if source.data_class != "historical":
-        reasons.append("UpstoxAnalyticsCollector requires data_class='historical'")
+        reasons.append("Market collection requires data_class='historical'")
     if not (source.authorization_id or "").strip():
         reasons.append("Missing historical authorization_id")
     if source.coverage.market == "missing":
@@ -721,7 +733,131 @@ def _validate_http_target(method: str, url_or_path: str, *, allowed_host: str | 
             )
 
 
-class UpstoxAnalyticsCollector:
+@dataclass(frozen=True)
+class CandleWindow:
+    start: date
+    end: date
+    evidence_key: str
+    method: str
+    path: str
+    body: dict[str, str] | None = None
+
+
+class CandleAdapter(Protocol):
+    version: str
+
+    def validate_source(self, source: SourcePolicy) -> None: ...
+
+    def windows(self, key: str, venue: str, isin: str, interval: str,
+                start: date, end: date) -> Sequence[CandleWindow]: ...
+
+    def candles(self, payload: object) -> list[Any]: ...
+
+
+class UpstoxCandles:
+    version = "upstox-v3"
+
+    def validate_source(self, source: SourcePolicy) -> None:
+        if source.source_id == "angel-one":
+            raise ValidationError("Angel One source cannot use the Upstox adapter.")
+
+    def windows(self, key: str, venue: str, isin: str, interval: str,
+                start: date, end: date) -> Sequence[CandleWindow]:
+        if key != f"{venue}_EQ|{isin}":
+            raise ValidationError("Candle instrument key does not match venue and ISIN.")
+        unit, count, _ = _candle_interval(interval)
+        prefix = f"/v3/historical-candle/{quote(key, safe='')}/{unit}/{count}"
+        return [CandleWindow(a, b, key, "GET", f"{prefix}/{b}/{a}")
+                for a, b in split_candle_windows(start, end, interval)]
+
+    def candles(self, payload: object) -> list[Any]:
+        if isinstance(payload, Mapping) and payload.get("status") == "success":
+            data = payload.get("data")
+            if isinstance(data, Mapping) and isinstance(data.get("candles"), list):
+                return data["candles"]
+        raise ValidationError("Malformed Upstox candle payload.")
+
+
+class AngelOneCandles:
+    version = "angel-one-smartapi-v1"
+    intervals = {
+        "1m": "ONE_MINUTE", "3m": "THREE_MINUTE", "5m": "FIVE_MINUTE",
+        "10m": "TEN_MINUTE", "15m": "FIFTEEN_MINUTE", "30m": "THIRTY_MINUTE",
+        "60m": "ONE_HOUR", "1h": "ONE_HOUR", "1d": "ONE_DAY",
+    }
+
+    def validate_source(self, source: SourcePolicy) -> None:
+        if source.source_id != "angel-one":
+            raise ValidationError("Angel One candles require a dedicated angel-one source grant.")
+
+    def windows(self, key: str, venue: str, isin: str, interval: str,
+                start: date, end: date) -> Sequence[CandleWindow]:
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9]+", key):
+            raise ValidationError("Angel One requires an exchange-specific numeric symbol token.")
+        if interval not in self.intervals:
+            raise ValidationError("Unsupported Angel One candle interval.")
+        windows = []
+        # Use a conservative 30-calendar-day cap for every SmartAPI interval.
+        while start <= end:
+            last = start + timedelta(days=min(29, (end - start).days))
+            windows.append(CandleWindow(
+                start, last, f"{venue}:{isin}:{key}", "POST",
+                "/rest/secure/angelbroking/historical/v1/getCandleData",
+                {"exchange": venue, "symboltoken": key, "interval": self.intervals[interval],
+                 "fromdate": f"{start} 00:00", "todate": f"{last} 23:59"},
+            ))
+            if last == end:
+                break
+            start = last + timedelta(days=1)
+        return windows
+
+    def candles(self, payload: object) -> list[Any]:
+        if (not isinstance(payload, Mapping) or payload.get("status") is not True
+                or payload.get("errorcode") not in (None, "") or not isinstance(payload.get("data"), list)):
+            raise ValidationError("Angel One candle request failed or returned malformed data.")
+        if any(not isinstance(row, list) or len(row) != 6 for row in payload["data"]):
+            raise ValidationError("Malformed Angel One OHLCV row.")
+        return payload["data"]
+
+
+_CANDLE_ADAPTERS: dict[str, CandleAdapter] = {"upstox": UpstoxCandles(), "angel-one": AngelOneCandles()}
+
+
+def _candle_adapter(broker: str) -> CandleAdapter:
+    if broker not in _CANDLE_ADAPTERS:
+        raise ValidationError("Unknown historical candle broker.")
+    return _CANDLE_ADAPTERS[broker]
+
+
+class _VerifiedSource:
+    source_policy: SourcePolicy
+    declared_delay: timedelta
+    _evidence: Mapping[str, Mapping[str, Any]]
+    _clock: Callable[[], datetime]
+    _check_grant: Callable[[], None]
+    _broker: str
+
+    def _verified(
+        self, kind: str, key: str, raw: object, received_at: datetime | None,
+    ) -> tuple[Mapping[str, Any], datetime, datetime, datetime]:
+        evidence = self._evidence.get(market_evidence_key(kind, key, raw, broker=self._broker))
+        if not isinstance(evidence, Mapping):
+            raise ValidationError(f"Quarantined {kind}: missing independent observation evidence.")
+        if evidence.get("approved", True) is not True:
+            raise ValidationError(f"Quarantined unapproved {kind}.")
+        pub, rec, avail = _stamp_availability(
+            _to_utc(evidence.get("published_at"), field_name="published_at"),
+            _to_utc(evidence.get("received_at", received_at), field_name="received_at"),
+            self.declared_delay,
+        )
+        if rec < pub:
+            raise ValidationError(f"Quarantined {kind}: receipt predates publication.")
+        if evidence.get("available_from") is not None:
+            avail = max(avail, _to_utc(evidence["available_from"], field_name="available_from"))
+        return evidence, pub, rec, avail
+
+
+class _UpstoxClient(_VerifiedSource):
     """Deterministic, read-only Upstox Analytics collector with rate limiting and Parquet output."""
 
     def __init__(
@@ -737,6 +873,9 @@ class UpstoxAnalyticsCollector:
         check_grant: Callable[[], None] | None = None,
         evidence: Mapping[str, Mapping[str, Any]] | None = None,
         transport: httpx.BaseTransport | None = None,
+        proxy_url: str | None = None,
+        uds_path: Path | str | None = None,
+        ca_bundle: Path | str | None = None,
         timeout: float = 15.0,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         at: datetime | None = None,
@@ -745,14 +884,37 @@ class UpstoxAnalyticsCollector:
         # Reject prohibited feeds, missing paper permissions, expired licences, or order scopes/paths
         # strictly BEFORE reading any token file or opening any network client.
         _validate_collector_policy(source_policy, at=check_at)
+        _candle_adapter("upstox").validate_source(source_policy)
         self.scopes = _validate_scopes(scopes)
         _validate_http_target("GET", base_url)
         parsed_base = urlsplit(base_url)
-        if parsed_base.scheme.lower() != "https" or not parsed_base.netloc:
-            raise ValidationError("base_url must be an explicit HTTPS origin.")
+        if base_url not in ("https://api.upstox.com", "https://api.upstox.com/"):
+            raise ValidationError("Only the official Upstox API origin is permitted.")
         if declared_delay < timedelta(0):
             raise ValidationError("declared_delay cannot be negative.")
 
+        raw_proxy = (proxy_url if proxy_url is not None else os.getenv("UPSTOX_HTTPS_PROXY", "")).strip()
+        if raw_proxy:
+            parsed_proxy = urlsplit(raw_proxy)
+            if (parsed_proxy.scheme != "http" or not parsed_proxy.hostname
+                    or parsed_proxy.username is not None or parsed_proxy.password is not None
+                    or parsed_proxy.path not in ("", "/")):
+                raise ValidationError("Invalid UPSTOX_HTTPS_PROXY URL; expected http://host:port without credentials.")
+        raw_uds = (str(uds_path) if uds_path is not None else os.getenv("UPSTOX_RELAY_SOCKET", "")).strip()
+        if raw_uds:
+            try:
+                relay_mode = os.stat(raw_uds).st_mode
+            except FileNotFoundError as exc:
+                raise ValidationError("Configured UPSTOX_RELAY_SOCKET path does not exist.") from exc
+            except PermissionError as exc:
+                raise ValidationError("Configured UPSTOX_RELAY_SOCKET directory is not traversable by the API user.") from exc
+            if not stat.S_ISSOCK(relay_mode):
+                raise ValidationError("Configured UPSTOX_RELAY_SOCKET path is not a Unix socket.")
+        raw_ca = (str(ca_bundle) if ca_bundle is not None else os.getenv("UPSTOX_CA_BUNDLE", "")).strip()
+        if raw_ca and not Path(raw_ca).is_file():
+            raise ValidationError("Configured UPSTOX_CA_BUNDLE file does not exist.")
+
+        self._broker = "upstox"
         self.source_policy = source_policy
         self.base_url = base_url.rstrip("/")
         self._allowed_host = parsed_base.netloc
@@ -765,6 +927,9 @@ class UpstoxAnalyticsCollector:
             raise ValidationError("Observation evidence must be a mapping keyed by payload digest.")
         self._evidence = evidence if evidence is not None else {}
         self._transport = transport
+        self._proxy_url = raw_proxy or None
+        self._uds_path = raw_uds or None
+        self._ca_bundle = raw_ca or None
         self._timeout = timeout
         self._clock = clock
         self._inline_token = token
@@ -784,7 +949,7 @@ class UpstoxAnalyticsCollector:
         if raw is None and self._token_path is not None:
             try:
                 raw = self._token_path.read_text(encoding="utf-8")
-            except OSError as exc:
+            except (OSError, UnicodeError) as exc:
                 raise ValidationError("Unable to read Analytics Token secret file.") from exc
         if raw is None or not raw.strip():
             raise ValidationError("Read-only Analytics Token is missing or empty.")
@@ -804,6 +969,8 @@ class UpstoxAnalyticsCollector:
                 if not isinstance(token_val, str) or not token_val.strip():
                     raise ValidationError("Token JSON missing access_token.")
                 cleaned = token_val.strip()
+        if not cleaned.isascii() or not cleaned.isprintable() or any(c.isspace() for c in cleaned):
+            raise ValidationError("Malformed Analytics Token.")
         self._cached_token = cleaned
         return cleaned
 
@@ -816,6 +983,8 @@ class UpstoxAnalyticsCollector:
     ) -> Any:
         """Execute an authenticated API GET, never a public instrument download."""
         _validate_http_target(method, path, allowed_host=self._allowed_host)
+        if not path.startswith("/") or path.startswith("//") or "\\" in path:
+            raise ValidationError("Expected a relative Upstox API path.")
         response = self._get(path, params=params)
         try:
             payload = response.json()
@@ -833,42 +1002,51 @@ class UpstoxAnalyticsCollector:
         headers = {"Accept": "application/gzip" if public else "application/json"}
         if not public:
             headers["Authorization"] = f"Bearer {self._load_token()}"
+        client_kwargs: dict[str, Any] = {
+            "base_url": self.base_url,
+            "trust_env": False,
+            "timeout": self._timeout,
+            "follow_redirects": False,
+        }
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+        else:
+            verify_ctx: ssl.SSLContext | bool = (
+                ssl.create_default_context(cafile=self._ca_bundle)
+                if self._ca_bundle is not None
+                else True
+            )
+            if self._uds_path is not None:
+                client_kwargs["transport"] = httpx.HTTPTransport(
+                    uds=self._uds_path,
+                    verify=verify_ctx,
+                    trust_env=False,
+                )
+            else:
+                if self._proxy_url is not None:
+                    client_kwargs["proxy"] = self._proxy_url
+                client_kwargs["verify"] = verify_ctx
         try:
-            with httpx.Client(
-                base_url=self.base_url,
-                transport=self._transport,
-                trust_env=False,
-                timeout=self._timeout,
-                follow_redirects=False,
-            ) as client:
+            with httpx.Client(**client_kwargs) as client:
                 response = client.request("GET", path, params=params, headers=headers)
         except httpx.HTTPError as exc:
             raise ConnectionError(f"Upstream Upstox request failed ({type(exc).__name__}).") from exc
 
         if response.status_code != 200:
+            detail = ""
+            try:
+                err_payload = response.json()
+                errors = err_payload.get("errors") if isinstance(err_payload, Mapping) else None
+                if isinstance(errors, list) and errors and isinstance(errors[0], Mapping):
+                    code = str(errors[0].get("errorCode") or errors[0].get("error_code") or "")
+                    if re.fullmatch(r"UDAPI[0-9A-Z_]+", code):
+                        detail = f" ({code})"
+            except ValueError:
+                pass
             raise ValidationError(
-                f"Upstream Upstox endpoint returned HTTP {response.status_code} for {path}."
+                f"Upstream Upstox endpoint returned HTTP {response.status_code}{detail} for {path}."
             )
         return response
-
-    def _verified(
-        self, kind: str, key: str, raw: object, received_at: datetime | None,
-    ) -> tuple[Mapping[str, Any], datetime, datetime, datetime]:
-        evidence = self._evidence.get(market_evidence_key(kind, key, raw))
-        if not isinstance(evidence, Mapping):
-            raise ValidationError(f"Quarantined {kind}: missing independent observation evidence.")
-        if evidence.get("approved", True) is not True:
-            raise ValidationError(f"Quarantined unapproved {kind}.")
-        pub, rec, avail = _stamp_availability(
-            _to_utc(evidence.get("published_at"), field_name="published_at"),
-            _to_utc(evidence.get("received_at", received_at), field_name="received_at"),
-            self.declared_delay,
-        )
-        if rec < pub:
-            raise ValidationError(f"Quarantined {kind}: receipt predates publication.")
-        if evidence.get("available_from") is not None:
-            avail = max(avail, _to_utc(evidence["available_from"], field_name="available_from"))
-        return evidence, pub, rec, avail
 
     def fetch_instruments(
         self,
@@ -959,6 +1137,33 @@ class UpstoxAnalyticsCollector:
             "available_from": avail_utc,
         }
 
+
+class HistoricalCandleCollector(_VerifiedSource):
+    """A single broker per source. The caller supplies its approved request transport."""
+
+    def __init__(
+        self, source_policy: SourcePolicy, *, broker: str,
+        send: Callable[[str, str, dict[str, str] | None], object],
+        check_grant: Callable[[], None], evidence: Mapping[str, Mapping[str, Any]],
+        declared_delay: timedelta = timedelta(0), clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        origin: str = "",
+    ) -> None:
+        self._adapter = _candle_adapter(broker)
+        _validate_collector_policy(source_policy, at=clock())
+        self._adapter.validate_source(source_policy)
+        if not callable(send) or not callable(check_grant) or not isinstance(evidence, Mapping):
+            raise ValidationError("Expected a candle transport, grant check and evidence map.")
+        if declared_delay < timedelta(0):
+            raise ValidationError("declared_delay cannot be negative.")
+        self._broker = broker
+        self.source_policy = source_policy
+        self._send = send
+        self._check_grant = check_grant
+        self._evidence = evidence
+        self.declared_delay = declared_delay
+        self._clock = clock
+        self._origin = origin
+
     def fetch_candles(
         self,
         instrument_key: str,
@@ -976,22 +1181,26 @@ class UpstoxAnalyticsCollector:
         norm_code = _validate_identifier(code, field_name="code")
         norm_isin = _validate_identifier(isin, field_name="isin")
         norm_venue = _normalize_venue(venue)
-        if instrument_key != f"{norm_venue}_EQ|{norm_isin}":
-            raise ValidationError("Candle instrument key does not match venue and ISIN.")
-        unit, count, _ = _candle_interval(interval)
-        windows = split_candle_windows(start_date, end_date, interval)
+        start = _to_date(start_date, field_name="start_date")
+        end = _to_date(end_date, field_name="end_date")
+        if start > end:
+            raise ValidationError("start_date must not follow end_date.")
+        windows = self._adapter.windows(instrument_key, norm_venue, norm_isin, interval, start, end)
         rows: list[dict[str, Any]] = []
 
-        for win_start, win_end in windows:
-            path = (f"/v3/historical-candle/{quote(instrument_key, safe='')}/{unit}/{count}/"
-                    f"{win_end.isoformat()}/{win_start.isoformat()}")
-            stage_key = market_digest((self.source_policy.source_id, self.source_policy.authorization_id,
-                                       self.source_policy.batch_id, self.base_url, path))
+        for window in windows:
+            _validate_collector_policy(self.source_policy, at=self._clock())
+            self._check_grant()
+            # Preserve existing Upstox GET staging keys across upgrades. POST
+            # endpoints also need the request body and instrument binding.
+            scope = (self.source_policy.source_id, self.source_policy.authorization_id,
+                     self.source_policy.batch_id, self._origin)
+            stage_key = market_digest((*scope, window.path) if self._broker == "upstox" else (
+                *scope, self._adapter.version, window.evidence_key, interval, window.method, window.path, window.body,
+            ))
             stage_file = staging_dir / f"{stage_key}.json" if staging_dir is not None else None
             cached = stage_file is not None and stage_file.exists()
             if stage_file is not None and cached:
-                _validate_collector_policy(self.source_policy, at=self._clock())
-                self._check_grant()
                 try:
                     saved = json.loads(stage_file.read_bytes())
                     payload = saved["payload"]
@@ -1000,8 +1209,8 @@ class UpstoxAnalyticsCollector:
                 except (KeyError, TypeError, json.JSONDecodeError) as exc:
                     raise ValidationError("Malformed staged candle response.") from exc
             else:
-                payload = self.request_json("GET", path)
-            candles = self._extract_candles_list(payload, path=path)
+                payload = self._send(window.method, window.path, window.body)
+            candles = self._adapter.candles(payload)
             window_rows = [
                 self._normalize_candle(
                     entry,
@@ -1009,8 +1218,7 @@ class UpstoxAnalyticsCollector:
                     venue=norm_venue,
                     isin=norm_isin,
                     interval=interval,
-                    window_start=win_start,
-                    window_end=win_end,
+                    window=window,
                     received_at=received_at,
                 )
                 for entry in candles
@@ -1025,14 +1233,6 @@ class UpstoxAnalyticsCollector:
             rows.extend(window_rows)
         return rows
 
-    @staticmethod
-    def _extract_candles_list(payload: Any, *, path: str) -> list[Any]:
-        if isinstance(payload, Mapping) and payload.get("status") == "success":
-            data = payload.get("data")
-            if isinstance(data, Mapping) and isinstance(data.get("candles"), list):
-                return data["candles"]
-        raise ValidationError(f"Malformed candle payload structure for {path}.")
-
     def _normalize_candle(
         self,
         entry: Any,
@@ -1041,19 +1241,41 @@ class UpstoxAnalyticsCollector:
         venue: str,
         isin: str,
         interval: str,
-        window_start: date,
-        window_end: date,
+        window: CandleWindow,
         received_at: datetime | None,
     ) -> dict[str, Any]:
+        candle_utc, open_dec, high_dec, low_dec, close_dec, raw_vol = self.validate_bar(entry, code, window)
+        session_ist = candle_utc.astimezone(IST).date()
+        evidence, pub_utc, rec_utc, avail_utc = self._verified(
+            f"candle:{interval}", window.evidence_key, entry, received_at,
+        )
+        revision = evidence.get("revision")
+        if type(revision) is not int or revision < 1 or pub_utc < candle_utc:
+            raise ValidationError("Invalid candle revision or publication time.")
+        if interval == "1d" and evidence.get("opening_basis") != "official_open":
+            raise ValidationError("Quarantined daily candle: unknown opening basis.")
+        return {
+            "code": code, "venue": venue, "isin": isin, "interval": interval,
+            "session": session_ist, "candle_at": candle_utc, "source": self.source_policy.source_id,
+            "revision": revision, "opening": _decimal_str(open_dec), "high": _decimal_str(high_dec),
+            "low": _decimal_str(low_dec), "close": _decimal_str(close_dec), "volume": raw_vol,
+            "corporate_action_factor": None, "published_at": pub_utc, "received_at": rec_utc,
+            "available_from": avail_utc, "approved": True,
+        }
+
+    @staticmethod
+    def validate_bar(entry: Any, code: str, window: CandleWindow) -> tuple[
+        datetime, Decimal | None, Decimal, Decimal, Decimal, int
+    ]:
         if not isinstance(entry, list) or len(entry) not in (6, 7):
-            raise ValidationError(f"Malformed V3 candle array for {code}.")
+            raise ValidationError(f"Malformed candle array for {code}.")
         raw_ts, raw_open, raw_high, raw_low, raw_close, raw_vol = entry[:6]
 
         candle_utc = _to_utc(raw_ts, field_name="candle_timestamp")
         session_ist = candle_utc.astimezone(IST).date()
-        if not (window_start <= session_ist <= window_end):
+        if not (window.start <= session_ist <= window.end):
             raise ValidationError(
-                f"Candle session {session_ist} for {code} falls outside requested window {window_start}..{window_end}."
+                f"Candle session {session_ist} for {code} falls outside requested window {window.start}..{window.end}."
             )
 
         open_dec = _to_decimal(raw_open, field_name="opening") if raw_open is not None else None
@@ -1066,34 +1288,697 @@ class UpstoxAnalyticsCollector:
         if isinstance(raw_vol, bool) or not isinstance(raw_vol, int) or raw_vol < 0:
             raise ValidationError(f"Invalid volume in upstream candle for {code} on {session_ist}.")
 
-        evidence, pub_utc, rec_utc, avail_utc = self._verified(
-            f"candle:{interval}", f"{venue}_EQ|{isin}", entry, received_at,
+        return candle_utc, open_dec, high_dec, low_dec, close_dec, raw_vol
+
+
+CandleBroker = Literal["angel-one", "upstox"]
+_BROKER_REGISTRY_SOURCE: dict[CandleBroker, str] = {
+    "angel-one": "angel-one",
+    "upstox": "upstox-analytics",
+}
+_ISIN_RE = re.compile(r"^IN[A-Z0-9]{9}[0-9]$")
+
+
+def _periods_overlap(start_a: date, until_a: date | None, start_b: date, until_b: date | None) -> bool:
+    return not ((until_a is not None and until_a <= start_b) or (until_b is not None and until_b <= start_a))
+
+
+class CorporateActionBinding(_Record):
+    action_id: Identifier
+    effective_session: date
+    factor: int = Field(gt=1)
+
+
+class DatedInstrumentBinding(_Record):
+    broker: CandleBroker
+    code: Identifier
+    isin: Identifier
+    venue: Literal["NSE", "BSE"]
+    symbol: Text
+    provider_key: Text
+    valid_from: date
+    valid_until: date | None = None
+    volume_unit: Literal["shares"] = "shares"
+    price_basis: Literal["raw_unadjusted"] = "raw_unadjusted"
+    corporate_actions_status: Literal["verified_none", "verified_splits"]
+    corporate_actions: tuple[CorporateActionBinding, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_binding(self) -> Self:
+        if not _ISIN_RE.fullmatch(self.isin):
+            raise ValueError(f"Invalid Indian equity ISIN {self.isin!r}.")
+        if self.valid_until is not None and self.valid_until <= self.valid_from:
+            raise ValueError("valid_until must follow valid_from.")
+        if self.broker == "angel-one":
+            if not re.fullmatch(r"[0-9]+", self.provider_key):
+                raise ValueError("Angel One binding requires a numeric symboltoken provider_key.")
+        elif self.provider_key != f"{self.venue}_EQ|{self.isin}":
+            raise ValueError("Upstox binding provider_key must equal '<VENUE>_EQ|<ISIN>'.")
+        if self.corporate_actions_status == "verified_none":
+            if self.corporate_actions:
+                raise ValueError("corporate_actions must be empty when corporate_actions_status='verified_none'.")
+        elif not self.corporate_actions:
+            raise ValueError("Missing corporate action data for corporate_actions_status='verified_splits'.")
+        seen_dates: list[date] = []
+        for action in self.corporate_actions:
+            if action.effective_session < self.valid_from or (
+                self.valid_until is not None and action.effective_session >= self.valid_until
+            ):
+                raise ValueError("Corporate action effective_session falls outside binding validity period.")
+            if seen_dates and action.effective_session <= seen_dates[-1]:
+                raise ValueError("Corporate actions must be strictly ordered by effective_session.")
+            seen_dates.append(action.effective_session)
+        return self
+
+
+class InstrumentMappingBook(_Record):
+    broker: CandleBroker
+    bindings: tuple[DatedInstrumentBinding, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_book(self) -> Self:
+        for idx, left in enumerate(self.bindings):
+            if left.broker != self.broker:
+                raise ValueError("Instrument binding broker does not match InstrumentMappingBook broker.")
+            for right in self.bindings[idx + 1:]:
+                if left.venue != right.venue:
+                    continue
+                if not _periods_overlap(left.valid_from, left.valid_until, right.valid_from, right.valid_until):
+                    continue
+                if left.isin == right.isin:
+                    raise ValueError(f"Ambiguous overlapping ISIN mapping for {left.isin} on {left.venue}.")
+                if left.provider_key == right.provider_key:
+                    raise ValueError(
+                        f"Ambiguous overlapping provider_key {left.provider_key!r} on {left.venue}."
+                    )
+                if left.symbol.strip().upper() == right.symbol.strip().upper():
+                    raise ValueError(
+                        f"Ambiguous overlapping trading symbol {left.symbol!r} across ISINs on {left.venue}."
+                    )
+                if left.code == right.code:
+                    raise ValueError(f"Ambiguous overlapping code {left.code!r} across ISINs on {left.venue}.")
+        return self
+
+    def resolve_window(
+        self,
+        *,
+        venue: str,
+        isin: str,
+        start_date: date,
+        end_date: date,
+        sessions: Sequence[date],
+    ) -> list[tuple[DatedInstrumentBinding, date, date, tuple[date, ...]]]:
+        norm_venue = _normalize_venue(venue)
+        norm_isin = _validate_identifier(isin, field_name="isin")
+        if not sessions or list(sessions) != sorted(set(sessions)):
+            raise ValidationError("Expected non-empty strictly ordered trading sessions.")
+        if sessions[0] < start_date or sessions[-1] > end_date:
+            raise ValidationError("Declared trading sessions fall outside [start_date, end_date].")
+        candidates = [
+            b for b in self.bindings if b.venue == norm_venue and b.isin == norm_isin
+        ]
+        slices: list[tuple[DatedInstrumentBinding, list[date]]] = []
+        for session in sessions:
+            matches = [
+                b for b in candidates
+                if b.valid_from <= session and (b.valid_until is None or session < b.valid_until)
+            ]
+            if len(matches) != 1:
+                raise ValidationError(
+                    f"Missing or ambiguous dated instrument mapping for {norm_venue}:{norm_isin} on {session}."
+                )
+            active = matches[0]
+            if slices and slices[-1][0] == active:
+                slices[-1][1].append(session)
+            else:
+                slices.append((active, [session]))
+        return [
+            (binding, grp[0], grp[-1], tuple(grp))
+            for binding, grp in slices
+        ]
+
+
+class CandleSourceSelection(_Record):
+    broker: CandleBroker
+    source_id: Identifier
+    authorization_id: Identifier
+    batch_id: Identifier
+
+    def validate_against(self, policy: SourcePolicy, *, at: datetime) -> None:
+        _validate_collector_policy(policy, at=at)
+        expected_source = _BROKER_REGISTRY_SOURCE[self.broker]
+        entry = registry_entry(expected_source)
+        if (
+            entry is None
+            or entry.adapter_state != "candidate"
+            or "prices" not in entry.groups
+            or self.source_id != expected_source
+        ):
+            raise ValidationError(
+                f"Selected broker {self.broker!r} requires registered source_id {expected_source!r}."
+            )
+        if (
+            policy.source_id != self.source_id
+            or policy.authorization_id != self.authorization_id
+            or policy.batch_id != self.batch_id
+        ):
+            raise ValidationError(
+                "Source policy grant does not match selected source_id, authorization_id, and batch_id."
+            )
+
+
+class CandleCollectionCursor(_Record):
+    broker: CandleBroker
+    source_id: Identifier
+    batch_id: Identifier
+    authorization_id: Identifier
+    venue: Literal["NSE", "BSE"]
+    isin: Identifier
+    interval: Identifier
+    last_completed_session: date | None = None
+    collected_sessions: tuple[date, ...] = ()
+    missing_sessions: tuple[date, ...] = ()
+    bars_digest: str
+
+
+class MappedCandleBatch(_Record):
+    selection: CandleSourceSelection
+    venue: Literal["NSE", "BSE"]
+    isin: Identifier
+    code: Identifier
+    interval: Identifier
+    bars: tuple[dict[str, Any], ...]
+    missing_sessions: tuple[date, ...]
+    cursor: CandleCollectionCursor
+
+
+class CandleOverlapReport(_Record):
+    venue: Literal["NSE", "BSE"]
+    isin: Identifier
+    interval: Identifier
+    primary_source_id: Identifier
+    alternate_source_id: Identifier
+    primary_batch_id: Identifier
+    alternate_batch_id: Identifier
+    overlapping_sessions: tuple[date, ...]
+    matched_bars: int = Field(ge=0)
+    missing_in_primary: tuple[date, ...]
+    missing_in_alternate: tuple[date, ...]
+    conflicts: tuple[dict[str, Any], ...]
+    status: Literal["reconciled", "quarantined_conflict", "unverified_no_overlap"]
+    admitted: bool
+    primary_cursor: CandleCollectionCursor
+    alternate_cursor: CandleCollectionCursor
+
+
+def collect_selected_candles(
+    selection: CandleSourceSelection,
+    source_policy: SourcePolicy,
+    *,
+    mappings: InstrumentMappingBook,
+    send: Callable[[str, str, dict[str, str] | None], object],
+    check_grant: Callable[[], None],
+    evidence: Mapping[str, Mapping[str, Any]],
+    venue: str,
+    isin: str,
+    start_date: date | str,
+    end_date: date | str,
+    sessions: Sequence[date | str],
+    interval: str = "1d",
+    prior_cursor: CandleCollectionCursor | None = None,
+    declared_delay: timedelta = timedelta(0),
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    origin: str = "",
+    received_at: datetime | None = None,
+    staging_dir: Path | None = None,
+) -> MappedCandleBatch:
+    """Collect normalized candles for an explicitly selected broker and dated token/ISIN map."""
+    now = clock()
+    selection.validate_against(source_policy, at=now)
+    if mappings.broker != selection.broker:
+        raise ValidationError("InstrumentMappingBook broker does not match CandleSourceSelection.")
+    norm_venue = _normalize_venue(venue)
+    norm_isin = _validate_identifier(isin, field_name="isin")
+    if not _ISIN_RE.fullmatch(norm_isin):
+        raise ValidationError(f"Invalid Indian equity ISIN {norm_isin!r}.")
+    start = _to_date(start_date, field_name="start_date")
+    end = _to_date(end_date, field_name="end_date")
+    if start > end:
+        raise ValidationError("start_date must not follow end_date.")
+    parsed_sessions = tuple(_to_date(s, field_name="session") for s in sessions)
+    if prior_cursor is not None and (
+        prior_cursor.broker != selection.broker
+        or prior_cursor.source_id != selection.source_id
+        or prior_cursor.batch_id != selection.batch_id
+        or prior_cursor.authorization_id != selection.authorization_id
+        or prior_cursor.venue != norm_venue
+        or prior_cursor.isin != norm_isin
+        or prior_cursor.interval != interval
+    ):
+        raise ValidationError("Cannot reuse a cursor from another broker, source, batch, authorization, or instrument.")
+
+    slices = mappings.resolve_window(
+        venue=norm_venue,
+        isin=norm_isin,
+        start_date=start,
+        end_date=end,
+        sessions=parsed_sessions,
+    )
+    codes = {binding.code for binding, _, _, _ in slices}
+    if len(codes) != 1:
+        raise ValidationError("Consistent internal security code required across dated bindings for one ISIN.")
+    code = next(iter(codes))
+
+    collector = HistoricalCandleCollector(
+        source_policy,
+        broker=selection.broker,
+        send=send,
+        check_grant=check_grant,
+        evidence=evidence,
+        declared_delay=declared_delay,
+        clock=clock,
+        origin=origin,
+    )
+    collected_rows: list[dict[str, Any]] = []
+    seen_bar_keys: set[tuple[date, datetime]] = set()
+    for binding, seg_start, seg_end, seg_sessions in slices:
+        seg_session_set = frozenset(seg_sessions)
+        action_factors = {act.effective_session: act.factor for act in binding.corporate_actions}
+        raw_rows = collector.fetch_candles(
+            binding.provider_key,
+            code=binding.code,
+            venue=norm_venue,
+            isin=norm_isin,
+            start_date=seg_start,
+            end_date=seg_end,
+            interval=interval,
+            received_at=received_at,
+            staging_dir=staging_dir,
         )
-        revision = evidence.get("revision")
-        if type(revision) is not int or revision < 1 or pub_utc < candle_utc:
-            raise ValidationError("Invalid candle revision or publication time.")
-        if interval == "1d" and evidence.get("opening_basis") != "official_open":
-            raise ValidationError("Quarantined daily candle: unknown opening basis.")
-        return {
-            "code": code,
-            "venue": venue,
-            "isin": isin,
-            "interval": interval,
-            "session": session_ist,
-            "candle_at": candle_utc,
-            "source": self.source_policy.source_id,
-            "revision": revision,
-            "opening": _decimal_str(open_dec),
-            "high": _decimal_str(high_dec),
-            "low": _decimal_str(low_dec),
-            "close": _decimal_str(close_dec),
-            "volume": raw_vol,
-            "corporate_action_factor": None,
-            "published_at": pub_utc,
-            "received_at": rec_utc,
-            "available_from": avail_utc,
-            "approved": True,
+        for row in raw_rows:
+            bar_session = row["session"]
+            if bar_session not in seg_session_set:
+                raise ValidationError(
+                    f"Upstream candle on {bar_session} is not a declared trading session for {norm_venue}:{norm_isin}."
+                )
+            bar_key = (bar_session, row["candle_at"])
+            if bar_key in seen_bar_keys:
+                raise ValidationError(f"Duplicate candle timestamp {bar_key[1].isoformat()} for {norm_venue}:{norm_isin}.")
+            seen_bar_keys.add(bar_key)
+            factor = action_factors.get(bar_session)
+            collected_rows.append(
+                {**row, "corporate_action_factor": factor} if factor is not None else dict(row)
+            )
+
+    collected_rows.sort(key=lambda r: (r["session"], r["candle_at"]))
+    observed_sessions = tuple(sorted({r["session"] for r in collected_rows}))
+    prior_collected = set(prior_cursor.collected_sessions) if prior_cursor is not None else set()
+    all_collected = tuple(sorted(prior_collected | set(observed_sessions)))
+    prior_missing = set(prior_cursor.missing_sessions) if prior_cursor is not None else set()
+    all_missing = tuple(sorted((prior_missing | set(parsed_sessions)) - set(all_collected)))
+    last_session = all_collected[-1] if all_collected else (
+        prior_cursor.last_completed_session if prior_cursor is not None else None
+    )
+    digest = market_digest([
+        {
+            k: (v.isoformat() if isinstance(v, (date, datetime)) else v)
+            for k, v in row.items()
         }
+        for row in collected_rows
+    ])
+    cursor = CandleCollectionCursor(
+        broker=selection.broker,
+        source_id=selection.source_id,
+        batch_id=selection.batch_id,
+        authorization_id=selection.authorization_id,
+        venue=norm_venue,
+        isin=norm_isin,
+        interval=interval,
+        last_completed_session=last_session,
+        collected_sessions=all_collected,
+        missing_sessions=all_missing,
+        bars_digest=digest,
+    )
+    return MappedCandleBatch(
+        selection=selection,
+        venue=norm_venue,
+        isin=norm_isin,
+        code=code,
+        interval=interval,
+        bars=tuple(collected_rows),
+        missing_sessions=tuple(s for s in parsed_sessions if s not in set(observed_sessions)),
+        cursor=cursor,
+    )
+
+
+def reconcile_provider_switch(
+    primary: MappedCandleBatch,
+    alternate: MappedCandleBatch,
+) -> CandleOverlapReport:
+    """Compare overlapping observations across two distinct authorized candle batches without mutating either."""
+    if (primary.venue, primary.isin, primary.interval) != (alternate.venue, alternate.isin, alternate.interval):
+        raise ValidationError(
+            "Explicit provider switch requires matching venue, ISIN, and interval; never join by symbol alone."
+        )
+    if (
+        primary.selection.broker == alternate.selection.broker
+        or primary.selection.source_id == alternate.selection.source_id
+        or primary.selection.batch_id == alternate.selection.batch_id
+        or primary.selection.authorization_id == alternate.selection.authorization_id
+    ):
+        raise ValidationError(
+            "Explicit provider switch requires distinct broker, source_id, batch_id, and authorization_id."
+        )
+
+    p_sessions = {row["session"] for row in primary.bars}
+    a_sessions = {row["session"] for row in alternate.bars}
+    overlap_sessions = tuple(sorted(p_sessions & a_sessions))
+    p_expected = set(primary.cursor.collected_sessions) | set(primary.missing_sessions)
+    a_expected = set(alternate.cursor.collected_sessions) | set(alternate.missing_sessions)
+    missing_primary = tuple(sorted((p_expected | a_sessions) - p_sessions))
+    missing_alternate = tuple(sorted(((a_expected & p_sessions) - a_sessions) | set(alternate.missing_sessions)))
+
+    p_by_key = {(row["session"], row["candle_at"]): row for row in primary.bars if row["session"] in overlap_sessions}
+    a_by_key = {(row["session"], row["candle_at"]): row for row in alternate.bars if row["session"] in overlap_sessions}
+
+    economic_fields = ("opening", "high", "low", "close", "volume", "corporate_action_factor")
+    conflicts: list[dict[str, Any]] = []
+    matched = 0
+    for bar_key in sorted(set(p_by_key) | set(a_by_key)):
+        p_row = p_by_key.get(bar_key)
+        a_row = a_by_key.get(bar_key)
+        if p_row is None or a_row is None:
+            conflicts.append({
+                "session": bar_key[0].isoformat(),
+                "candle_at": bar_key[1].isoformat(),
+                "fields": ["bar_presence"],
+                "primary_present": p_row is not None,
+                "alternate_present": a_row is not None,
+            })
+            continue
+        if p_row["source"] == a_row["source"]:
+            raise ValidationError("Overlapping batches must preserve distinct provider source provenance.")
+        diff_fields = [field for field in economic_fields if p_row[field] != a_row[field]]
+        if diff_fields:
+            conflicts.append({
+                "session": bar_key[0].isoformat(),
+                "candle_at": bar_key[1].isoformat(),
+                "fields": diff_fields,
+                "primary": {field: p_row[field] for field in diff_fields},
+                "alternate": {field: a_row[field] for field in diff_fields},
+            })
+        else:
+            matched += 1
+
+    if conflicts:
+        status: Literal["reconciled", "quarantined_conflict", "unverified_no_overlap"] = "quarantined_conflict"
+        admitted = False
+    elif not overlap_sessions:
+        status = "unverified_no_overlap"
+        admitted = False
+    else:
+        status = "reconciled"
+        admitted = True
+
+    return CandleOverlapReport(
+        venue=primary.venue,
+        isin=primary.isin,
+        interval=primary.interval,
+        primary_source_id=primary.selection.source_id,
+        alternate_source_id=alternate.selection.source_id,
+        primary_batch_id=primary.selection.batch_id,
+        alternate_batch_id=alternate.selection.batch_id,
+        overlapping_sessions=overlap_sessions,
+        matched_bars=matched,
+        missing_in_primary=missing_primary,
+        missing_in_alternate=missing_alternate,
+        conflicts=tuple(conflicts),
+        status=status,
+        admitted=admitted,
+        primary_cursor=primary.cursor,
+        alternate_cursor=alternate.cursor,
+    )
+
+
+class UpstoxAnalyticsCollector(_UpstoxClient):
+    """Upstox instruments, actions and openings plus the common candle pipeline."""
+
+    def verify_oauth_session(
+        self,
+        venue: str,
+        *,
+        isin: str | None = None,
+        symbol: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify OAuth2 token acceptance against authenticated Upstox V2 endpoints."""
+        venue = _normalize_venue(venue)
+        status_payload = self.request_json("GET", f"/v2/market/status/{venue}")["data"]
+        if not isinstance(status_payload, Mapping):
+            raise ValidationError("Malformed Upstox market-status payload.")
+        raw_status = str(status_payload.get("status") or "UNKNOWN").strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_ -]{1,32}", raw_status):
+            raise ValidationError("Malformed Upstox exchange status value.")
+        query = (symbol or isin or "NIFTY").strip()
+        if not query or len(query) > 32:
+            raise ValidationError("Invalid instrument search query.")
+        search_items = self.request_json(
+            "GET",
+            "/v2/instruments/search",
+            params={"query": query, "exchanges": venue, "segments": "EQ", "records": "10"},
+        )["data"]
+        if not isinstance(search_items, list):
+            raise ValidationError("Malformed Upstox instrument-search payload.")
+        if symbol is not None and isin is not None:
+            matched = [
+                item for item in search_items
+                if isinstance(item, Mapping) and str(item.get("isin") or "") == isin
+            ]
+            if not matched:
+                raise ValidationError(f"Upstox instrument search for {symbol!r} did not match {isin}.")
+        return {
+            "authentication": "verified_oauth2",
+            "market_status": raw_status,
+            "matched_instruments": len(search_items),
+        }
+
+    def fetch_ltp_quotes(self, instrument_keys: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Fetch V3 last-traded-price quotes and re-key entries by canonical instrument_token."""
+        if not instrument_keys:
+            raise ValidationError("At least one instrument_key is required for V3 LTP quotes.")
+        normalized_keys = [str(key).strip() for key in instrument_keys if str(key).strip()]
+        if not normalized_keys or len(normalized_keys) > 500:
+            raise ValidationError("Upstox V3 LTP accepts between 1 and 500 instrument keys.")
+        raw_data = self.request_json(
+            "GET",
+            "/v3/market-quote/ltp",
+            params={"instrument_key": ",".join(normalized_keys)},
+        )["data"]
+        if not isinstance(raw_data, Mapping) or not raw_data:
+            raise ValidationError("Empty or malformed Upstox V3 LTP response.")
+        rekeyed: dict[str, dict[str, Any]] = {}
+        for alias, entry in raw_data.items():
+            if not isinstance(entry, Mapping):
+                raise ValidationError("Malformed Upstox V3 LTP quote entry.")
+            _to_decimal(entry.get("last_price"), field_name="last_price", positive=True)
+            token_key = str(entry.get("instrument_token") or alias).strip()
+            rekeyed[token_key] = dict(entry)
+        return rekeyed
+
+    def fetch_market_holidays(self) -> list[dict[str, Any]]:
+        """Fetch current-year exchange holiday schedule from Upstox V2."""
+        items = self.request_json("GET", "/v2/market/holidays")["data"]
+        if not isinstance(items, list):
+            raise ValidationError("Malformed Upstox market-holidays payload.")
+        return [dict(item) for item in items if isinstance(item, Mapping)]
+
+    def fetch_fundamentals_bundle(self, isin: str) -> dict[str, Any]:
+        """Fetch read-only company key ratios and quarterly shareholding pattern by ISIN."""
+        isin = _validate_identifier(isin, field_name="isin")
+        if not _ISIN_RE.fullmatch(isin):
+            raise ValidationError("Expected an Indian equity ISIN for fundamentals.")
+        ratios = self.request_json("GET", f"/v2/fundamentals/{isin}/key-ratios")["data"]
+        holdings = self.request_json("GET", f"/v2/fundamentals/{isin}/share-holdings")["data"]
+        if not isinstance(ratios, list) or not isinstance(holdings, list):
+            raise ValidationError("Malformed Upstox fundamentals or share-holdings payload.")
+        return {
+            "isin": isin,
+            "key_ratios": [dict(r) for r in ratios if isinstance(r, Mapping)],
+            "share_holdings": [dict(h) for h in holdings if isinstance(h, Mapping)],
+        }
+
+    def fetch_instrument_news(
+        self,
+        instrument_keys: Sequence[str],
+        *,
+        page_size: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Fetch read-only instrument news items from Upstox V2."""
+        if not instrument_keys or page_size < 1 or page_size > 50:
+            raise ValidationError("Invalid Upstox news query parameters.")
+        raw_data = self.request_json(
+            "GET",
+            "/v2/news",
+            params={
+                "category": "instrument_keys",
+                "instrument_keys": ",".join(str(k).strip() for k in instrument_keys),
+                "page_number": "1",
+                "page_size": str(page_size),
+            },
+        )["data"]
+        if raw_data is None:
+            return []
+        if isinstance(raw_data, list):
+            return [dict(item) for item in raw_data if isinstance(item, Mapping)]
+        if isinstance(raw_data, Mapping):
+            if "heading" in raw_data or "article_link" in raw_data:
+                return [dict(raw_data)]
+            flattened: list[dict[str, Any]] = []
+            for value in raw_data.values():
+                if isinstance(value, list):
+                    flattened.extend(dict(item) for item in value if isinstance(item, Mapping))
+                elif isinstance(value, Mapping):
+                    flattened.append(dict(value))
+            return flattened
+        raise ValidationError("Malformed Upstox news payload.")
+
+    def fetch_fii_dii_flows(
+        self,
+        *,
+        data_type: str = "NSE_EQ|CASH",
+        interval: str = "1D",
+        start_date: date | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Fetch institutional FII and DII cash/derivative flow summaries from Upstox V2."""
+        if interval not in ("1D", "1M"):
+            raise ValidationError("Upstox FII/DII interval must be 1D or 1M.")
+        params: dict[str, str] = {"data_type": data_type, "interval": interval}
+        if start_date is not None:
+            params["from"] = start_date.isoformat()
+
+        def _flatten(payload: Any) -> list[dict[str, Any]]:
+            if payload is None:
+                return []
+            if isinstance(payload, list):
+                return [dict(row) for row in payload if isinstance(row, Mapping)]
+            if isinstance(payload, Mapping):
+                out: list[dict[str, Any]] = []
+                for seg, rows in payload.items():
+                    seq = rows if isinstance(rows, list) else [rows]
+                    for row in seq:
+                        if isinstance(row, Mapping):
+                            item = dict(row)
+                            item.setdefault("segment", str(seg))
+                            out.append(item)
+                return out
+            raise ValidationError("Malformed Upstox FII/DII flow payload.")
+
+        fii = _flatten(self.request_json("GET", "/v2/market/fii", params=params)["data"])
+        dii_params = {**params, "data_type": "NSE_EQ|CASH"}
+        dii = _flatten(self.request_json("GET", "/v2/market/dii", params=dii_params)["data"])
+        return {"fii": fii, "dii": dii}
+
+    def check_daily_delivery(
+        self,
+        venue: str,
+        isin: str,
+        session: date,
+        *,
+        verify_oauth: bool = False,
+        include_suite: bool = False,
+        symbol: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect Upstox delivery (and optional OAuth2 + multi-endpoint suite) without storing prices."""
+        if self.source_policy.source_id != "upstox-analytics":
+            raise ValidationError("Expected an upstox-analytics source authorization.")
+        venue = _normalize_venue(venue)
+        if not _ISIN_RE.fullmatch(isin) or session >= self._clock().astimezone(IST).date():
+            raise ValidationError("Expected an Indian equity ISIN and a past IST session.")
+        instrument_key = f"{venue}_EQ|{isin}"
+        auth_state = "bearer_sent_not_independently_verified"
+        market_status: str | None = None
+        endpoints_verified: list[str] = []
+        suite_counts: dict[str, int] | None = None
+
+        if verify_oauth or include_suite:
+            oauth = self.verify_oauth_session(venue, isin=isin, symbol=symbol)
+            auth_state = oauth["authentication"]
+            market_status = oauth["market_status"]
+            endpoints_verified.extend(["market_status_v2", "instruments_search_v2"])
+            suite_counts = {
+                "matched_instruments": int(oauth["matched_instruments"]),
+                "ltp_quotes": 0,
+                "key_ratios": 0,
+                "shareholding_categories": 0,
+                "news_items": 0,
+                "fii_rows": 0,
+                "dii_rows": 0,
+            }
+
+        adapter = UpstoxCandles()
+        window, = adapter.windows(instrument_key, venue, isin, "1d", session, session)
+        rows = adapter.candles(self.request_json(window.method, window.path))
+        if len(rows) != 1:
+            raise ValidationError("Expected exactly one daily candle; missing or duplicate delivery.")
+        stamp, opening, *_ = HistoricalCandleCollector.validate_bar(rows[0], isin, window)
+        if opening is None:
+            raise ValidationError("Missing candle opening.")
+        if verify_oauth or include_suite:
+            endpoints_verified.append("historical_candle_v3")
+
+        if include_suite and suite_counts is not None:
+            quotes = self.fetch_ltp_quotes([instrument_key])
+            if instrument_key not in quotes:
+                raise ValidationError(f"Upstox V3 LTP response omitted {instrument_key}.")
+            suite_counts["ltp_quotes"] = len(quotes)
+            endpoints_verified.append("market_quote_ltp_v3")
+
+            fundamentals = self.fetch_fundamentals_bundle(isin)
+            suite_counts["key_ratios"] = len(fundamentals["key_ratios"])
+            suite_counts["shareholding_categories"] = len(fundamentals["share_holdings"])
+            endpoints_verified.extend(["fundamentals_key_ratios_v2", "fundamentals_share_holdings_v2"])
+
+            news_items = self.fetch_instrument_news([instrument_key], page_size=5)
+            suite_counts["news_items"] = len(news_items)
+            endpoints_verified.append("news_v2")
+
+            flows = self.fetch_fii_dii_flows()
+            suite_counts["fii_rows"] = len(flows["fii"])
+            suite_counts["dii_rows"] = len(flows["dii"])
+            endpoints_verified.extend(["fii_flows_v2", "dii_flows_v2"])
+
+        received = self._clock()
+        _validate_collector_policy(self.source_policy, at=received)
+        self._check_grant()
+        result: dict[str, Any] = {
+            "source": self.source_policy.source_id, "batch_id": self.source_policy.batch_id,
+            "venue": venue, "isin": isin, "session": session, "candle_at": stamp,
+            "received_at": received, "delivery": "validated", "stored": False,
+            "authentication": auth_state,
+            "evidence_key": market_evidence_key("candle:1d", window.evidence_key, rows[0]),
+        }
+        if market_status is not None:
+            result["market_status"] = market_status
+        if endpoints_verified:
+            result["endpoints_verified"] = endpoints_verified
+        if suite_counts is not None:
+            result["suite_counts"] = suite_counts
+        return result
+
+    def fetch_candles(
+        self, instrument_key: str, *, code: str, venue: str, isin: str,
+        start_date: date | str, end_date: date | str, interval: str = "1d",
+        received_at: datetime | None = None, staging_dir: Path | None = None,
+        staged_files: set[Path] | None = None,
+    ) -> list[dict[str, Any]]:
+        collector = HistoricalCandleCollector(
+            self.source_policy, broker=self._broker, send=lambda method, path, body: self.request_json(method, path),
+            check_grant=self._check_grant, evidence=self._evidence, declared_delay=self.declared_delay,
+            clock=self._clock, origin=self.base_url,
+        )
+        return collector.fetch_candles(
+            instrument_key, code=code, venue=venue, isin=isin, start_date=start_date, end_date=end_date,
+            interval=interval, received_at=received_at, staging_dir=staging_dir, staged_files=staged_files,
+        )
 
     def fetch_corporate_actions(
         self,
@@ -1330,6 +2215,12 @@ class UpstoxAnalyticsCollector:
 
 
 def _policy_from_manifest(manifest: Mapping[str, Any]) -> SourcePolicy:
+    destinations = manifest.get("permitted_destinations")
+    if destinations is not None and (
+        not isinstance(destinations, list)
+        or not all(isinstance(d, str) and (d == "local" or re.fullmatch(r"[0-9a-f]{64}", d)) for d in destinations)
+    ):
+        raise ValidationError("Invalid batch manifest destinations.")
     try:
         coverage = FamilyCoverage.model_validate(manifest["coverage"])
         expires_raw = manifest.get("expires_at")
@@ -1340,6 +2231,7 @@ def _policy_from_manifest(manifest: Mapping[str, Any]) -> SourcePolicy:
             data_class=manifest["data_class"],
             coverage=coverage,
             permitted_uses=tuple(manifest["permitted_uses"]),
+            permitted_destinations=tuple(destinations) if destinations is not None else None,
             prohibited_uses=tuple(manifest.get("prohibited_uses", ())),
             expires_at=expires_at,
             universe=str(manifest["universe"]),
@@ -1378,6 +2270,15 @@ class HistoricalMarket:
         manifest = self._load_manifest(verify_parquet_hashes=False)
         return _policy_from_manifest(manifest)
 
+    def check_layout(self, manifest: Mapping[str, Any]) -> None:
+        """Cheap local readiness probe; read() still verifies full file hashes before use."""
+        for name, schema in _SCHEMAS.items():
+            metadata = pq.read_metadata(self.batch_dir / name)
+            if (not metadata.schema.to_arrow_schema().equals(schema)
+                    or metadata.num_rows != manifest["files"][name].get("rows")
+                    or (name in ("instruments.parquet", "bars.parquet") and metadata.num_rows == 0)):
+                raise ValidationError("Market bank layout does not match its manifest.")
+
     def _load_manifest(self, *, verify_parquet_hashes: bool) -> dict[str, Any]:
         manifest_path = self.batch_dir / "manifest.json"
         if not manifest_path.exists():
@@ -1406,7 +2307,8 @@ class HistoricalMarket:
 
         manifest = self._load_manifest(verify_parquet_hashes=True)
         policy = self.source
-        if manifest.get("batch_id") != policy.batch_id or manifest.get("source_id") != policy.source_id:
+        if (manifest.get("batch_id") != policy.batch_id or manifest.get("source_id") != policy.source_id
+                or _policy_from_manifest(manifest).permitted_destinations != policy.permitted_destinations):
             raise ValidationError("Batch manifest does not match configured SourcePolicy.")
 
         sessions = tuple(_to_date(d, field_name="session") for d in manifest["sessions"])

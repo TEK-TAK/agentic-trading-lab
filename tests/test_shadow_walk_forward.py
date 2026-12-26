@@ -24,6 +24,8 @@ from agentic_trading_lab.market import finalize_market, review_decision, screen_
 from agentic_trading_lab.migration_runner import migrate_research_database
 from agentic_trading_lab.research_contracts import ResearchRunRequest
 from agentic_trading_lab.research_runs import research_run
+from agentic_trading_lab.market_snapshot import FictionalMarket
+from agentic_trading_lab.specialists import MockReader
 from agentic_trading_lab.retrieval import session_cutoff_ist
 from agentic_trading_lab.simulator import IdempotencyConflictError, ValidationError
 from agentic_trading_lab.skill_scores import compare_forecast_models
@@ -197,6 +199,60 @@ class ShadowWalkForwardUnitTests(unittest.TestCase):
             self.assertEqual(metrics["judgement"], "inconclusive", model_name)
             self.assertEqual(metrics["verdict"], "engineering only", model_name)
 
+    def test_strategy_spec_declines_high_prob_negative_net_preserves_abstention_and_attributes_inputs(self):
+        from decimal import Decimal
+        from agentic_trading_lab.market import StrategySpec, compare_strategy_specs, evaluate_strategy_on_screen
+        from agentic_trading_lab.walk_forward import leave_one_input_out_attribution
+
+        screen = self.screens[self.plan.test_sessions[0]]
+        inc_spec = StrategySpec(
+            strategy_id="baseline-long",
+            version="v1",
+            min_probability=Decimal("0.55"),
+            min_expected_net_inr=Decimal("15"),
+            cost_multiplier=Decimal("1.0"),
+        )
+        high_cost_spec = StrategySpec(
+            strategy_id="high-cost-guard",
+            version="v2",
+            min_probability=Decimal("0.55"),
+            min_expected_net_inr=Decimal("15"),
+            cost_multiplier=Decimal("80.0"),
+        )
+        high_probs = {r.candidate.security.code: Decimal("0.80") for r in screen.ranked}
+        declined = evaluate_strategy_on_screen(screen, high_cost_spec, probability_overrides=high_probs)
+        self.assertIsNone(declined.selected)
+        self.assertEqual(declined.action, "NO TRADE")
+        for r in declined.ranked:
+            self.assertEqual(r.action, "SKIP")
+            self.assertLess(r.forecast.expected_net_inr, Decimal(0))
+            self.assertTrue(any("Expected net INR" in reason for reason in r.reasons))
+
+        comp = compare_strategy_specs(
+            screen,
+            inc_spec,
+            high_cost_spec,
+            incumbent_probabilities=high_probs,
+            challenger_probabilities=high_probs,
+        )
+        self.assertFalse(comp["incumbent_abstained"])
+        self.assertTrue(comp["challenger_abstained"])
+        self.assertTrue(comp["selection_changed"])
+
+        plan = self.plan.model_copy(update={
+            "trial_id": "loo-attr-01",
+            "shadow_feature_family": "exposure_graph_v1",
+        })
+        attr1 = leave_one_input_out_attribution(
+            plan, fundamentals_pack=self.fundamentals, relationships=self.relationships,
+        )
+        attr2 = leave_one_input_out_attribution(
+            plan, fundamentals_pack=self.fundamentals, relationships=self.relationships,
+        )
+        self.assertEqual(attr1, attr2)
+        self.assertGreaterEqual(len(attr1["inputs"]), 5)
+        self.assertTrue(any(item["mean_abs_probability_delta"] > 0 for item in attr1["inputs"]))
+
 
 @unittest.skipUnless(os.environ.get("R2P_MIGRATION_TEST") == "1", "Needs disposable PostgreSQL.")
 class ShadowTrialStoreAndMlflowTests(unittest.TestCase):
@@ -260,7 +316,8 @@ class ShadowTrialStoreAndMlflowTests(unittest.TestCase):
                     horizon="next_session", batch_id=f"candidate-market-{day.day}",
                     policy_version="fictional-long-only-v1",
                 )
-                asyncio.run(research_run(req, reader_dsn=e2e_dsn, checkpoint_dsn=e2e_dsn))
+                asyncio.run(research_run(req, reader_dsn=e2e_dsn, checkpoint_dsn=e2e_dsn,
+                                         port=FictionalMarket(req.session), reader=MockReader()))
                 for step_num in (idx * 2, idx * 2 + 1):
                     saved_step = advance_book(e2e_dsn, AdvanceRequest(request=req, generation=0, step=step_num))
                     if saved_step.get("pending_export_id") and pending_export_pair is None:

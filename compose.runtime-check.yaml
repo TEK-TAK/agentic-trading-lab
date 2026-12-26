@@ -1,0 +1,113 @@
+# Standalone, disposable runtime wiring check. No developer config or upstream access.
+name: lab-runtime-check
+
+x-isolated: &isolated
+  pull_policy: never
+  restart: "no"
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  gateway:
+    <<: *isolated
+    image: &gateway cheaperinference/omniroute@sha256:92329fb56a0bc7f938e6919e53c678f925e88f6f2933de96b8a36373104d1ac1
+    networks: [gateway_backend]
+    environment:
+      HOST: 0.0.0.0
+      PORT: "20128"
+      OMNIROUTE_MEMORY_MB: "1024"
+    tmpfs: ["/app/data:rw,size=64m,uid=1000,gid=1000,mode=0700"]
+    mem_limit: 2g
+    cpus: 2
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:20128/healthz',{redirect:'error'}).then(r=>process.exit(r.ok?0:1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  omniroute-runtime:
+    <<: *isolated
+    image: *gateway
+    user: "${CHECK_UID:?temporary key owner required}"
+    depends_on:
+      gateway: {condition: service_healthy}
+    networks: [gateway_backend, inference]
+    read_only: true
+    entrypoint: ["node", "/opt/check/runtime-tls.cjs"]
+    command: []
+    volumes:
+      - ./scripts/runtime-tls.cjs:/opt/check/runtime-tls.cjs:ro
+      - ${CHECK_DIR:?private temporary directory}/gateway.crt:/opt/check/gateway.crt:ro
+      - ${CHECK_DIR:?private temporary directory}/gateway.key:/opt/check/gateway.key:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('node:https').get('https://omniroute-runtime:20128/healthz',{ca:require('node:fs').readFileSync('/opt/check/gateway.crt')},r=>process.exit(r.statusCode===200?0:1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 6
+
+  research-db:
+    <<: *isolated
+    image: pgvector/pgvector:1.0.0-pg17-bookworm
+    network_mode: none
+    user: postgres
+    read_only: true
+    tmpfs: ["/var/lib/postgresql/data:rw,size=384m,uid=999,gid=999", "/tmp"]
+    volumes:
+      - ${CHECK_DIR:?private temporary directory}/socket:/var/run/postgresql
+      - ./scripts/supervised-hba.conf:/etc/supervised-hba.conf:ro
+      - ./scripts/supervised-ident.conf:/etc/supervised-ident.conf:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        initdb --auth-local=peer --auth-host=reject --encoding=UTF8 --no-locale
+        exec postgres -c cluster_name=r2p-supervised-test -c listen_addresses='' -k /var/run/postgresql \
+          -c hba_file=/etc/supervised-hba.conf -c ident_file=/etc/supervised-ident.conf
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "/var/run/postgresql", "-U", "postgres"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  api:
+    <<: *isolated
+    image: agentic-trading-lab-worker:${R2P_TAG:?verified candidate tag required}
+    user: "33:33"
+    read_only: true
+    networks: [inference]
+    depends_on:
+      research-db: {condition: service_healthy}
+    tmpfs:
+      - /tmp
+      - /run/market/operator:rw,size=64k,uid=33,gid=33,mode=0700
+      - /run/market/viewer:rw,size=64k,uid=33,gid=33,mode=0700
+    volumes:
+      - ${CHECK_DIR:?private temporary directory}/socket:/var/run/postgresql:ro
+      - ${CHECK_DIR:?private temporary directory}/gateway.crt:/usr/local/lib/python3.12/site-packages/certifi/cacert.pem:ro
+    environment:
+      HOME: /tmp
+      MARKET_MEMORY: supervised
+      MARKET_REPLAY: "off"
+      MLFLOW_ENABLE_TELEMETRY: "false"
+      LANGSMITH_TRACING: "false"
+      RESEARCH_V2_CHECKPOINT_URL: "dbname=postgres user=r2p_checkpoint host=/var/run/postgresql connect_timeout=3"
+      RESEARCH_V2_READER_URL: "dbname=postgres user=r2p_reader host=/var/run/postgresql connect_timeout=3"
+      READER_API_BASE: https://omniroute-runtime:20128/v1
+      READER_ROUTE_CLASS: omniroute
+    entrypoint: ["python", "-IB", "-m", "uvicorn"]
+    command: ["agentic_trading_lab.connected_market:start_private_api", "--factory", "--host=0.0.0.0", "--port=8000", "--no-access-log"]
+    healthcheck:
+      test: ["CMD", "python", "-IB", "-c", "import httpx; httpx.get('http://127.0.0.1:8000/health',trust_env=False).raise_for_status()"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+networks:
+  gateway_backend:
+    internal: true
+    ipam:
+      config: [{subnet: "${CHECK_BACKEND_SUBNET:?unused gateway subnet required}"}]
+  inference:
+    internal: true
+    ipam:
+      config: [{subnet: "${CHECK_WORKER_SUBNET:?unused worker subnet required}"}]

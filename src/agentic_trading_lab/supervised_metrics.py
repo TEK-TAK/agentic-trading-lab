@@ -5,6 +5,15 @@ from prometheus_client import CollectorRegistry, Gauge, generate_latest
 from .research_pool import Database, transaction
 
 
+MODEL_USAGE = """
+    SELECT packet->'model_audit' AS audit FROM research_v1.research_packets
+    WHERE packet#>>'{model_audit,reader_mode}' = 'live_llm'
+    UNION ALL
+    SELECT checkpoint#>'{deep_review,audit}' FROM research_v1.run_checkpoints
+    WHERE checkpoint ? 'deep_review'
+"""
+
+
 def research_metrics(reader: Database, failed_jobs: int) -> bytes:
     with transaction(reader, read_only=True) as conn:
         stages = dict(conn.execute("""
@@ -19,10 +28,10 @@ def research_metrics(reader: Database, failed_jobs: int) -> bytes:
             SELECT coalesce(packet#>>'{model_audit,reader_mode}', 'mock'), count(*)
             FROM research_v1.research_packets GROUP BY 1
         """).fetchall())
-        in_tokens, out_tokens = conn.execute("""
-            SELECT coalesce(sum((packet#>>'{model_audit,input_tokens}')::bigint), 0),
-                   coalesce(sum((packet#>>'{model_audit,output_tokens}')::bigint), 0)
-            FROM research_v1.research_packets WHERE packet ? 'model_audit'
+        in_tokens, out_tokens = conn.execute(f"""
+            SELECT coalesce(sum((audit->>'input_tokens')::bigint), 0),
+                   coalesce(sum((audit->>'output_tokens')::bigint), 0)
+            FROM ({MODEL_USAGE}) usage_rows
         """).fetchone()
         exports = dict(conn.execute("""
             SELECT coalesce(r.status, 'pending'), count(*) FROM research_v1.pending_exports p
@@ -66,7 +75,7 @@ def research_metrics(reader: Database, failed_jobs: int) -> bytes:
     for r_mode in ("mock", "live_llm"):
         packets_by_reader.labels(r_mode).set(reader_modes.get(r_mode, 0))
     llm_tokens = Gauge(
-        "supervised_llm_tokens", "Cumulative recorded live_llm tokens across saved packets.", ["direction"],
+        "supervised_llm_tokens", "Recorded specialist and deep critique tokens.", ["direction"],
         registry=registry,
     )
     llm_tokens.labels("input").set(in_tokens)

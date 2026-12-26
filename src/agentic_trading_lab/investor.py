@@ -15,15 +15,13 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, model_serializer, mod
 from .advisory_findings import AdvisoryAssessment
 from .book_evaluation import checkpoint_performance
 from .event_journal import ReplayScope, read_window
-from .event_research import ConnectedRunLink, ConnectedStageReceipt, derive_oil_shock
+from .event_research import ConnectedRunLink, ConnectedStageReceipt, derive_event
 from .event_scenarios import EVENT_SCENARIOS
-from .fictional_market import CALENDAR, OPENINGS
 from .market import NOTIONAL_INR, MarketScreen, Move, market_json
 from .readiness import readiness_summary
 from .research_contracts import FamilyCoverage, Identifier, ResearchRunRequest, Role
 from .research_pool import Database, transaction
 from .research_runs import ResearchLog
-from .retrieval import session_cutoff_ist
 from .run_status import _public_step
 from .simulator import PAISE, ReconciliationError
 from .supervised_book import _history
@@ -50,7 +48,7 @@ class RunChoice(BaseModel):
 
 
 class RunList(BookScope):
-    data_class: Literal["fictional"]
+    data_class: Literal["fictional", "historical"]
     runs: list[RunChoice]
 
 
@@ -328,7 +326,7 @@ class LearningView(BaseModel):
 
 
 class Summary(Selection):
-    data_class: Literal["fictional"]
+    data_class: Literal["fictional", "historical"]
     currency: Literal["INR"]
     cutoff: AwareDatetime
     recorded_at: AwareDatetime
@@ -436,7 +434,8 @@ def _build_learning_view(
             if outcome is None or outcome.get("status") != "SCORED" or outcome.get("rose") is None:
                 st_str = (outcome.get("status", "EXCLUDED") if outcome else "EXCLUDED").upper()
                 reason_lit: Literal["pending_next_open", "unpriced", "excluded"] = (
-                    "unpriced" if "UNPRICED" in st_str or "MISSING" in st_str else "excluded"
+                    "pending_next_open" if "PENDING" in st_str
+                    else ("unpriced" if "UNPRICED" in st_str or "MISSING" in st_str else "excluded")
                 )
                 unresolved.append(UnresolvedOutcomeView(
                     session=sess, code=code, issuer=issuer,
@@ -553,13 +552,37 @@ def _build_learning_view(
 
     doc_rows = conn.execute("""
         SELECT d.evidence_id, d.issuer_id, d.available_from, d.verified_review_id,
-               EXISTS (
-                   SELECT 1 FROM research_v1.trial_reviews tr
-                   WHERE tr.review_id = d.verified_review_id AND tr.review_origin = 'human_review'
-               ) OR EXISTS (
-                   SELECT 1 FROM research_v1.drift_reviews dr
-                   WHERE dr.review_id = d.verified_review_id AND dr.review_origin = 'human_review'
+               (
+                   EXISTS (
+                       SELECT 1 FROM research_v1.trial_reviews tr
+                       WHERE tr.review_id = d.verified_review_id
+                         AND tr.review_origin = 'human_review'
+                         AND (
+                             NOT EXISTS (
+                                 SELECT 1 FROM pg_roles
+                                 WHERE rolname = 'r2p_review'
+                                   AND has_table_privilege(oid, 'research_v1.trial_reviews', 'INSERT')
+                             )
+                             OR tr.recorded_by_role = 'r2p_review'
+                         )
+                   ) OR EXISTS (
+                       SELECT 1 FROM research_v1.drift_reviews dr
+                       WHERE dr.review_id = d.verified_review_id
+                         AND dr.review_origin = 'human_review'
+                         AND (
+                             NOT EXISTS (
+                                 SELECT 1 FROM pg_roles
+                                 WHERE rolname = 'r2p_review'
+                                   AND has_table_privilege(oid, 'research_v1.trial_reviews', 'INSERT')
+                             )
+                             OR dr.recorded_by_role = 'r2p_review'
+                         )
+                   )
                ) AS is_human_verified,
+               EXISTS (
+                   SELECT 1 FROM research_v1.review_revocations rr
+                   WHERE rr.review_id = d.verified_review_id
+               ) AS is_revoked,
                (SELECT p.passage FROM research_v1.evidence_passages p
                 WHERE p.document_id = d.document_id AND p.passage_id = 'lesson' LIMIT 1)
         FROM research_v1.evidence_documents d
@@ -568,13 +591,16 @@ def _build_learning_view(
         ORDER BY d.available_from DESC, d.document_id DESC
     """, (experiment_id, book_id, as_of)).fetchall()
 
-    for ev_id, iss_code, av_ts, ver_id, is_ver, passage_txt in doc_rows:
-        trusted = bool(ver_id is not None and is_ver)
+    for ev_id, iss_code, av_ts, ver_id, is_ver, is_rev, passage_txt in doc_rows:
+        trusted = bool(ver_id is not None and is_ver and not is_rev)
+        doc_status: Literal["approved", "quarantined_unverified", "rolled_back"] = (
+            "rolled_back" if is_rev else ("approved" if trusted else "quarantined_unverified")
+        )
         lessons.append(LessonStatusView(
             item_id=f"lesson:{ev_id[:12]}",
             kind="lesson_document",
             subject=f"Issuer {iss_code}",
-            status="approved" if trusted else "quarantined_unverified",
+            status=doc_status,
             trusted_for_retrieval=trusted,
             recorded_at=av_ts.astimezone(IST),
             summary=passage_txt or "Reviewed lesson context",
@@ -779,21 +805,8 @@ def _build_markets_and_research(
             direction=s_dir, return_5_pct=ret5, excess_vs_market_pp=ex5,
         ))
 
-    # Dated price history series strictly <= as_of (leaving unpriced sessions like Dec 22 as null, never carried forward!)
-    as_of_date = as_of.astimezone(IST).date()
-    cal_days = [date.fromisoformat(d) for d in CALENDAR if date.fromisoformat(d) <= as_of_date]
+    # Return histories and executed fills are not evidence of official opening quotes.
     price_series: list[PriceHistorySeries] = []
-    for cand, _, _ in all_candidates:
-        code = cand.security.code
-        if code not in {"A", "B", "C", "D"}:
-            continue
-        pts: list[PricePoint] = []
-        for c_day in cal_days:
-            open_ts = session_cutoff_ist(c_day.isoformat(), "09:16")
-            raw_open = OPENINGS.get(c_day.isoformat(), {}).get(code)
-            price_val = Decimal(raw_open) if (raw_open is not None and open_ts <= as_of) else None
-            pts.append(PricePoint(session=c_day, price_inr=price_val))
-        price_series.append(PriceHistorySeries(code=code, issuer=cand.security.issuer, points=pts))
 
     # Dated event timeline (macro, filings, challenges, and saved shadow advisories <= as_of)
     events: list[TimelineEvent] = []
@@ -976,12 +989,7 @@ def _build_markets_and_research(
                     summary=f"Dated {fact.kind} reference",
                 ))
 
-        hedge_summary = (
-            "Partial fuel hedge disclosed; currency lease exposure remains open."
-            if code == "B"
-            else ("Fuel contracts unhedged; exposed to fuel and currency moves." if code == "A"
-                  else (causes[0] if causes else "Monitor sector fuel and currency sensitivity."))
-        )
+        hedge_summary = causes[0] if causes else "No company-specific exposure recorded."
         company_dir_map[code] = (c_dir, hedge_summary)
 
         company_views.append(CompanyResearchView(
@@ -1107,12 +1115,12 @@ def _build_event_research_view(
             j_win = read_window(conn, scope, win_cutoff)
             if j_win.quarantined or j_win.snapshot_id != journal.journal_snapshot_id:
                 raise ReconciliationError("Journal evidence no longer matches the saved window.")
-            comp = derive_oil_shock(j_win, link.event_scenario_id)
+            comp = derive_event(j_win, link.event_scenario_id)
             source_id = comp.observation.delivery.source_id
             source_event_id = comp.observation.delivery.event_id
             revision = comp.observation.delivery.revision
             supersedes_revision = getattr(comp.observation.payload, "supersedes_revision", None)
-            change_pct = _q2(comp.change_pct)
+            change_pct = _q2(comp.change_pct) if comp.change_pct is not None else None
 
         adv = adv_by_id.get(terminal.assessment_id) if terminal.assessment_id else None
         sec_dir = _norm_impact_dir(adv.sector_effect_direction) if adv is not None else None
@@ -1134,9 +1142,9 @@ def _build_event_research_view(
 
     if step.stage == "blocked" or any(w.stage == "blocked" for w in windows_view):
         critic_outcome: Literal["passed", "passed_after_recheck", "blocked", "pending"] = "blocked"
-    elif step.estimates and step.rechecks > 0:
+    elif step.complete and step.rechecks > 0:
         critic_outcome = "passed_after_recheck"
-    elif step.estimates:
+    elif step.complete:
         critic_outcome = "passed"
     else:
         critic_outcome = "pending"
@@ -1184,12 +1192,14 @@ def _build_event_research_view(
     )
 
 
-def investor_runs(dsn: Database, scope: BookScope) -> RunList:
+def investor_runs(dsn: Database, scope: BookScope, *, allow_historical: bool = False) -> RunList:
+    allowed_classes = ("fictional", "historical") if allow_historical else ("fictional",)
     with transaction(dsn, read_only=True) as conn:
         has_connected = conn.execute("SELECT to_regclass('research_v1.connected_stage_receipts')").fetchone()[0] is not None
         if has_connected:
             rows = conn.execute("""
                 SELECT r.request,
+                       f.frozen#>>'{manifest,data_class}',
                        ARRAY(
                            SELECT p.as_of FROM research_v1.portfolio_steps p
                            WHERE (p.experiment_id, p.book_id, p.run_id) = (r.experiment_id, r.book_id, r.run_id)
@@ -1201,26 +1211,30 @@ def investor_runs(dsn: Database, scope: BookScope) -> RunList:
                        )
                 FROM research_v1.runs r
                 JOIN research_v1.frozen_runs f USING (experiment_id, book_id, run_id)
-                WHERE r.experiment_id=%s AND r.book_id=%s AND f.frozen#>>'{manifest,data_class}'='fictional'
+                WHERE r.experiment_id=%s AND r.book_id=%s AND (f.frozen#>>'{manifest,data_class}') = ANY(%s)
                 ORDER BY r.request->>'session' DESC, r.run_id
-            """, (scope.experiment_id, scope.book_id)).fetchall()
+            """, (scope.experiment_id, scope.book_id, list(allowed_classes))).fetchall()
         else:
             rows = [
                 (*row, [])
                 for row in conn.execute("""
-                    SELECT r.request, ARRAY(
+                    SELECT r.request,
+                           f.frozen#>>'{manifest,data_class}',
+                           ARRAY(
                         SELECT p.as_of FROM research_v1.portfolio_steps p
                         WHERE (p.experiment_id, p.book_id, p.run_id) = (r.experiment_id, r.book_id, r.run_id)
                         ORDER BY p.step
                     )
                     FROM research_v1.runs r
                     JOIN research_v1.frozen_runs f USING (experiment_id, book_id, run_id)
-                    WHERE r.experiment_id=%s AND r.book_id=%s AND f.frozen#>>'{manifest,data_class}'='fictional'
+                    WHERE r.experiment_id=%s AND r.book_id=%s AND (f.frozen#>>'{manifest,data_class}') = ANY(%s)
                     ORDER BY r.request->>'session' DESC, r.run_id
-                """, (scope.experiment_id, scope.book_id)).fetchall()
+                """, (scope.experiment_id, scope.book_id, list(allowed_classes))).fetchall()
             ]
     runs = []
-    for raw, times, event_times in rows:
+    seen_classes: set[str] = set()
+    for raw, row_class, times, event_times in rows:
+        seen_classes.add(str(row_class))
         request = ResearchRunRequest.model_validate_json(market_json(raw))
         checkpoints = sorted({
             request.cutoff,
@@ -1228,7 +1242,12 @@ def investor_runs(dsn: Database, scope: BookScope) -> RunList:
             *(c.astimezone(IST) for c in event_times),
         })
         runs.append(RunChoice(run_id=request.run_id, cutoff=request.cutoff, checkpoints=checkpoints))
-    return RunList(**scope.model_dump(), data_class="fictional", runs=runs)
+    if len(seen_classes) > 1:
+        raise ReconciliationError("Mixed data classes in book run projection.")
+    book_class: Literal["fictional", "historical"] = (
+        "historical" if seen_classes == {"historical"} else "fictional"
+    )
+    return RunList(**scope.model_dump(), data_class=book_class, runs=runs)
 
 
 def _point(saved: dict, totals: dict) -> BookPoint:
@@ -1256,7 +1275,8 @@ def _point(saved: dict, totals: dict) -> BookPoint:
     )
 
 
-def investor_summary(dsn: Database, scope: Selection) -> Summary | None:
+def investor_summary(dsn: Database, scope: Selection, *, allow_historical: bool = False) -> Summary | None:
+    allowed_classes = ("fictional", "historical") if allow_historical else ("fictional",)
     key = scope.experiment_id, scope.book_id, scope.run_id
     as_of = scope.as_of.astimezone(IST)
     with transaction(dsn, read_only=True) as conn:
@@ -1264,13 +1284,13 @@ def investor_summary(dsn: Database, scope: Selection) -> Summary | None:
             SELECT r.request FROM research_v1.runs r
             JOIN research_v1.frozen_runs f USING (experiment_id, book_id, run_id)
             WHERE r.experiment_id=%s AND r.book_id=%s AND r.run_id=%s
-              AND f.frozen#>>'{manifest,data_class}'='fictional'
-        """, key).fetchone()
+              AND (f.frozen#>>'{manifest,data_class}') = ANY(%s)
+        """, (*key, list(allowed_classes))).fetchone()
         if row is None:
             return None
         request = ResearchRunRequest.model_validate_json(market_json(row[0]))
         step = ResearchLog(dsn, request).load_in(conn)
-        if step is None or step.run.manifest.data_class != "fictional":
+        if step is None or step.run.manifest.data_class not in allowed_classes:
             return None
         prefix = _history(conn, key[:2], until=as_of)
         history = [item for item in prefix if item["run_id"] == scope.run_id]
@@ -1346,9 +1366,9 @@ def investor_summary(dsn: Database, scope: Selection) -> Summary | None:
     audits = [f.model_audit for f in step.attempts if f.model_audit is not None]
     return Summary(
         experiment_id=scope.experiment_id, book_id=scope.book_id, run_id=scope.run_id, as_of=as_of,
-        data_class="fictional", currency="INR",
+        data_class=step.run.manifest.data_class, currency="INR",
         cutoff=request.cutoff, market=request.market, recorded_at=step.recorded_at.astimezone(IST),
-        research="blocked" if step.stage == "blocked" else "complete" if step.estimates else "pending",
+        research="blocked" if step.stage == "blocked" else "complete" if step.complete else "pending",
         coverage={k: screen.coverage[k] for k in ("listings", "securities", "issuers", "dual_listed",
                                                   "eligible", "excluded")},
         families=step.run.manifest.coverage,

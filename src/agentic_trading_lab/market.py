@@ -454,3 +454,172 @@ def review_decision(
         paper_steps=steps,
         closed_window=closed_window_result(Decimal(decision.policy.cash_inr), steps),
     )
+
+
+@dataclass(frozen=True)
+class StrategySpec:
+    """Immutable versioned decision policy evaluated on identical dated evidence (Task 5.2 / DEC-001)."""
+
+    strategy_id: str
+    version: str
+    min_probability: Decimal = Decimal("0.50")
+    min_expected_net_inr: Decimal = Decimal("15")
+    notional_inr: int = NOTIONAL_INR
+    cost_multiplier: Decimal = Decimal("1.0")
+    capped_issuers: tuple[str, ...] = ()
+    allow_abstention: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.strategy_id.strip() or not self.version.strip():
+            raise ValidationError("StrategySpec requires non-empty strategy_id and version.")
+        if not (Decimal(0) <= self.min_probability <= Decimal(1)):
+            raise ValidationError("StrategySpec min_probability must be in [0, 1].")
+        if self.notional_inr <= 0 or self.cost_multiplier <= Decimal(0):
+            raise ValidationError("StrategySpec notional_inr and cost_multiplier must be positive.")
+
+    @property
+    def digest(self) -> str:
+        return market_digest(("strategy-spec.v1", asdict(self)))
+
+
+def evaluate_strategy_on_screen(
+    screen: MarketScreen,
+    spec: StrategySpec,
+    *,
+    probability_overrides: dict[str, Decimal | float] | None = None,
+) -> Decision:
+    """Evaluate an immutable StrategySpec on a frozen MarketScreen, declining negative-net setups."""
+    overrides = probability_overrides or {}
+    rescored: list[Ranking] = []
+    scale = Decimal(spec.notional_inr) / Decimal(NOTIONAL_INR)
+
+    for entry in screen.ranked:
+        sec = entry.candidate.security
+        f = entry.forecast
+        prob = (
+            Decimal(str(overrides[sec.code]))
+            if sec.code in overrides
+            else f.probability
+        )
+        if not (Decimal(0) <= prob <= Decimal(1)):
+            raise ValidationError(f"Invalid override probability for {sec.code}.")
+        mean_gain = (f.mean_gain_inr or Decimal(0)) * scale
+        mean_loss = abs(f.mean_loss_inr or Decimal(0)) * scale
+        est_cost = (Decimal(sec.cost_inr or 0) * spec.cost_multiplier).quantize(PAISE, ROUND_HALF_UP)
+        expected_net = (prob * mean_gain - (Decimal(1) - prob) * mean_loss - est_cost).quantize(PAISE, ROUND_HALF_UP)
+
+        updated_forecast = replace(
+            f,
+            probability=prob,
+            mean_gain_inr=mean_gain.quantize(PAISE, ROUND_HALF_UP) if f.mean_gain_inr is not None else None,
+            mean_loss_inr=(f.mean_loss_inr * scale).quantize(PAISE, ROUND_HALF_UP) if f.mean_loss_inr is not None else None,
+            expected_net_inr=expected_net,
+        )
+        reasons = [
+            r for r in entry.reasons
+            if not r.startswith("Expected net must exceed") and r != "Issuer exposure cap reached"
+        ]
+        if prob < spec.min_probability:
+            reasons.append(f"Probability {prob:.4f} below minimum {spec.min_probability:.4f}")
+        if expected_net <= spec.min_expected_net_inr:
+            reasons.append(
+                f"Expected net INR {expected_net} <= minimum INR {spec.min_expected_net_inr} after costs"
+            )
+        if sec.issuer in spec.capped_issuers:
+            reasons.append("Issuer exposure cap reached")
+        if screen.policy.cash_inr < spec.notional_inr + est_cost:
+            if "Insufficient cash including estimated costs" not in reasons:
+                reasons.append("Insufficient cash including estimated costs")
+        rescored.append(replace(entry, forecast=updated_forecast, reasons=tuple(reasons), action="PENDING"))
+
+    ordered = sorted(rescored, key=lambda c: (-c.forecast.expected_net_inr, c.candidate.security.code))
+    selected = next((c.candidate.security.code for c in ordered if not c.reasons), None)
+    if selected is None and not spec.allow_abstention and ordered:
+        raise ValidationError("No candidate passed positive net-expectancy checks and abstention is disabled.")
+
+    final_ranked = []
+    for rank, item in enumerate(ordered, 1):
+        sec = item.candidate.security
+        peers = {
+            c.candidate.security.issuer
+            for c in ordered
+            if c.candidate.security.industry == sec.industry and c.candidate.security.issuer != sec.issuer
+        }
+        action = "CONSIDER" if sec.code == selected else "SKIP"
+        vetoes = item.reasons
+        if not vetoes and action == "SKIP":
+            vetoes = (SINGLE_NAME_LIMIT,)
+        final_ranked.append(replace(item, peers=tuple(sorted(peers)), rank=rank, action=action, reasons=vetoes))
+
+    strat_policy = replace(
+        screen.policy,
+        buffer_inr=int(spec.min_expected_net_inr),
+        capped_issuers=spec.capped_issuers,
+        notional_inr=spec.notional_inr,
+        version=spec.version,
+    )
+    decision_id = market_digest({
+        "snapshot": screen.snapshot_hash,
+        "strategy_digest": spec.digest,
+        "overrides": {k: str(overrides[k]) for k in sorted(overrides)},
+    })
+    return Decision(
+        decision_id=decision_id,
+        snapshot_hash=screen.snapshot_hash,
+        market=screen.market,
+        cutoff=screen.cutoff,
+        previous_session=screen.previous_session,
+        next_session=screen.next_session,
+        policy=strat_policy,
+        coverage=screen.coverage.copy(),
+        ranked=tuple(final_ranked),
+        excluded=screen.excluded,
+        selected=selected,
+        action="CONSIDER" if selected else "NO TRADE",
+        context=screen.context,
+        benchmarks=screen.benchmarks.copy(),
+        model=f"{screen.model}:{spec.strategy_id}@{spec.version}",
+    )
+
+
+def compare_strategy_specs(
+    screen: MarketScreen,
+    incumbent: StrategySpec,
+    challenger: StrategySpec,
+    *,
+    incumbent_probabilities: dict[str, Decimal | float] | None = None,
+    challenger_probabilities: dict[str, Decimal | float] | None = None,
+) -> dict[str, object]:
+    """Compare two immutable StrategySpecs on the identical dated MarketScreen."""
+    if incumbent.digest == challenger.digest and incumbent_probabilities == challenger_probabilities:
+        raise ValidationError("Strategy comparison requires distinct StrategySpec versions or probability inputs.")
+    inc_dec = evaluate_strategy_on_screen(screen, incumbent, probability_overrides=incumbent_probabilities)
+    chal_dec = evaluate_strategy_on_screen(screen, challenger, probability_overrides=challenger_probabilities)
+    inc_map = {r.candidate.security.code: r for r in inc_dec.ranked}
+    chal_map = {r.candidate.security.code: r for r in chal_dec.ranked}
+
+    per_security = {}
+    for code in sorted(inc_map):
+        ir = inc_map[code]
+        cr = chal_map[code]
+        per_security[code] = {
+            "incumbent_action": ir.action,
+            "challenger_action": cr.action,
+            "incumbent_expected_net_inr": str(ir.forecast.expected_net_inr),
+            "challenger_expected_net_inr": str(cr.forecast.expected_net_inr),
+            "expected_net_delta_inr": str(cr.forecast.expected_net_inr - ir.forecast.expected_net_inr),
+            "challenger_reasons": list(cr.reasons),
+        }
+    return {
+        "snapshot_hash": screen.snapshot_hash,
+        "cutoff": screen.cutoff.isoformat(),
+        "incumbent_digest": incumbent.digest,
+        "challenger_digest": challenger.digest,
+        "incumbent_selected": inc_dec.selected,
+        "challenger_selected": chal_dec.selected,
+        "incumbent_abstained": inc_dec.selected is None,
+        "challenger_abstained": chal_dec.selected is None,
+        "selection_changed": inc_dec.selected != chal_dec.selected,
+        "securities": per_security,
+    }
+

@@ -9,7 +9,7 @@ from typing import Any, Literal
 import numpy as np
 
 from .cpu_training import BudgetMonitor, TrainingBudget, require_training_packages, run_bounded_cpu_job
-from .gym_paper_env import GymSessionStep, build_fictional_rl_episode, make_paper_trading_env
+from .gym_paper_env import GymSessionStep, build_fictional_rl_episode, make_paper_trading_env, validate_disjoint_rl_splits
 from .market import market_digest
 from .multi_position import INITIAL_CASH
 from .research_contracts import Digest, _Record
@@ -199,6 +199,7 @@ def run_ppo_challenger_experiment(
     train_episodes = tuple(build_fictional_rl_episode(num_sessions=8, variant=v) for v in (0, 1, 2))
     val_episodes = tuple(build_fictional_rl_episode(num_sessions=8, variant=v) for v in (3, 4))
     heldout_episodes = tuple(build_fictional_rl_episode(num_sessions=8, variant=v) for v in (5, 6, 7, 8))
+    validate_disjoint_rl_splits(train_episodes, val_episodes, heldout_episodes)
 
     holder: dict[str, Any] = {}
 

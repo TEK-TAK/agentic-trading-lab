@@ -20,7 +20,7 @@ import psycopg
 from psycopg import sql
 
 from agentic_trading_lab.advisory_findings import append_advisory_assessment, build_advisory_assessment
-from agentic_trading_lab.connected_market import create_market_app
+from agentic_trading_lab.connected_market import create_fixture_market_app as create_market_app
 from agentic_trading_lab.error_drift import (
     DriftRuleConfig,
     OutcomeObservation,
@@ -39,6 +39,7 @@ from agentic_trading_lab import multi_position
 from agentic_trading_lab.portfolio import CLOCK
 from agentic_trading_lab.research_contracts import ResearchRunRequest
 from agentic_trading_lab.research_runs import ResearchLog, book_policy, research_run
+from agentic_trading_lab.specialists import MockReader
 from agentic_trading_lab.retrieval import session_cutoff_ist
 from agentic_trading_lab.rust_accel import RUST_ACCEL_AVAILABLE, assess_charges_python
 from agentic_trading_lab.supervised_book import AdvanceRequest, advance_book
@@ -73,7 +74,7 @@ class IntegratedFictionalJourneyTests(unittest.TestCase):
 
         self.owner_dsn = f"{socket} dbname={self.db_name}"
         applied = migrate_research_database(self.owner_dsn)
-        self.assertEqual(len(applied), 17)
+        self.assertEqual(len(applied), 24)
         access_sql = (ROOT / "scripts" / "supervised-access.sql").read_text().replace(
             "\\set ON_ERROR_STOP on\n", ""
         ).replace(
@@ -186,6 +187,7 @@ class IntegratedFictionalJourneyTests(unittest.TestCase):
                     )
                     asyncio.run(research_run(
                         req,
+                        port=FictionalMarket(req.session), reader=MockReader(),
                         reader_dsn=self.role_dsn("r2p_reader"),
                         checkpoint_dsn=self.role_dsn("r2p_checkpoint"),
                     ))
@@ -267,6 +269,7 @@ class IntegratedFictionalJourneyTests(unittest.TestCase):
                         )
                         asyncio.run(research_run(
                             mp_req,
+                            port=FictionalMarket(mp_req.session), reader=MockReader(),
                             reader_dsn=self.role_dsn("r2p_reader"),
                             checkpoint_dsn=self.role_dsn("r2p_checkpoint"),
                         ))
@@ -320,7 +323,7 @@ class IntegratedFictionalJourneyTests(unittest.TestCase):
                 observations=obs,
             )
             d_saved = save_drift_report(self.role_dsn("r2p_trial"), d_rep)
-            record_drift_review(self.role_dsn("r2p_review"), DriftReview(
+            lesson_review_id = record_drift_review(self.role_dsn("r2p_review"), DriftReview(
                 report_id=d_rep.report_id,
                 draft_id=d_saved["inserted_draft_ids"][0],
                 action="approve_lesson",
@@ -332,6 +335,11 @@ class IntegratedFictionalJourneyTests(unittest.TestCase):
                 questions=("What share of aircraft leases is USD-denominated?",),
                 reviewed_at=session_cutoff_ist("2026-12-21", "09:05"),
             ))
+            with psycopg.connect(self.role_dsn("r2p_reader")) as r_conn:
+                lesson_reviewed_at, = r_conn.execute(
+                    "SELECT saved_at FROM research_v1.drift_reviews WHERE review_id = %s",
+                    (lesson_review_id,),
+                ).fetchone()
 
             # 8. Interrupt tracking mid-batch, inspect pending status via viewer relay, then recover cleanly!
             orig_run_id, exp_id = pending_exports_seen[0]
@@ -362,13 +370,16 @@ class IntegratedFictionalJourneyTests(unittest.TestCase):
                 self.assertEqual(runs_resp.status_code, 200, runs_resp.text)
                 self.assertEqual(len(runs_resp.json()["runs"]), 3)
 
+                selected_as_of = session_cutoff_ist("2026-12-22", "09:16")
                 sel = {
                     "experiment_id": "journey-exp",
                     "book_id": "single",
                     "run_id": "journey-exp-21",
-                    "as_of": "2026-12-22T09:16:00+05:30",
+                    "as_of": selected_as_of.isoformat(),
                 }
-                before_rec = viewer_client.get("/api/investor/summary", params=sel).json()
+                before_response = viewer_client.get("/api/investor/summary", params=sel)
+                self.assertEqual(before_response.status_code, 200, before_response.text)
+                before_rec = before_response.json()
                 self.assertEqual(before_rec["learning"]["book_tracking"][0]["status"], "pending")
 
                 # Recover interrupted MLflow export -> status transitions to 'confirmed' with 1 MLflow run!
@@ -387,7 +398,10 @@ class IntegratedFictionalJourneyTests(unittest.TestCase):
                 self.assertIsNone(after_rec["history"][-1]["equity"])
                 self.assertEqual(after_rec["learning"]["paired_count"], 7)  # Learning Centre
                 self.assertEqual(after_rec["learning"]["book_tracking"][0]["status"], "confirmed")
-                self.assertTrue(any(l["status"] == "approved" for l in after_rec["learning"]["lessons"]))
+                self.assertEqual(
+                    any(l["status"] == "approved" for l in after_rec["learning"]["lessons"]),
+                    lesson_reviewed_at <= selected_as_of,
+                )
                 self.assertGreaterEqual(len(after_rec["findings"]), 15)  # Advanced
 
     def test_connected_f2_one_request_per_window_lineage_opposite_direction_restart_and_zero_economic_writes(self):
@@ -472,6 +486,15 @@ class IntegratedFictionalJourneyTests(unittest.TestCase):
                 st_dec = wait_ready(api_client, "f2-oil-fall")
                 self.assertEqual((st_dec["latest_window"], st_dec["stage"]), (win_idx, "published"))
 
+            for idx in (0, 0, 1, 2):
+                response = api_client.post(
+                    "/market/v2/event-research", headers=op_headers,
+                    json=make_payload("f2-filing", "disclosure-research.v1", idx),
+                )
+                self.assertEqual(response.status_code, 202, response.text)
+                state = wait_ready(api_client, "f2-filing")
+                self.assertEqual((state["stage"], state["latest_window"]), ("published", idx))
+
             # Non-executable boundary: advancing a connected run as a paper book is rejected (409)
             self.assertEqual(
                 api_client.post(
@@ -507,6 +530,17 @@ class IntegratedFictionalJourneyTests(unittest.TestCase):
                 ]
                 self.assertEqual(by_run["f2-oil-rise"], expected_times)
                 self.assertEqual(by_run["f2-oil-fall"], expected_times)
+                for idx in (0, 2):
+                    view = viewer.get("/api/investor/summary", params={
+                        "experiment_id": "f2-journey", "book_id": "shadow-only",
+                        "run_id": "f2-filing", "as_of": expected_times[idx],
+                    }).json()["event_research"]
+                    self.assertEqual([w["revision"] for w in view["windows"]], list(range(1, idx + 2)))
+                    self.assertIsNone(view["windows"][-1]["change_pct"])
+                    self.assertEqual(view["windows"][-1]["source_id"], "fixture-exchange")
+                    self.assertEqual([c["code"] for c in view["affected_companies"]], ["B"])
+                    self.assertEqual(view["affected_companies"][0]["direction_reversed"], idx == 2)
+                    self.assertEqual(any("contradicts" in d for d in view["disagreements"]), idx == 2)
 
                 rise_0900 = viewer.get(
                     "/api/investor/summary",
@@ -604,9 +638,10 @@ class IntegratedFictionalJourneyTests(unittest.TestCase):
                 r_conn.execute(
                     "SELECT count(*) FROM research_v1.advisory_assessments WHERE experiment_id = 'f2-journey'"
                 ).fetchone(),
-                (7,),  # 3 (f2-oil-rise) + 3 (f2-oil-fall) + 1 (f2-restart-41)
+                (10,),  # Three windows each for two oil runs and a filing, plus one restart.
             )
-            for econ_table in ("decisions", "reviews", "portfolio_steps", "positions", "pending_exports"):
+            for econ_table in ("books", "book_classes", "decisions", "reviews", "portfolio_steps",
+                               "positions", "pending_exports"):
                 self.assertEqual(
                     r_conn.execute(
                         f"SELECT count(*) FROM research_v1.{econ_table} WHERE experiment_id = 'f2-journey'"

@@ -117,6 +117,13 @@ class FamilyCoverage(_Record):
     macro: Coverage
 
 
+class ConstituentRevision(_Record):
+    source_id: Identifier
+    batch_id: Identifier
+    authorization_id: Identifier | None
+    revision_digest: Digest
+
+
 class MarketManifest(_Contract):
     batch_id: Identifier
     source_id: Identifier
@@ -125,6 +132,8 @@ class MarketManifest(_Contract):
     calendar_version: Identifier
     retrieved_at: Instant
     permitted_uses: tuple[Identifier, ...] = Field(min_length=1)
+    permitted_destinations: tuple[Identifier, ...] | None = Field(default=None, exclude_if=lambda v: v is None)
+    constituent_revisions: tuple[ConstituentRevision, ...] = Field(default=(), exclude_if=lambda v: not v)
     expires_at: Instant | None
     retention_scope: Text
     backup_scope: Text
@@ -139,6 +148,11 @@ class MarketManifest(_Contract):
     def validate_authorization(self) -> Self:
         if (self.data_class == "historical") != (self.authorization_id is not None):
             raise ValueError("Historical manifests require authorization_id; fictional manifests must omit it.")
+        if self.constituent_revisions and self.permitted_destinations is None:
+            raise ValueError("Combined snapshots require explicit destinations.")
+        if any((self.data_class == "historical") != (r.authorization_id is not None)
+               for r in self.constituent_revisions):
+            raise ValueError("Constituent authorizations must match the manifest data class.")
         return self
 
     @model_serializer(mode="wrap")
@@ -223,6 +237,10 @@ class ModelAudit(_Record):
     latency_ms: int = Field(ge=0)
     input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
+    tier: Literal["fast", "deep"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    requested_model: Text | None = Field(default=None, exclude_if=lambda value: value is None)
+    identity_status: Literal["unverified"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    usage_reported: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ResearchPacket(_Contract):

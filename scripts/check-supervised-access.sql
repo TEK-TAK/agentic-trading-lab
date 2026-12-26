@@ -37,6 +37,14 @@ BEGIN
                IS DISTINCT FROM (current_user IN ('r2p_reader', 'r2p_ingest'))
            OR has_table_privilege('research_v1.market_events', 'INSERT')
                IS DISTINCT FROM (current_user = 'r2p_ingest')
+           OR has_table_privilege('research_v1.collection_revisions', 'SELECT')
+               IS DISTINCT FROM (current_user IN ('r2p_reader', 'r2p_ingest'))
+           OR has_table_privilege('research_v1.collection_revisions', 'INSERT')
+               IS DISTINCT FROM (current_user = 'r2p_ingest')
+           OR has_table_privilege('research_v1.collection_cursors', 'SELECT')
+               IS DISTINCT FROM (current_user IN ('r2p_reader', 'r2p_ingest'))
+           OR has_table_privilege('research_v1.collection_cursors', 'INSERT')
+               IS DISTINCT FROM (current_user = 'r2p_ingest')
            OR has_table_privilege('research_v1.exposure_relationships', 'SELECT')
                IS DISTINCT FROM (current_user IN ('r2p_reader', 'r2p_ingest'))
            OR has_table_privilege('research_v1.exposure_relationships', 'INSERT')
@@ -46,6 +54,25 @@ BEGIN
            OR has_table_privilege('research_v1.advisory_assessments', 'INSERT')
                IS DISTINCT FROM (current_user IN ('r2p_checkpoint', 'r2p_ingest')) THEN
             RAISE EXCEPTION 'Incorrect market journal privileges';
+        END IF;
+        IF has_table_privilege('research_v1.scope_keys', 'SELECT, INSERT')
+           OR has_table_privilege('research_v1.research_scopes', 'SELECT')
+               IS DISTINCT FROM (current_user IN ('r2p_reader', 'r2p_checkpoint'))
+           OR has_table_privilege('research_v1.research_scopes', 'INSERT')
+               IS DISTINCT FROM (current_user = 'r2p_checkpoint')
+           OR has_table_privilege('research_v1.missions', 'SELECT')
+               IS DISTINCT FROM (current_user IN ('r2p_reader', 'r2p_checkpoint'))
+           OR has_table_privilege('research_v1.missions', 'INSERT')
+               IS DISTINCT FROM (current_user = 'r2p_checkpoint')
+           OR has_table_privilege('research_v1.mission_controls', 'SELECT')
+               IS DISTINCT FROM (current_user IN ('r2p_reader', 'r2p_checkpoint'))
+           OR has_table_privilege('research_v1.mission_controls', 'INSERT')
+               IS DISTINCT FROM (current_user = 'r2p_checkpoint')
+           OR has_table_privilege('research_v1.human_leads', 'SELECT')
+               IS DISTINCT FROM (current_user IN ('r2p_reader', 'r2p_checkpoint', 'r2p_ingest'))
+           OR has_table_privilege('research_v1.human_leads', 'INSERT')
+               IS DISTINCT FROM (current_user IN ('r2p_checkpoint', 'r2p_ingest')) THEN
+            RAISE EXCEPTION 'Incorrect research scope privileges';
         END IF;
         IF has_table_privilege('research_v1.connected_run_links', 'SELECT')
                IS DISTINCT FROM (current_user IN ('r2p_reader', 'r2p_checkpoint'))
@@ -124,6 +151,7 @@ BEGIN
         ELSIF current_user = 'r2p_review' THEN
             IF NOT has_table_privilege('research_v1.trial_reviews', 'INSERT')
                OR NOT has_table_privilege('research_v1.drift_reviews', 'INSERT')
+               OR NOT has_table_privilege('research_v1.review_revocations', 'INSERT')
                OR NOT has_table_privilege('research_v1.evidence_documents', 'INSERT')
                OR NOT has_table_privilege('research_v1.drift_drafts', 'SELECT')
                OR has_table_privilege('research_v1.drift_drafts', 'INSERT')
@@ -131,6 +159,18 @@ BEGIN
                OR has_table_privilege('research_v1.portfolio_steps', 'SELECT, INSERT') THEN
                 RAISE EXCEPTION 'Incorrect review privileges';
             END IF;
+        END IF;
+        IF has_table_privilege('research_v1.review_revocations', 'INSERT')
+               IS DISTINCT FROM (current_user = 'r2p_review') THEN
+            RAISE EXCEPTION 'Incorrect review revocation privileges';
+        END IF;
+        IF has_table_privilege('research_v1.oms_orders', 'INSERT')
+               IS DISTINCT FROM (current_user = 'r2p_checkpoint')
+           OR has_table_privilege('research_v1.oms_reconciliations', 'INSERT')
+               IS DISTINCT FROM (current_user = 'r2p_checkpoint')
+           OR has_table_privilege('research_v1.active_champion_bindings', 'INSERT')
+               IS DISTINCT FROM (current_user IN ('r2p_checkpoint', 'r2p_trial', 'r2p_review')) THEN
+            RAISE EXCEPTION 'Incorrect OMS or active champion binding privileges';
         END IF;
         BEGIN
             CREATE TABLE mlflow_tracking.privilege_probe (id integer);

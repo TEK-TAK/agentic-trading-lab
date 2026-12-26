@@ -9,8 +9,10 @@ from time import perf_counter
 from typing import Any, Literal
 from unittest.mock import Mock
 
+import httpx
 import psycopg
 
+from .connected_market import ExperimentLog, create_fixture_market_app
 from .cpu_training import sample_resources
 from .event_journal import MarketEvent, ReplayScope
 from .event_queue import CAPACITY, EventQueue, Progress, QueueFull, Work, WorkSpec
@@ -28,6 +30,7 @@ from .research_contracts import Digest, ResearchRunRequest, _Record
 from .research_pool import RESEARCH_WORKERS, Database, ResearchPools, transaction
 from .research_worklist import WorklistConfig, build_research_worklist
 from .retrieval import session_cutoff_ist
+from .specialists import MockReader
 
 
 def _percentile(sorted_vals: list[float], pct: float) -> float:
@@ -42,6 +45,8 @@ class ScaleReplayReport(_Record):
     data_class: Literal["fictional"] = "fictional"
     verdict: Literal["engineering only"] = "engineering only"
     report_id: Digest
+    single_replay_scope_id: Digest
+    single_scope_verified: bool
     total_securities: int
     distinct_securities_touched: int
     accepted_events: int
@@ -57,6 +62,7 @@ class ScaleReplayReport(_Record):
     deferred_security_count: int
     backpressure_impact_cap_verified: bool
     backpressure_risk_slot_verified: bool
+    http_backpressure_503_verified: bool
     total_wall_seconds: float
     events_per_second: float
     queue_delay_p50_ms: float
@@ -214,143 +220,211 @@ def run_10k_scale_replay_benchmark(
     impact_spec = WorkSpec(cutoff=cutoff, kind="impact", rule_version="scale-v1")
     risk_spec = WorkSpec(cutoff=cutoff, kind="risk", rule_version="scale-v1")
 
-    pools = ResearchPools(dsn, dsn, dsn)
-    with pools.open():
-        assert pools.replay is not None
-        replay_db: Database = pools.replay
-        reader_db: Database = pools.reader
+    op_token = "scale-operator-secret-token"
+    vw_token = "scale-viewer-secret-token"
+    app = create_fixture_market_app(
+        token=op_token,
+        viewer_token=vw_token,
+        experiments=ExperimentLog(None),
+        supervised_dsn=dsn,
+        reader_dsn=dsn,
+        replay_dsn=dsn,
+        reader=MockReader(),
+    )
 
-        # 2. Verify strict 21-slot backpressure (20 impact + 1 reserved risk slot) on batch 0 before draining!
-        bp_scope = ReplayScope(
-            experiment_id="scale-bench",
-            book_id="cap-probe",
-            replay_id="batch-cap-probe",
-            calendar_version="dec-v1",
-        )
-        bp_queue = EventQueue(replay_db, bp_scope, expected_generation=0)
-        probe_work_ids: list[str] = []
-        with transaction(replay_db) as conn:
-            for i in range(CAPACITY - 1):  # 20 impact events fill all non-risk slots
-                ev = _make_fictional_disclosure_event(90_000 + i, f"SEC{(i % total_securities) + 1:04d}", base_ts)
-                prog = bp_queue.submit_in(conn, ev, impact_spec)
-                assert isinstance(prog, Progress)
-                probe_work_ids.append(prog.work_id)
+    single_scope = ReplayScope(
+        experiment_id="scale-10k",
+        book_id="paper-scale",
+        replay_id="single-growing-scope-v1",
+        calendar_version="dec-v1",
+    )
+    bp_scope = ReplayScope(
+        experiment_id="scale-bench",
+        book_id="cap-probe",
+        replay_id="batch-cap-probe",
+        calendar_version="dec-v1",
+    )
 
-        # 21st impact event MUST fail with QueueFull (preserving slot 21 for held-risk!)
-        impact_cap_ok = False
-        try:
-            ev_over = _make_fictional_disclosure_event(90_099, "SEC0001", base_ts)
-            bp_queue.submit(ev_over, impact_spec)
-        except QueueFull:
-            impact_cap_ok = True
+    status_latencies_ms: list[float] = []
+    distinct_secs: set[str] = set()
+    dup_tested = 0
+    impact_cap_ok = False
+    risk_slot_ok = False
+    http_503_ok = False
+    total_wall_s = 0.0
+    accepted_cnt = 0
+    pub_cnt = 0
+    fail_cnt = 0
+    unfinished_cnt = 0
+    scope_cnt = 0
+    delays: list[float] = []
 
-        # Held-risk event CAN claim slot 21, and 22nd event raises QueueFull!
-        ev_risk = _make_fictional_disclosure_event(90_100, "SEC0002", base_ts)
-        risk_prog = bp_queue.submit(ev_risk, risk_spec)
-        assert isinstance(risk_prog, Progress)
-        probe_work_ids.append(risk_prog.work_id)
+    async def _exercise() -> None:
+        nonlocal dup_tested, impact_cap_ok, risk_slot_ok, http_503_ok
+        nonlocal total_wall_s, accepted_cnt, pub_cnt, fail_cnt, unfinished_cnt, scope_cnt, delays
 
-        risk_slot_ok = False
-        try:
-            ev_22 = _make_fictional_disclosure_event(90_101, "SEC0003", base_ts)
-            bp_queue.submit(ev_22, risk_spec)
-        except QueueFull:
-            risk_slot_ok = True
+        async with app.router.lifespan_context(app):
+            pools: ResearchPools = app.state.research_pools
+            assert pools.replay is not None
+            replay_db: Database = pools.replay
+            reader_db: Database = pools.reader
 
-        # Drain all 21 probe items cleanly so global queue backlog returns to 0 before the 10,000-event timed run!
-        asyncio.run(_drain_all(bp_queue, tuple(probe_work_ids)))
-
-        # Use a fresh scope namespace for the exact 10,000-event / 5,000-security measurement
-        batch_size = CAPACITY - 1  # 20 impact events per bounded drain cycle
-        num_batches = total_events // batch_size
-        assert num_batches * batch_size == total_events
-
-        status_latencies_ms: list[float] = []
-        distinct_secs: set[str] = set()
-        dup_tested = 0
-
-        async def _run_all_batches() -> None:
-            nonlocal dup_tested
-            for b_idx in range(num_batches):
-                scope = ReplayScope(
-                    experiment_id="scale-10k",
-                    book_id="paper-scale",
-                    replay_id=f"win-{b_idx:04d}",
-                    calendar_version="dec-v1",
-                )
-                queue = EventQueue(replay_db, scope, expected_generation=0)
-                batch_events: list[MarketEvent] = []
-                batch_work_ids: list[str] = []
-
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as http_client:
+                # 2. Verify strict 21-slot backpressure (20 impact + 1 risk) AND HTTP 503 Retry-After response!
+                bp_queue = EventQueue(replay_db, bp_scope, expected_generation=0)
+                probe_work_ids: list[str] = []
                 with transaction(replay_db) as conn:
-                    for j in range(batch_size):
-                        ev_num = b_idx * batch_size + j
-                        sec_code = f"SEC{(ev_num % total_securities) + 1:04d}"
-                        distinct_secs.add(sec_code)
-                        ev = _make_fictional_disclosure_event(ev_num, sec_code, base_ts)
-                        batch_events.append(ev)
-                        prog = queue.submit_in(conn, ev, impact_spec)
+                    for i in range(CAPACITY - 1):  # 20 impact events fill all non-risk slots
+                        ev = _make_fictional_disclosure_event(90_000 + i, f"SEC{(i % total_securities) + 1:04d}", base_ts)
+                        prog = bp_queue.submit_in(conn, ev, impact_spec)
                         assert isinstance(prog, Progress)
-                        batch_work_ids.append(prog.work_id)
+                        probe_work_ids.append(prog.work_id)
 
-                # Sample read-only status query via reader pool WHILE queue has 20 ready items!
-                if b_idx % 2 == 0:
-                    s0 = perf_counter()
-                    with transaction(reader_db, read_only=True) as s_conn:
-                        s_conn.execute("""
-                            SELECT count(*) FILTER (WHERE state IN ('ready', 'leased')),
-                                   count(*) FILTER (WHERE state = 'published'),
-                                   count(*) FILTER (WHERE state = 'failed')
+                try:
+                    ev_over = _make_fictional_disclosure_event(90_099, "SEC0001", base_ts)
+                    bp_queue.submit(ev_over, impact_spec)
+                except QueueFull:
+                    impact_cap_ok = True
+
+                # HTTP POST /market/v2/replay while all 20 impact slots are full MUST return explicit 503 backpressure!
+                overload_resp = await http_client.post(
+                    "/market/v2/replay",
+                    headers={"Authorization": f"Bearer {op_token}"},
+                    json={
+                        "experiment_id": "scale-bench",
+                        "book_id": "cap-probe-http",
+                        "replay_id": "oil-overload-http",
+                        "action": "step",
+                        "generation": 0,
+                        "step": 0,
+                    },
+                )
+                http_503_ok = (
+                    overload_resp.status_code == 503
+                    and overload_resp.headers.get("Retry-After") is not None
+                )
+
+                # Held-risk event CAN claim slot 21, and 22nd event raises QueueFull!
+                ev_risk = _make_fictional_disclosure_event(90_100, "SEC0002", base_ts)
+                risk_prog = bp_queue.submit(ev_risk, risk_spec)
+                assert isinstance(risk_prog, Progress)
+                probe_work_ids.append(risk_prog.work_id)
+
+                try:
+                    ev_22 = _make_fictional_disclosure_event(90_101, "SEC0003", base_ts)
+                    bp_queue.submit(ev_22, risk_spec)
+                except QueueFull:
+                    risk_slot_ok = True
+
+                await _drain_all(bp_queue, tuple(probe_work_ids))
+
+                # 3. Ingest and drain ALL 10,000 events across 5,000 securities inside ONE growing ReplayScope
+                #    while concurrently polling live GET /market/v2/status?readiness=true over HTTP!
+                batch_size = CAPACITY - 1
+                num_batches = total_events // batch_size
+                assert num_batches * batch_size == total_events
+                queue = EventQueue(replay_db, single_scope, expected_generation=0)
+
+                stop_poller = asyncio.Event()
+
+                async def _http_status_poller() -> None:
+                    while not stop_poller.is_set():
+                        s0 = perf_counter()
+                        resp = await http_client.get(
+                            "/market/v2/status?readiness=true",
+                            headers={"Authorization": f"Bearer {vw_token}"},
+                        )
+                        elapsed_ms = (perf_counter() - s0) * 1000.0
+                        assert resp.status_code == 200
+                        status_latencies_ms.append(elapsed_ms)
+                        await asyncio.sleep(0.015)
+
+                t_start = perf_counter()
+                poller_task = asyncio.create_task(_http_status_poller())
+                try:
+                    for b_idx in range(num_batches):
+                        batch_events: list[MarketEvent] = []
+                        batch_work_ids: list[str] = []
+
+                        def _enqueue_batch(idx_b: int = b_idx) -> tuple[list[MarketEvent], list[str]]:
+                            evs: list[MarketEvent] = []
+                            wids: list[str] = []
+                            with transaction(replay_db) as conn:
+                                for j in range(batch_size):
+                                    ev_num = idx_b * batch_size + j
+                                    sec_code = f"SEC{(ev_num % total_securities) + 1:04d}"
+                                    distinct_secs.add(sec_code)
+                                    ev = _make_fictional_disclosure_event(ev_num, sec_code, base_ts)
+                                    evs.append(ev)
+                                    prog = queue.submit_in(conn, ev, impact_spec)
+                                    assert isinstance(prog, Progress)
+                                    wids.append(prog.work_id)
+                            return evs, wids
+
+                        batch_events, batch_work_ids = await asyncio.to_thread(_enqueue_batch)
+
+                        # Deterministic inline HTTP status sample while 20 items are actively queued in single_scope
+                        if b_idx % 20 == 0:
+                            s0 = perf_counter()
+                            resp = await http_client.get(
+                                "/market/v2/status?readiness=true",
+                                headers={"Authorization": f"Bearer {vw_token}"},
+                            )
+                            assert resp.status_code == 200
+                            status_latencies_ms.append((perf_counter() - s0) * 1000.0)
+
+                        await _drain_all(queue, tuple(batch_work_ids))
+
+                        if dup_tested < duplicate_sample:
+                            dup_ev = batch_events[0]
+                            dup_res = await asyncio.to_thread(queue.submit, dup_ev, impact_spec)
+                            assert isinstance(dup_res, Progress) and dup_res.state == "published"
+                            dup_tested += 1
+
+                        if b_idx % 50 == 0:
+                            _update_peak()
+                finally:
+                    stop_poller.set()
+                    await poller_task
+
+                total_wall_s = perf_counter() - t_start
+                _update_peak()
+
+                with transaction(reader_db, read_only=True) as conn:
+                    accepted_cnt, scope_cnt = conn.execute("""
+                        SELECT count(*), count(DISTINCT (experiment_id, book_id, replay_id, calendar_version))
+                        FROM research_v1.market_events
+                        WHERE experiment_id = 'scale-10k'
+                    """).fetchone()
+                    pub_cnt, fail_cnt, unfinished_cnt = conn.execute("""
+                        SELECT count(*) FILTER (WHERE state = 'published' AND scope_id = %s),
+                               count(*) FILTER (WHERE state = 'failed' AND scope_id = %s),
+                               count(*) FILTER (WHERE state IN ('ready', 'leased') AND scope_id = %s)
+                        FROM research_v1.event_work
+                    """, (single_scope.scope_id, single_scope.scope_id, single_scope.scope_id)).fetchone()
+                    delays = [
+                        float(ms)
+                        for (ms,) in conn.execute("""
+                            SELECT EXTRACT(EPOCH FROM (published_at - queued_at)) * 1000.0
                             FROM research_v1.event_work
-                        """).fetchone()
-                    status_latencies_ms.append((perf_counter() - s0) * 1000.0)
+                            WHERE state = 'published' AND scope_id = %s
+                            ORDER BY 1 ASC
+                        """, (single_scope.scope_id,)).fetchall()
+                    ]
 
-                # Drain batch completely with RESEARCH_WORKERS (2) concurrent workers
-                await _drain_all(queue, tuple(batch_work_ids))
-
-                # Re-submit duplicate events on first `duplicate_sample` batches to prove zero duplicate effects!
-                if dup_tested < duplicate_sample:
-                    dup_ev = batch_events[0]
-                    dup_res = queue.submit(dup_ev, impact_spec)
-                    assert isinstance(dup_res, Progress) and dup_res.state == "published"
-                    dup_tested += 1
-
-                if b_idx % 50 == 0:
-                    _update_peak()
-
-        t_start = perf_counter()
-        asyncio.run(_run_all_batches())
-        total_wall_s = perf_counter() - t_start
-        _update_peak()
-
-        with transaction(reader_db, read_only=True) as conn:
-            accepted_cnt, = conn.execute(
-                "SELECT count(*) FROM research_v1.market_events WHERE experiment_id = 'scale-10k'",
-            ).fetchone()
-            pub_cnt, fail_cnt, unfinished_cnt = conn.execute("""
-                SELECT count(*) FILTER (WHERE state = 'published' AND scope_id <> %s),
-                       count(*) FILTER (WHERE state = 'failed' AND scope_id <> %s),
-                       count(*) FILTER (WHERE state IN ('ready', 'leased') AND scope_id <> %s)
-                FROM research_v1.event_work
-            """, (bp_scope.scope_id, bp_scope.scope_id, bp_scope.scope_id)).fetchone()
-            delays = [
-                float(ms)
-                for (ms,) in conn.execute("""
-                    SELECT EXTRACT(EPOCH FROM (published_at - queued_at)) * 1000.0
-                    FROM research_v1.event_work
-                    WHERE state = 'published' AND scope_id <> %s
-                    ORDER BY 1 ASC
-                """, (bp_scope.scope_id,)).fetchall()
-            ]
+    asyncio.run(_exercise())
 
     status_sorted = sorted(status_latencies_ms)
     after_res = sample_resources()
     lost = max(0, int(accepted_cnt) - int(pub_cnt)) + int(unfinished_cnt)
     dup_effects = max(0, int(accepted_cnt) - total_events) + max(0, int(pub_cnt) - total_events)
     p95_status = _percentile(status_sorted, 95.0)
+    single_scope_ok = (int(scope_cnt) == 1 and int(accepted_cnt) == total_events and int(pub_cnt) == total_events)
 
     payload_digest = market_digest((
         "scale-replay-benchmark.v1",
+        single_scope.scope_id,
         total_events,
         total_securities,
         accepted_cnt,
@@ -359,9 +433,12 @@ def run_10k_scale_replay_benchmark(
         dup_effects,
         lost,
         p95_status,
+        http_503_ok,
     ))
     return ScaleReplayReport(
         report_id=payload_digest,
+        single_replay_scope_id=single_scope.scope_id,
+        single_scope_verified=single_scope_ok,
         total_securities=total_securities,
         distinct_securities_touched=len(distinct_secs),
         accepted_events=int(accepted_cnt),
@@ -377,6 +454,7 @@ def run_10k_scale_replay_benchmark(
         deferred_security_count=deferred_cnt,
         backpressure_impact_cap_verified=impact_cap_ok,
         backpressure_risk_slot_verified=risk_slot_ok,
+        http_backpressure_503_verified=http_503_ok,
         total_wall_seconds=round(total_wall_s, 3),
         events_per_second=round(total_events / max(total_wall_s, 1e-6), 2),
         queue_delay_p50_ms=_percentile(delays, 50.0),

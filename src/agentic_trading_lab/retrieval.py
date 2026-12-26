@@ -187,6 +187,8 @@ WITH eligible_documents AS MATERIALIZED (
           OR (d.issuer_id = 'GLOBAL' AND d.scope_level IN ('market', 'global')
               AND (d.granularity <> 'exchange_aggregate' OR d.scope_level = 'market'))
       )
+      AND d.granularity <> 'unverified_lead'
+      AND left(d.source_path, 18) <> 'vault/human-notes/'
       AND d.published_at < %s AND d.received_at < %s AND d.available_from < %s
       AND (
           (NOT d.requires_settlement AND d.settlement_status IS NULL AND d.settled_at IS NULL)
@@ -196,16 +198,36 @@ WITH eligible_documents AS MATERIALIZED (
           d.evidence_type <> 'lesson'
           OR (
               d.verified_review_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM research_v1.review_revocations rr
+                  WHERE rr.review_id = d.verified_review_id
+              )
               AND (
                   EXISTS (
                       SELECT 1 FROM research_v1.trial_reviews tr
                       WHERE tr.review_id = d.verified_review_id
                         AND tr.review_origin = 'human_review'
+                        AND (
+                            NOT EXISTS (
+                                SELECT 1 FROM pg_roles
+                                WHERE rolname = 'r2p_review'
+                                  AND has_table_privilege(oid, 'research_v1.trial_reviews', 'INSERT')
+                            )
+                            OR tr.recorded_by_role = 'r2p_review'
+                        )
                   )
                   OR EXISTS (
                       SELECT 1 FROM research_v1.drift_reviews dr
                       WHERE dr.review_id = d.verified_review_id
                         AND dr.review_origin = 'human_review'
+                        AND (
+                            NOT EXISTS (
+                                SELECT 1 FROM pg_roles
+                                WHERE rolname = 'r2p_review'
+                                  AND has_table_privilege(oid, 'research_v1.trial_reviews', 'INSERT')
+                            )
+                            OR dr.recorded_by_role = 'r2p_review'
+                        )
                   )
               )
           )
@@ -367,11 +389,76 @@ def _rank_passages(
     return [merged[identity] for identity in ordered[:limit]]
 
 
+def expand_dated_supplier_issuers(
+    conn: psycopg.Connection,
+    *,
+    seed_issuers: Sequence[str],
+    cutoff: datetime,
+    max_hops: int = 3,
+) -> tuple[str, ...]:
+    """Traverse pre-cutoff supplier/customer company links with cycle termination."""
+    cutoff_utc = _timestamp(cutoff)
+    cutoff_ist_date = cutoff_utc.astimezone(ZoneInfo("Asia/Kolkata")).date()
+    rows = conn.execute(
+        """
+        SELECT record
+        FROM research_v1.exposure_relationships
+        WHERE published_at < %s
+          AND received_at < %s
+          AND available_from < %s
+          AND effective_from <= %s
+          AND (effective_until IS NULL OR effective_until > %s)
+        ORDER BY source_id, event_id, revision ASC
+        """,
+        (cutoff_utc, cutoff_utc, cutoff_utc, cutoff_ist_date, cutoff_ist_date),
+    ).fetchall()
+
+    latest_by_edge: dict[tuple[str, str], dict] = {}
+    for (raw_rec,) in rows:
+        rec = raw_rec if isinstance(raw_rec, dict) else json.loads(raw_rec)
+        latest_by_edge[(str(rec.get("source_id")), str(rec.get("origin_id")))] = rec
+
+    adjacency: dict[str, set[str]] = {}
+    for rec in latest_by_edge.values():
+        src = rec.get("source_node", {})
+        tgt = rec.get("target_node", {})
+        if src.get("kind") == "company" and tgt.get("kind") == "company":
+            s_id = str(src["node_id"])
+            t_id = str(tgt["node_id"])
+            adjacency.setdefault(s_id, set()).add(t_id)
+            adjacency.setdefault(t_id, set()).add(s_id)
+
+    visited: list[str] = []
+    seen: set[str] = set()
+    frontier: list[str] = []
+    for item in seed_issuers:
+        if item and item not in seen:
+            seen.add(item)
+            visited.append(item)
+            frontier.append(item)
+
+    for _ in range(max(0, max_hops)):
+        if not frontier:
+            break
+        next_frontier: list[str] = []
+        for node in frontier:
+            for nbr in sorted(adjacency.get(node, ())):
+                if nbr not in seen:
+                    seen.add(nbr)
+                    visited.append(nbr)
+                    next_frontier.append(nbr)
+        frontier = next_frontier
+    return tuple(visited)
+
+
 def _research_passages(
     conn: psycopg.Connection, request: ResearchRunRequest, issuer_ids: list[str],
     query: str, vector: Sequence[float] | None, limit: int,
     *, data_class: str = "fictional", vector_version: str = SYNTHETIC_VECTOR_VERSION,
     vector_model_id: str = SYNTHETIC_VECTOR_VERSION,
+    expand_supplier_graph: bool = False,
+    ageing_half_life_days: float | None = None,
+    active_regime: str | None = None,
 ) -> list[dict]:
     if data_class not in ("fictional", "historical"):
         raise ValueError("Unsupported evidence data_class.")
@@ -390,9 +477,14 @@ def _research_passages(
         raise ValueError("A selected vector space requires a query vector; no text-only fallback.")
     vector_value = _validate_search(query, vector, limit, expected_dims=expected_dims)
     cutoff = _timestamp(request.cutoff)
+    effective_issuers = (
+        list(expand_dated_supplier_issuers(conn, seed_issuers=issuer_ids, cutoff=cutoff))
+        if expand_supplier_graph
+        else list(dict.fromkeys(issuer_ids))
+    )
     params = (
         request.batch_id, data_class, request.experiment_id, request.experiment_id, request.book_id,
-        request.horizon, issuer_ids, cutoff, cutoff, cutoff, cutoff,
+        request.horizon, effective_issuers, cutoff, cutoff, cutoff, cutoff,
     )
     columns = """
         scope, issuer_id, evidence_id, revision_id, passage_id, granularity, scope_level, heading,
@@ -408,7 +500,83 @@ def _research_passages(
     for match in matches:
         if match["vector_rank"] is not None:
             match.update(vector_version=vector_version, vector_model_id=vector_model_id)
+        if ageing_half_life_days is not None and ageing_half_life_days > 0:
+            avail_dt = datetime.fromisoformat(str(match["available_from"]))
+            age_days = max(0.0, (cutoff - avail_dt.astimezone(timezone.utc)).total_seconds() / 86400.0)
+            match["score"] = float(match["score"]) * (0.5 ** (age_days / ageing_half_life_days))
+        if active_regime:
+            reg_token = active_regime.strip().lower()
+            text_blob = f"{match.get('heading', '')} {match.get('passage', '')}".lower()
+            if reg_token and reg_token in text_blob:
+                match["score"] = float(match["score"]) * 1.15
+    if ageing_half_life_days is not None or active_regime:
+        matches.sort(key=lambda m: (-float(m["score"]), m["passage_id"], m["scope"], m["revision_id"]))
     return matches
+
+
+def retrieve_separated_research(
+    conn: psycopg.Connection,
+    request: ResearchRunRequest,
+    issuer_ids: list[str],
+    query: str,
+    *,
+    vector: Sequence[float] | None = None,
+    limit: int = 10,
+    data_class: str = "fictional",
+    expand_supplier_graph: bool = False,
+    ageing_half_life_days: float | None = None,
+    active_regime: str | None = None,
+) -> dict[str, object]:
+    """Return verified pre-cutoff passages strictly separated from unverified human_leads."""
+    cutoff = _timestamp(request.cutoff)
+    traversed = (
+        expand_dated_supplier_issuers(conn, seed_issuers=issuer_ids, cutoff=cutoff)
+        if expand_supplier_graph
+        else tuple(dict.fromkeys(issuer_ids))
+    )
+    verified = _research_passages(
+        conn,
+        request,
+        list(traversed),
+        query,
+        vector,
+        limit,
+        data_class=data_class,
+        expand_supplier_graph=False,
+        ageing_half_life_days=ageing_half_life_days,
+        active_regime=active_regime,
+    )
+    has_leads = conn.execute("SELECT to_regclass('research_v1.human_leads')").fetchone()[0] is not None
+    leads: list[dict] = []
+    if has_leads and query.strip():
+        lead_rows = conn.execute(
+            """
+            SELECT lead_id, origin, author, trust_level, verdict, prompt, as_of
+            FROM research_v1.human_leads
+            WHERE as_of <= %s
+              AND to_tsvector('english', prompt) @@ plainto_tsquery('english', %s)
+            ORDER BY as_of DESC, lead_id ASC
+            LIMIT %s
+            """,
+            (cutoff, query, limit),
+        ).fetchall()
+        leads = [
+            {
+                "lead_id": r[0],
+                "origin": r[1],
+                "author": r[2],
+                "trust_level": r[3],
+                "verdict": r[4],
+                "prompt": r[5],
+                "as_of": r[6].isoformat(),
+            }
+            for r in lead_rows
+        ]
+    return {
+        "verified_passages": verified,
+        "unverified_leads": leads,
+        "traversed_issuers": list(traversed),
+    }
 
 
 def search_evidence(

@@ -15,12 +15,13 @@ import psycopg
 from psycopg import sql
 
 from agentic_trading_lab import supervised_book, supervised_research
-from agentic_trading_lab.connected_market import create_market_app
+from agentic_trading_lab.connected_market import create_fixture_market_app as create_market_app
 from agentic_trading_lab.migration_runner import migrate_research_database
 from agentic_trading_lab.research_contracts import ResearchRunRequest
 from agentic_trading_lab.research_pool import ACQUIRE_SECONDS, LOCK_MS, ResearchPools, export_session
 from agentic_trading_lab.research_runs import ResearchLog, research_run
 from agentic_trading_lab.specialists import MockReader
+from agentic_trading_lab.market_snapshot import FictionalMarket
 from agentic_trading_lab.supervised_api import ManualRuns
 
 
@@ -84,7 +85,14 @@ class PoolBoundaryTests(unittest.TestCase):
 
     def test_readiness_is_read_only_and_configuration_is_not_delivery(self):
         with patch.dict(os.environ, MARKET_MEMORY="", MARKET_READER="live_llm",
-                        READER_MODEL="demo/reader", EMBEDDING_MODEL="demo/vector",
+                        READER_MODEL="vio/reader", EMBEDDING_MODEL="vio/vector",
+                        READER_DEEP_MODEL="vio/critic", OMNIROUTE_DEEP_MODEL="vio/critic",
+                        READER_API_BASE="https://omniroute-runtime:20128/v1",
+                        EMBEDDING_API_BASE="https://omniroute-runtime:20128/v1",
+                        OMNIROUTE_READER_MODEL="vio/reader", OMNIROUTE_EMBEDDING_MODEL="vio/vector",
+                        EMBEDDING_VECTOR_VERSION="demo-v1",
+                        READER_API_KEY_FILE="/run/secrets/omniroute_reader",
+                        EMBEDDING_API_KEY_FILE="/run/secrets/omniroute_embedding",
                         UPSTOX_TOKEN_FILE=__file__), \
                 patch("psycopg.connect") as connect, \
                 patch("socket.socket.connect", side_effect=AssertionError("Unexpected network request")), \
@@ -120,6 +128,7 @@ class PoolBoundaryTests(unittest.TestCase):
 
             with patch.dict(os.environ, UPSTOX_TOKEN_FILE="/not-mounted/example", READER_MODEL=__file__):
                 response = client.get(url, headers=VIEWER)
+                self.assertFalse(response.json()["reader_socket"]["configured"])
                 self.assertNotIn(__file__, response.text)
                 self.assertNotIn("/not-mounted", response.text)
                 self.assertEqual(response.json()["market_socket"]["upstox_analytics"], market["upstox_analytics"])
@@ -258,7 +267,8 @@ class ResearchPoolTests(unittest.TestCase):
                 return checked
 
             with patch.object(supervised_research, "estimate", outside_pool(supervised_research.estimate)):
-                asyncio.run(research_run(self.request, reader_dsn=pools.reader, checkpoint_dsn=pools.writer))
+                asyncio.run(research_run(self.request, reader_dsn=pools.reader, checkpoint_dsn=pools.writer,
+                                         port=FictionalMarket(self.request.session), reader=MockReader()))
             baseline = self.counts()
             advance = {**self.body, "step": 0}
             with ExitStack() as stack:
@@ -290,7 +300,7 @@ class ResearchPoolTests(unittest.TestCase):
             print(f"V2 acquisition reader {read_ms} ms, writer {write_ms} ms, lock {lock_ms} ms")
 
     def test_full_worker_queue_rolls_back_start_and_resume(self):
-        ResearchLog(self.dsn, self.request).reserve()
+        ResearchLog(self.dsn, self.request).reserve(port=FictionalMarket(self.request.session))
         release = Event()
         with patch.object(ManualRuns, "_execute", side_effect=lambda *_: release.wait(10)), \
                 TestClient(make_app(self.dsn), headers=OPERATOR) as client:

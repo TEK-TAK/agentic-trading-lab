@@ -13,6 +13,7 @@
 !tests/
 !tests/**
 !scripts/init-d1-secrets.py
+!scripts/check-packaged-worker.py
 !scripts/supervised-access.sql
 !scripts/check-supervised-access.sql
 !scripts/research-memory.sql

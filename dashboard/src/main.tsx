@@ -1,22 +1,20 @@
-import { lazy, StrictMode, Suspense, useEffect, useRef, useState } from 'react'
+import { StrictMode, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   ArrowLeft, BrainCircuit, CalendarDays, ChartCandlestick, ChevronDown, CircleHelp,
-  Clock3, Eye, FlaskConical, GraduationCap, House, Layers, Menu, RefreshCw, SlidersHorizontal,
+  Clock3, Eye, GraduationCap, House, Layers, Menu, RefreshCw, SlidersHorizontal,
   WalletCards, X, type LucideIcon,
 } from 'lucide-react'
 import '@fontsource-variable/dm-sans'
 import './style.css'
-import { loadSamples, restoreSelection, saveSelection, type Choice } from './fixtures'
+import { restoreSelection, saveSelection, type Choice } from './selection'
 import { getRuns, getSummary, scopeKey, type Scope, type Summary } from './receipts'
 import { Advanced, Home, Learning, Markets, Portfolio, Research, stamp } from './Views'
-
-const Coverage = lazy(() => import('./Coverage'))
 
 const pages = [
   { id: 'home', name: 'Home', icon: House, message: '' },
   { id: 'markets', name: 'Markets', icon: ChartCandlestick,
-    message: 'This sample has no price series or sector comparisons to display.' },
+    message: 'This checkpoint has no price series or sector comparisons to display.' },
   { id: 'research', name: 'AI Research', icon: BrainCircuit,
     message: 'Detailed analyst explanations and source excerpts are not included in this preview.' },
   { id: 'portfolio', name: 'Portfolio', icon: WalletCards, message: 'This book has screening counts only.' },
@@ -54,7 +52,7 @@ function Selectors({ choices, selection, change }: {
   choices: Choice[]; selection: Choice; change: (next: Choice) => void
 }) {
   const currentBook = choices.filter(c => c.book_id === selection.book_id && c.experiment_id === selection.experiment_id)
-  const books = new Map(choices.map(c => [c.book_id, c.name]))
+  const books = new Map(choices.map(c => [c.book_id, c.book_id]))
   const runs = new Map(currentBook.map(c => [c.run_id, formatDate(c.cutoff)]))
   const times = currentBook.filter(c => c.run_id === selection.run_id)
   const choose = (options: Choice[]) => {
@@ -74,16 +72,7 @@ function Selectors({ choices, selection, change }: {
         }))}
         onChange={id => choose(currentBook.filter(c => c.run_id === id))} />
       <Picker label="Checkpoint (IST)" icon={Clock3} value={selection.as_of}
-        options={times.map(c => {
-          const time = c.as_of.slice(11, 16)
-          const stepLabel = time === '09:00' ? 'Plan'
-            : time === '09:01' ? 'Update'
-            : time === '11:31' ? 'Correction'
-            : 'Opening'
-          const label = formatDate(c.as_of) === formatDate(c.cutoff)
-            ? `${time} · ${stepLabel}` : `${time} · Exit day`
-          return { value: c.as_of, label }
-        })}
+        options={times.map(c => ({ value: c.as_of, label: stamp(c.as_of) }))}
         onChange={time => choose(times.filter(c => c.as_of === time))} />
     </section>
   )
@@ -94,14 +83,14 @@ function ViewerBook({ scope }: { scope: Scope }) {
   const [error, setError] = useState(false)
   useEffect(() => {
     const controller = new AbortController()
-    getRuns(scope, controller.signal).then(options => {
-      if (!controller.signal.aborted) setChoices(options.map(o => ({ ...o, mode: 'viewer', name: 'Saved book' })))
+    getRuns(scope, controller.signal, params.get('archive') === 'fictional' ? 'fictional' : 'historical').then(options => {
+      if (!controller.signal.aborted) setChoices(options)
     }).catch(() => { if (!controller.signal.aborted) setError(true) })
     return () => controller.abort()
   }, [scope])
-  if (error) return <main role="alert">Cannot load this saved book. Check the local viewer connection and reload.</main>
+  if (error) return <main role="alert">Market data unavailable. Check the viewer connection and the book’s data source, then reload.</main>
   if (!choices) return <main role="status">Loading saved checkpoints…</main>
-  if (!choices.length) return <main role="status">No frozen fictional runs in this book.</main>
+  if (!choices.length) return <main role="status">No saved research in this book.</main>
   return <Workspace choices={choices} />
 }
 
@@ -116,7 +105,6 @@ function Workspace({ choices }: { choices: Choice[] }) {
   const page = pages.find(item => item.id === route)
   const title = page?.name ?? 'Page not found'
   const Icon = page?.icon ?? CircleHelp
-  const viewer = selection.mode === 'viewer'
 
   function visit() {
     setRoute(currentPage())
@@ -165,10 +153,10 @@ function Workspace({ choices }: { choices: Choice[] }) {
       </aside>
       <div className="workspace">
         <header className="topbar">
-          <span className="badge"><FlaskConical size={15} />Fictional sample</span>
-          {viewer && <button className="about" aria-label="Refresh checkpoint" onClick={() => setRefresh(v => v + 1)}>
+          <span className="badge">{selection.data_class === 'fictional' ? 'Fictional archive' : 'Historical research'}</span>
+          <button className="about" aria-label="Refresh checkpoint" onClick={() => setRefresh(v => v + 1)}>
             <RefreshCw size={18} /><span className="long-label">Refresh</span>
-          </button>}
+          </button>
           <button className="about" aria-label="About this preview" onClick={() => about.current?.showModal()}>
             <CircleHelp size={18} /><span>About<span className="long-label"> this preview</span></span>
           </button>
@@ -177,7 +165,7 @@ function Workspace({ choices }: { choices: Choice[] }) {
           <div className="intro">
             <div>
               <h1 ref={heading} tabIndex={-1}>{title}</h1>
-              <p>Indian equities · {viewer ? 'Saved book' : selection.mode === 'saved' ? 'Saved example' : 'Coverage only'}</p>
+              <p>Indian equities · Saved book</p>
             </div>
             <div className="observed" aria-live="polite" aria-atomic="true">
               <span>Last observation</span>
@@ -186,16 +174,14 @@ function Workspace({ choices }: { choices: Choice[] }) {
           </div>
           <Selectors choices={choices} selection={selection} change={next => setSelection(saveSelection(next))} />
           {notice && <p role="status">{notice}</p>}
-          <Suspense fallback={<p role="status">Loading sample coverage…</p>}>
-            <SelectedView key={`${scopeKey(selection)}:${refresh}`} selection={selection} route={route}>
+          <SelectedView key={`${scopeKey(selection)}:${refresh}`} selection={selection} route={route}>
               <section className="card pending">
                 <div className="symbol"><Icon size={34} /></div>
                 <h2>{page ? 'Not in this preview' : 'Unknown section'}</h2>
                 <p>{page?.message ?? 'Choose one of the six dashboard sections.'}</p>
                 <a href="#home"><ArrowLeft size={17} />Back to Home</a>
               </section>
-            </SelectedView>
-          </Suspense>
+          </SelectedView>
           <footer>Local preview · Read only · No real money or orders</footer>
         </main>
       </div>
@@ -207,10 +193,8 @@ function Workspace({ choices }: { choices: Choice[] }) {
       }}>
         <form method="dialog"><button aria-label="Close"><X size={20} /></button></form>
         <h2 id="about-title">About this preview</h2>
-        <p>These are fictional sessions. Screening counts are fixed at the decision cutoff.
-          The opening shows simulated fills, not real orders.</p>
-        <p>{viewer ? 'This view reads a saved book through the local viewer.' :
-          'This preview uses bundled examples, not your working database.'} Your selection stays in this browser.</p>
+        <p>Screening counts are fixed at the decision cutoff. Paper fills are not real orders.</p>
+        <p>This view reads a saved book through the local viewer. Your selection stays in this browser.</p>
         <dl>
           <dt>Experiment</dt><dd>{selection.experiment_id}</dd>
           <dt>Book</dt><dd>{selection.book_id}</dd>
@@ -225,29 +209,20 @@ function Workspace({ choices }: { choices: Choice[] }) {
 function SelectedView({ selection, route, children }: {
   selection: Choice; route: string; children: React.ReactNode
 }) {
-  const [data, setData] = useState<Summary | undefined>(selection.mode === 'saved' ? selection.summary : undefined)
+  const [data, setData] = useState<Summary>()
   const [error, setError] = useState(false)
   useEffect(() => {
-    if (selection.mode !== 'viewer') {
-      setData(selection.mode === 'saved' ? selection.summary : undefined)
-      setError(false)
-      return
-    }
     setData(undefined)
     setError(false)
     const wanted = scopeKey(selection)
     const controller = new AbortController()
-    getSummary(selection, controller.signal).then(summary => {
+    getSummary(selection, controller.signal, selection.data_class).then(summary => {
       if (!controller.signal.aborted && scopeKey(summary) === wanted) setData(summary)
     }).catch(() => { if (!controller.signal.aborted) setError(true) })
     return () => controller.abort()
   }, [selection])
 
   if (error) return <p className="note warning" role="alert">Checkpoint unavailable or mismatched. Refresh to retry.</p>
-  if (selection.mode === 'coverage') return <>
-    <p className="sample">NSE + BSE · 6 companies · 8 listings · No saved portfolio</p>
-    {route === 'home' ? <Coverage eligible={selection.eligible} /> : children}
-  </>
   if (!data) return <p role="status">Reading the selected checkpoint…</p>
   return <>
     <p className="sample">{data.market === 'BOTH' ? 'NSE + BSE' : data.market} · {data.coverage.issuers} companies · {data.coverage.listings} listings</p>
@@ -260,17 +235,18 @@ function SelectedView({ selection, route, children }: {
   </>
 }
 
-function SampleBook() {
-  const [choices, setChoices] = useState<Choice[]>()
-  const [error, setError] = useState(false)
-  useEffect(() => {
-    let active = true
-    loadSamples().then(items => { if (active) setChoices(items) }).catch(() => { if (active) setError(true) })
-    return () => { active = false }
-  }, [])
-  if (error) return <main role="alert">Cannot load bundled fictional checkpoints.</main>
-  if (!choices) return <main role="status">Loading fictional checkpoints…</main>
-  return <Workspace choices={choices} />
+function SelectBook() {
+  return <main className="open-book">
+    <section className="card">
+      <h1>Open saved research</h1>
+      <p>Enter the experiment and book identifiers from your research service.</p>
+      <form method="get" className="scope">
+        <label>Experiment ID <input name="experiment_id" required maxLength={128} /></label>
+        <label>Book ID <input name="book_id" required maxLength={128} /></label>
+        <button type="submit">Open book</button>
+      </form>
+    </section>
+  </main>
 }
 
 const root = document.getElementById('root')
@@ -278,7 +254,5 @@ if (!root) throw new Error('Missing dashboard root')
 const params = new URLSearchParams(location.search)
 const experiment_id = params.get('experiment_id')
 const book_id = params.get('book_id')
-const app = !params.has('experiment_id') && !params.has('book_id') ? <SampleBook />
-  : experiment_id && book_id ? <ViewerBook scope={{ experiment_id, book_id }} />
-  : <main role="alert">Select both an experiment and a book to open the local viewer.</main>
+const app = experiment_id && book_id ? <ViewerBook scope={{ experiment_id, book_id }} /> : <SelectBook />
 createRoot(root).render(<StrictMode>{app}</StrictMode>)

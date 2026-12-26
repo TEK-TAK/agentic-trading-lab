@@ -9,10 +9,12 @@ import numpy as np
 
 from agentic_trading_lab.contextual_bandit import (
     ALLOWED_BANDIT_ARMS,
+    BanditSessionInput,
     SeededLinUCB,
     build_fictional_bandit_episode,
     run_contextual_bandit_benchmark,
     simulate_disposable_policy,
+    validate_bandit_episode_parity,
 )
 from agentic_trading_lab.retrieval import session_cutoff_ist
 from agentic_trading_lab.simulator import ValidationError
@@ -69,12 +71,26 @@ class ContextualBanditUnitTests(unittest.TestCase):
         self.assertFalse(np.array_equal(before["standard_research_single"][0], after_valid["standard_research_single"][0]))
         self.assertTrue(np.array_equal(before["hold_or_defensive_cash"][0], after_valid["hold_or_defensive_cash"][0]))
 
-    def test_matched_seeds_reproduce_identical_disposable_trajectories(self):
+    def test_matched_seeds_reproduce_identical_disposable_trajectories_and_single_instant_price_parity(self):
         ep = build_fictional_bandit_episode()
+        validate_bandit_episode_parity(ep)
         run_a, _ = simulate_disposable_policy(ep, policy_kind="bandit", seed=42)
         run_b, _ = simulate_disposable_policy(ep, policy_kind="bandit", seed=42)
+        hold_cash, _ = simulate_disposable_policy(ep, policy_kind="fixed", fixed_arm="hold_or_defensive_cash", seed=42)
         self.assertEqual(run_a, run_b)
         self.assertGreater(run_a.unresolved_outcomes, 0)
+        self.assertEqual(hold_cash.policy_name, "fixed_hold_or_defensive_cash")
+
+        # Divergent next_open_marks vs next session's 09:16 open_quotes MUST fail parity validation!
+        from decimal import Decimal
+        mismatched = (
+            BanditSessionInput(
+                **{**ep[0].__dict__, "next_open_marks": {"B": Decimal("777.00"), "D": Decimal("333.00")}},
+            ),
+            ep[1],
+        )
+        with self.assertRaises(ValidationError):
+            simulate_disposable_policy(mismatched, policy_kind="bandit", seed=42)
 
 
 @unittest.skipUnless(HAS_TRAINING_EXTRAS, "Run inside agentic-trading-lab-training image.")

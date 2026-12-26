@@ -26,6 +26,8 @@ from agentic_trading_lab.market import market_digest
 from agentic_trading_lab.migration_runner import migrate_research_database
 from agentic_trading_lab.research_contracts import ResearchRunRequest
 from agentic_trading_lab.research_runs import research_run
+from agentic_trading_lab.market_snapshot import FictionalMarket
+from agentic_trading_lab.specialists import MockReader
 from agentic_trading_lab.retrieval import _research_passages, session_cutoff_ist
 from agentic_trading_lab.simulator import IdempotencyConflictError
 from agentic_trading_lab.supervised_book import AdvanceRequest, advance_book
@@ -93,6 +95,7 @@ class HumanReviewGovernanceTests(unittest.TestCase):
             )
             asyncio.run(research_run(
                 req,
+                port=FictionalMarket(req.session), reader=MockReader(),
                 reader_dsn=self.role_dsn("r2p_reader"),
                 checkpoint_dsn=self.role_dsn("r2p_checkpoint"),
             ))

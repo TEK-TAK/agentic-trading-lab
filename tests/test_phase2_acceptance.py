@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -119,11 +120,13 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
         }
         policy = _policy_from_manifest(policy_dict)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, OMNIROUTE_READER_MODEL="vio/approved-local-qwen-v1",
+                           READER_DEEP_MODEL="vio/critic", OMNIROUTE_DEEP_MODEL="vio/critic",
+                           READER_API_KEY_FILE="/run/secrets/omniroute_reader", READER_API_KEY=""), \
+                patch("agentic_trading_lab.llm_reader.read_secret", return_value="rehearsal-local-gateway-key"):
             batch_dir = Path(tmp) / "data" / "market" / "rehearsal-dec-2026"
             mlflow_dir = Path(tmp) / "mlruns"
-            secret_file = Path(tmp) / "llm_api_key.txt"
-            secret_file.write_text("rehearsal-local-gateway-key\n", encoding="utf-8")
 
             # 1. Deterministic Upstox Analytics collection into DuckDB/Parquet
             evidence = {}
@@ -309,6 +312,14 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
                     body = json.loads(req.content.decode("utf-8"))
                     user_msg = body["messages"][1]["content"]
                     payload = json.loads(user_msg)
+                    if body["model"] == "vio/critic":
+                        return httpx.Response(200, json={
+                            "model": "vio/critic", "usage": {"prompt_tokens": 100, "completion_tokens": 40},
+                            "choices": [{"message": {"content": json.dumps({
+                                "snapshot_hash": payload["snapshot_hash"], "verdict": "pass",
+                                "citations": sorted({claim[0] for claim in payload["claims"]}),
+                            })}}],
+                        })
                     role = payload["role"]
                     subject = payload["subject"]
                     objection = payload["objection_to_resolve"]
@@ -387,11 +398,11 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
                     })
 
                 return LiveLLMReader(
-                    api_base="http://127.0.0.1:18080/v1",
-                    model_id="approved-local-qwen-v1",
+                    api_base="https://omniroute-runtime:20128/v1",
+                    model_id="vio/approved-local-qwen-v1",
                     route_class="omniroute",
                     prompt_version=prompt_version,
-                    api_key=secret_file.read_text(encoding="utf-8").strip(),
+                    timeout_seconds=5,
                     budget=TokenBudget(max_requests=200, max_total_tokens=500_000),
                     transport=httpx.MockTransport(llm_handler),
                 )
@@ -468,8 +479,9 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
                                 owner.execute("""
                                     INSERT INTO research_v1.ingestion_grants
                                         (authorization_id, batch_id, revision_sha256, purpose, destination)
-                                    VALUES (%s,%s,%s,'external_model',%s) ON CONFLICT DO NOTHING
-                                """, (source.authorization_id, source.batch_id, revision, llm.destination))
+                                    SELECT %s,%s,%s,'external_model',unnest(%s::text[]) ON CONFLICT DO NOTHING
+                                """, (source.authorization_id, source.batch_id, revision,
+                                      [llm.destination, llm.deep_destination]))
                         verdict = asyncio.run(
                             research_run(
                                 req,
@@ -509,11 +521,10 @@ class Phase2IntegratedAcceptanceTests(unittest.TestCase):
 
                 # Verify status, verified Markdown export, replay, and Prometheus metrics with gateway offline!
                 dead_llm = LiveLLMReader(
-                    api_base="http://127.0.0.1:18080/v1",
-                    model_id="approved-local-qwen-v1",
+                    api_base="https://omniroute-runtime:20128/v1",
+                    model_id="vio/approved-local-qwen-v1",
                     route_class="omniroute",
                     prompt_version=prompt_ver,
-                    api_key="unused",
                     transport=httpx.MockTransport(
                         lambda r: (_ for _ in ()).throw(AssertionError("Gateway contacted during completed replay!"))
                     ),

@@ -23,6 +23,23 @@ from .event_research import (
 )
 from .investor import BookScope, RunList, Selection, Summary, investor_runs, investor_summary
 from .market import market_json
+from .market_snapshot import FictionalMarket
+from .mission_control import (
+    AssistedCommand,
+    LeadQueryRequest,
+    MissionCommand,
+    MissionTick,
+    SessionRefresh,
+    control_mission,
+    list_human_leads,
+    mission_status,
+    register_mission,
+    resolve_assisted_focus,
+    start_assisted_focus,
+    step_mission,
+    submit_lead_or_explanation,
+    tick_mission,
+)
 from .readiness import source_inventory
 from .research_contracts import Digest, Identifier, ResearchRunRequest, _Record
 from .research_pool import RESEARCH_WORKERS, Database, ResearchBusy, transaction
@@ -30,6 +47,7 @@ from .research_runs import (
     ControlRequest, ResearchLog, change_control, change_control_in, read_control, require_running, research_run,
 )
 from .run_status import run_status, system_readiness, verified_export
+from .session_acquisition import SessionFeed, refresh_session
 from .simulator import IdempotencyConflictError, ValidationError
 from .specialists import ReaderPort
 from .supervised_book import AdvanceRequest, advance_book
@@ -72,7 +90,8 @@ class ManualRuns:
 
     def _execute(self, request: ResearchRunRequest, generation: int) -> None:
         asyncio.run(research_run(request, reader_dsn=self.reader_dsn, checkpoint_dsn=self.dsn,
-                                 reader=self.reader, expected_generation=generation))
+                                 port=FictionalMarket(request.session), reader=self.reader,
+                                 expected_generation=generation))
 
     def _execute_connected(self, req: EventResearchRequest, generation: int) -> None:
         if self.replay_dsn is None:
@@ -99,6 +118,8 @@ class ManualRuns:
             logging.getLogger(__name__).warning("Research worker stopped: %s", type(error).__name__)
 
     def submit(self, request: ResearchRunRequest, *, resume: ControlRequest | None = None) -> dict | None:
+        if self.reader is None:
+            raise HTTPException(503, "Research reader not configured.")
         # Reject a full queue inside the transaction, before acknowledging a start
         # or resume. Never require a second checkout after committing either one.
         log = ResearchLog(self.dsn, request)
@@ -112,7 +133,7 @@ class ManualRuns:
                         (request.run_id,),
                     ).fetchone() is not None:
                         raise IdempotencyConflictError("The run ID is bound to connected event research.")
-                    if not log.reserve_in(conn):
+                    if not log.reserve_in(conn, port=FictionalMarket(request.session)):
                         return None
                     generation = 0
                     response = {"run_id": request.run_id, "stage": "requested", "generation": generation}
@@ -140,7 +161,7 @@ class ManualRuns:
                         )
                     else:
                         step = log.load_in(conn)
-                        if step and (step.estimates or step.stage == "blocked"):
+                        if step and (step.complete or step.stage == "blocked"):
                             return response
                     generation = updated.generation
                 key = (
@@ -166,6 +187,8 @@ class ManualRuns:
         return response
 
     def submit_connected(self, req: EventResearchRequest) -> dict:
+        if self.reader is None:
+            raise HTTPException(503, "Research reader not configured.")
         if self.replay_dsn is None:
             raise HTTPException(404, "Connected event research is not enabled.")
         admitted = None
@@ -279,8 +302,10 @@ class ManualRuns:
 def install_routes(
     app: FastAPI, jobs: ManualRuns, operator: Callable, viewer: Callable,
     retry_tracking: Callable[[str, str], dict] | None, *, replay: Database | None = None,
+    session_feed: SessionFeed | None = None,
 ) -> None:
     write = [Depends(operator)]
+    armed_here: dict[str, int] = {}
 
     def investor_read(request: Request, response: Response) -> None:
         response.headers["Cache-Control"] = "no-store"
@@ -345,6 +370,80 @@ def install_routes(
         if request.query_params:
             raise HTTPException(422, "Source inventory takes no parameters.")
         return source_inventory(jobs.reader_dsn)
+
+    @app.get("/market/v2/missions", dependencies=dashboard)
+    def inspect_missions(mission_id: Identifier | None = None) -> dict:
+        return mission_status(jobs.reader_dsn, mission_id)
+
+    @app.post("/market/v2/missions", dependencies=write)
+    def manage_missions(command: MissionCommand | MissionTick | SessionRefresh, response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            if isinstance(command, SessionRefresh):
+                try:
+                    return refresh_session(
+                        jobs.dsn, command, feed=session_feed, armed_generation=armed_here.get(command.mission_id),
+                    )
+                except ConnectionError as exc:
+                    raise HTTPException(503, str(exc)) from exc
+            if isinstance(command, MissionTick):
+                if session_feed is not None and command.mission_id == session_feed.mission_id:
+                    raise HTTPException(409, "Use refresh_session for a feed-bound mission.")
+                return tick_mission(jobs.dsn, command, armed_generation=armed_here.get(command.mission_id))
+            if command.action == "register":
+                assert command.spec is not None
+                return register_mission(jobs.dsn, command.spec)
+            if command.action == "step":
+                assert command.cutoff is not None
+                return step_mission(
+                    jobs.dsn,
+                    mission_id=command.mission_id,
+                    cutoff=command.cutoff,
+                    ingest_dsn=replay if replay is not None else jobs.reader_dsn,
+                    held_issuers=command.held_issuers,
+                    max_steps=command.max_steps,
+                )
+            assert command.expected_generation is not None
+            result = control_mission(
+                jobs.dsn,
+                mission_id=command.mission_id,
+                action=command.action,
+                expected_generation=command.expected_generation,
+                reason=command.reason,
+            )
+            if command.action in ("arm", "resume"):
+                armed_here[command.mission_id] = result["generation"]
+            return result
+        except ValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/market/v2/missions/assisted", dependencies=write)
+    def manage_assisted_mission(command: AssistedCommand, response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            if command.action == "start":
+                return start_assisted_focus(jobs.dsn, command)
+            res_kind = "completed" if command.action == "complete" else "cancelled"
+            return resolve_assisted_focus(
+                jobs.dsn,
+                mission_id=command.mission_id,
+                assignment_id=command.assignment_id,
+                resolution=res_kind,
+            )
+        except ValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/market/v2/leads", dependencies=dashboard)
+    def inspect_leads(mission_id: Identifier | None = None) -> dict:
+        return {"leads": list_human_leads(jobs.reader_dsn, mission_id=mission_id)}
+
+    @app.post("/market/v2/leads", dependencies=write)
+    def submit_lead(command: LeadQueryRequest, response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return submit_lead_or_explanation(jobs.dsn, command, reader_dsn=jobs.reader_dsn)
+        except ValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.get("/market/v2/status", dependencies=[Depends(viewer)])
     def status(run_id: Identifier | None = None, export: bool = False, readiness: bool = False) -> dict:

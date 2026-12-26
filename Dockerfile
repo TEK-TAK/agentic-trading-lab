@@ -21,6 +21,7 @@ COPY fixtures/ ./fixtures/
 COPY tests/ ./tests/
 # The isolated permissions test copies this source into its own temporary directory.
 COPY scripts/init-d1-secrets.py ./scripts/
+COPY scripts/check-packaged-worker.py ./scripts/
 COPY scripts/supervised-access.sql scripts/check-supervised-access.sql ./scripts/
 COPY scripts/research-memory.sql scripts/research-recall.sql scripts/research-portfolio.sql ./scripts/
 COPY vault/Example.md ./vault/Example.md

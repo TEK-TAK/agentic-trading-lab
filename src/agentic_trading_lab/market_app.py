@@ -352,8 +352,11 @@ def show_portfolio() -> None:
                        "application/json", on_click="ignore")
 
 
-st.set_page_config(page_title="Market lab · Fictional NSE & BSE", layout="wide")
+st.set_page_config(page_title="Market lab", layout="wide")
 st.title("Market lab")
+if os.getenv("MARKET_DATA_MODE") != "fixture-test":
+    st.error("No authorized market source connected. Research and paper execution are unavailable.")
+    st.stop()
 if MEMORY_MODE in ("supervised", "supervised-viewer"):
     from agentic_trading_lab.supervised_ui import show_supervised
 

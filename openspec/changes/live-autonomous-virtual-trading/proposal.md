@@ -1,0 +1,43 @@
+# Proposal
+
+## Why
+
+Existing increments built individual components—read-only Upstox/filing collectors, PostgreSQL/pgvector Secondary Brain, walk-forward ML/RL benchmarks, five-branch specialist research, and deterministic `multi_position_v1` virtual INR accounting—but left them disconnected on a static 6-stock fictional sample with a stub mission runner (`_default_action_runner`) and 21 overlapping Compose files. To fulfill the lab's core purpose, the standalone **Project Brain** (never Copilot or an interactive editor) must autonomously screen the real NSE/BSE cash-equity market, produce a multi-aspect analysis table across candidate stocks, select the appropriate trading horizon and check cadence, revalidate stale work after downtime against live market status, execute virtual-money BUY/SELL decisions in PostgreSQL using real Upstox market prices, and continuously develop measurable trading skill.
+
+## What Changes
+
+- **Project Brain Market-Wide Discovery & Multi-Aspect Stock Analysis Table (`M2`/`M5`/`M6`: `DAT-001`, `DAT-002`, `DAT-003`, `DEC-001`, `AI-001`, `MEM-001`, `UI-001`)**:
+  - Reuse `UpstoxAnalyticsCollector`, `indian_ingestion.py`, `market_features.py`, `fundamental_features.py`, and `exposure_graph.py` to scan the active NSE/BSE cash-equity instrument master (`NSE_EQ` / `BSE_EQ`) inside the standalone Python worker.
+  - Replace hardcoded fictional `A–F` stock lists with a two-stage funnel: **Stage 1** deterministically screens all tradable NSE/BSE cash equities for surveillance/tradability, liquidity, volatility, cross-sectional momentum/breadth, key ratios, shareholding, and filing/news catalysts into a persisted **Multi-Aspect Stock Analysis Table**, narrowing to a budget-bounded **Focus Shortlist**; **Stage 2** fuses calibrated walk-forward ML forecasts (`lightgbm-sigmoid-v1` / `scaled-logistic-sigmoid-v1`) with cutoff-filtered Secondary Brain memory (`pgvector` + Obsidian `vault/`) and 5 specialist roles + Deep Critic via runtime OmniRoute (`vio/Default`) to emit cited per-stock proposals (`BUY`, `HOLD`, `REDUCE`, `EXIT`, `SKIP`).
+- **Adaptive Horizon & Cadence Intelligence (`M3`/`M5`: `DEC-001`, `MOD-001`, `RISK-001`)**:
+  - Add deterministic + evidence-backed horizon selection so the Project Brain—not a hardcoded static setting—chooses both per-setup trade horizon (`intraday_15m`, `swing_1_5d`, `positional_5_20d`, or `abstain`) and mission check cadence from live market regime, liquidity depth, catalyst urgency, `T+1` settlement constraints, and exact Indian statutory round-trip cost hurdles (`STT`, stamp duty, exchange, SEBI, GST, DP, brokerage).
+- **Live Market Gatekeeper & Post-Downtime Stale-Work Revalidation (`M3`/`M4`: `MIS-001`, `MOD-001`, `MOD-002`, `OPS-002`)**:
+  - Before executing any queued mission item or recovering after sleep/outage, query live exchange status (`/v2/market/status/{venue}`), session/holiday calendar, quote freshness, and price drift since queue admission to classify each pending item as `accept`, `re_evaluate`, or `decline_stale`, preventing blind replay of outdated setups while keeping held-position risk checks active.
+- **Autonomous Dual-Mode BUY/SELL Execution & Live Broker OMS (`M0`/`M5`/`M6`/`M8`: `OPS-001`, `RISK-001`, `VAL-002`, `CAP-001`, `UI-001`)**:
+  - Replace `_default_action_runner` in `mission_control.py` with the 5-workflow autonomous orchestrator (`autonomous_workflows.py`) and staged `OrderExecutionPort` (`broker_oms.py`), supporting `forward_paper`, `shadow_live` (live L2 depth simulation), and graduated `live_broker` OMS execution (`UpstoxV3LiveBrokerOMSAdapter`: `LIMIT` / `SL_M` / `GTT_OCO`, SEBI `< 10 OPS` rate limiter, static egress IP verification, 30s broker position/margin reconciliation, and emergency `kill_switch_flatten_all`).
+  - Process mandatory `EXIT`/`REDUCE` reviews on open positions first, enforce independent hard risk vetoes (`T+1` settled cash/margin, per-issuer/sector/joint-factor/drawdown caps, positive net expected INR), and enforce a rolling `<= decision_ts` (`now_ist`) point-in-time clock across continuous market hours (`09:15–15:30 IST`).
+- **Historical Warm-Up Gate & Autonomous Self-Improving Skill Arena (`M6`/`M7`: `VAL-001`, `VAL-002`, `LRN-001`, `LRN-002`, `GOV-002`)**:
+  - Require reconciled historical warm-up calibration (`VAL-001`) before arming `forward_paper`, and require forward paper graduation KPIs + dedicated execution credentials before unlocking `live_broker`.
+  - Automatically score settled trades **and** counterfactual skipped/vetoed stocks net of fees after market outcomes settle (`Workflow 4`), update `LinUCB` / Thompson Sampling bandit weights nightly, and **autonomously promote Challenger strategies/models** into `active_champion_bindings` when objective mathematical gates pass (`min_settled_trades >= 30`, net-of-cost edge > Champion, positive `DSR`, Brier calibration, drawdown within cap) with **automatic rollback** on live drift/drawdown (`Workflow 5`).
+
+### Scope, Paper-Trading Boundary & Out-of-Scope Behavior
+- **Mechanics vs. operational acceptance**: Offline unit/PostgreSQL tests with injected transports prove deterministic mechanics only (`verdict: "engineering only"`). Operational acceptance (`VAL-001` / `VAL-002`) is recorded separately against owner-authorized read-only Upstox Analytics (`upstox-analytics`), permitted BSE/RBI public feeds, and runtime OmniRoute (`vio/Default`) without Copilot in the loop.
+- **Staged Paper -> Shadow -> Live OMS boundary**: Research and ingestion containers strictly use read-only `.secrets/upstox_analytics_token` (with order scopes rejected). Live order routing (`live_broker` mode in `broker_oms.py`) is unlocked only in the isolated OMS execution path when graduation KPIs pass, `.secrets/upstox_live_oms_token` is mounted, SEBI static egress IP is verified, and `< 10 OPS` throttling + 30-second broker reconciliation are active.
+- **Default-off & owner-locked risk ceilings**: Startup remains unarmed until explicitly armed; existing `lab-r2p-vio-live` volumes remain untouched until verified cutover; Hugging Face downloads and AI modification of capital/hard-risk limits remain strictly forbidden.
+
+## Capabilities
+
+### New Capabilities
+- `market-wide-discovery`: Standalone Project Brain screening across active NSE/BSE cash equities, persisted multi-aspect stock analysis tables, adaptive horizon/cadence selection, and budget-bounded ML + Secondary Brain + 5-specialist proposal synthesis.
+- `autonomous-virtual-execution`: Live exchange-status and stale-work revalidation gatekeeper, autonomous mission-to-simulator execution of virtual-INR BUY/REDUCE/EXIT fills on real Upstox quotes, and canonical 4-container runtime operation.
+
+### Modified Capabilities
+- `market-evidence-snapshots`: Enable owner-authorized `historical` warm-up and `forward_paper` live-market snapshots with strict read-only grant verification while preserving prohibition checks and fictional/real isolation.
+- `supervised-paper-research`: Extend research and portfolio planning from the fixed 6-stock fictional fixture to dynamic NSE/BSE ISIN shortlists, multi-aspect stock analysis tables, and horizon-tagged `multi_position_v1` virtual books while keeping original fictional books reproducible.
+- `paper-skill-evaluation`: Add continuous forward virtual-book skill scoring, settled counterfactual evaluation on skipped NSE/BSE candidates, and `VAL-001`-gated Champion–Challenger promotion under `r2p_review` governance.
+
+## Impact
+
+- **Database migrations (`src/agentic_trading_lab/research_migrations/`)**: Additive migrations (`0023+`, zero edits to `0001`–`0022`) for `forward_paper` scope classes, market-wide stock analysis tables/shortlists, stale-work revalidation verdicts, horizon-tagged virtual positions/intents, and active Champion strategy/model bindings.
+- **Python worker (`src/agentic_trading_lab/`)**: Updates and modular additions across `historical_market.py`, `indian_ingestion.py`, `acquisition.py`, `market.py`, `market_features.py`, `fundamental_features.py`, `walk_forward.py`, `supervised_research.py`, `mission_control.py`, `multi_position.py`, `supervised_book.py`, `error_drift.py`, `skill_scores.py`, `investor.py`, and `supervised_api.py`.
+- **Runtime & UI (`compose*.yaml`, `node-red/`, `dashboard/`)**: Canonical 4-service runtime Compose configuration (`postgres`, `api`, `node-red`, `omniroute`) with optional `tracking`/`monitoring` profiles, market-hours Node-RED trigger flow (inert until mission armed), and React Dashboard views for the Market-Wide Stock Analysis Table, live virtual BUY/SELL blotter, P&L, and skill progression.

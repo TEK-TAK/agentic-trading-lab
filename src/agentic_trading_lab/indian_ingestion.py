@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import csv
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import io
@@ -21,7 +23,13 @@ import psycopg
 
 from .market import market_digest, market_json
 from .market_observations import Release, Vintage, eligible_releases
-from .market_snapshot import FamilyCoverage, SourcePolicy, Surveillance
+from .market_snapshot import (
+    ConstituentSourceGrant,
+    FamilyCoverage,
+    SourcePolicy,
+    Surveillance,
+    intersect_source_policies,
+)
 from .research_pool import Database, transaction
 from .simulator import IdempotencyConflictError, ValidationError
 from .specialists import PurchaseDisclosure
@@ -301,6 +309,228 @@ class EvidenceWriteReceipt:
     inserted_passages: int
     skipped_passages: int
     inserted_embeddings: int
+
+
+@dataclass(frozen=True)
+class SourceIngestionBundle:
+    source_policy: SourcePolicy
+    permitted_destinations: tuple[str, ...] = ("local",)
+    documents: tuple[IngestedDocument, ...] = ()
+    releases: tuple[Release, ...] = ()
+    last_receipt_at: datetime | None = None
+    max_age_seconds: int | None = None
+
+    def revision_digest(self, *, cutoff: datetime | None = None) -> str:
+        doc_digests = [doc.revision_digest() for doc in self.documents
+                       if cutoff is None or doc.available_from < cutoff]
+        rel_digests = [
+            market_digest((
+                rel.observation_date.isoformat(),
+                rel.vintage.source,
+                rel.vintage.revision,
+                rel.text,
+                rel.vintage.published_at.isoformat(),
+                rel.vintage.received_at.isoformat(),
+                rel.vintage.available_from.isoformat() if rel.vintage.available_from else None,
+            ))
+            for rel in self.releases
+            if cutoff is None or rel.vintage.eligible(cutoff)
+        ]
+        return sha256(
+            market_json({
+                "source_id": self.source_policy.source_id,
+                "batch_id": self.source_policy.batch_id,
+                "documents": doc_digests,
+                "releases": rel_digests,
+            }).encode("utf-8")
+        ).hexdigest()
+
+
+@dataclass(frozen=True)
+class MultiSourceIngestionReport:
+    combined_policy: SourcePolicy
+    constituent_grants: tuple[ConstituentSourceGrant, ...]
+    pinned_revision_digest: str
+    permitted_destinations: tuple[str, ...]
+    cutoff: datetime
+    holiday_non_sessions: tuple[date, ...]
+    eligible_documents: tuple[IngestedDocument, ...]
+    eligible_releases: tuple[Release, ...]
+    delayed_deliveries: tuple[dict[str, Any], ...]
+    max_delivery_delay_seconds: float
+    superseded_corrections: int
+    exact_cutoff_excluded: int
+    future_excluded: int
+
+
+def assemble_ingested_evidence(
+    bundles: Sequence[SourceIngestionBundle],
+    *,
+    combined_source_id: str,
+    combined_batch_id: str,
+    combined_authorization_id: str,
+    cutoff: datetime | str,
+    at: datetime | str,
+    sessions: Sequence[date | str],
+    holidays: Sequence[date | str] = (),
+    requested_destination: str = "local",
+    universe: str = "multi-source indian ingestion",
+) -> MultiSourceIngestionReport:
+    """Validate multi-source bundles, intersect uses/destinations, enforce < cutoff, and emit quality metrics."""
+    cutoff_utc = _to_utc(cutoff, field_name="cutoff")
+    at_utc = _to_utc(at, field_name="at")
+    if not bundles:
+        raise ValidationError("At least one SourceIngestionBundle is required.")
+    parsed_sessions = tuple(_to_date(s, field_name="session") for s in sessions)
+    if not parsed_sessions or list(parsed_sessions) != sorted(set(parsed_sessions)):
+        raise ValidationError("Expected non-empty ordered trading sessions.")
+    parsed_holidays = tuple(_to_date(h, field_name="holiday") for h in holidays)
+    if list(parsed_holidays) != sorted(set(parsed_holidays)) or (set(parsed_holidays) & set(parsed_sessions)):
+        raise ValidationError("Declared exchange holidays must be ordered and disjoint from trading sessions.")
+
+    non_sessions: set[date] = set(parsed_holidays)
+    cur_day = parsed_sessions[0]
+    session_set = set(parsed_sessions)
+    while cur_day <= parsed_sessions[-1]:
+        if cur_day.weekday() < 5 and cur_day not in session_set:
+            non_sessions.add(cur_day)
+        cur_day += timedelta(days=1)
+
+    constituent_grants: list[ConstituentSourceGrant] = []
+    seen_doc_revisions: dict[tuple[str, str], str] = {}
+    docs_by_evidence: dict[str, list[IngestedDocument]] = defaultdict(list)
+    all_releases: list[Release] = []
+    exact_cutoff = 0
+    future_excluded = 0
+
+    for bundle in bundles:
+        policy = bundle.source_policy
+        for doc in bundle.documents:
+            if (doc.batch_id, doc.authorization_id, doc.data_class) != (
+                policy.batch_id, policy.authorization_id, policy.data_class
+            ):
+                raise ValidationError("Document does not match its constituent source policy.")
+            if doc.published_at > at_utc or doc.received_at > at_utc:
+                raise ValidationError(
+                    f"Future publication or receipt timestamp on {doc.evidence_id}/{doc.revision_id}."
+                )
+            rev_key = (doc.evidence_id, doc.revision_id)
+            digest = doc.revision_digest()
+            prior = seen_doc_revisions.get(rev_key)
+            if prior is not None and prior != digest:
+                raise ValidationError(
+                    f"Conflicting content digest for document {doc.evidence_id} revision {doc.revision_id}."
+                )
+            seen_doc_revisions[rev_key] = digest
+            if doc.available_from == cutoff_utc:
+                exact_cutoff += 1
+            elif doc.available_from > cutoff_utc:
+                future_excluded += 1
+            else:
+                docs_by_evidence[doc.evidence_id].append(doc)
+
+        for rel in bundle.releases:
+            if rel.vintage.published_at > at_utc or rel.vintage.received_at > at_utc:
+                raise ValidationError(
+                    f"Future publication or receipt timestamp on macro series {rel.vintage.source}."
+                )
+            avail = rel.vintage.available_from
+            if avail == cutoff_utc:
+                exact_cutoff += 1
+            elif avail is not None and avail > cutoff_utc:
+                future_excluded += 1
+            else:
+                all_releases.append(rel)
+
+        constituent_grants.append(
+            ConstituentSourceGrant(
+                source=bundle.source_policy,
+                revision_digest=bundle.revision_digest(cutoff=cutoff_utc),
+                permitted_destinations=bundle.permitted_destinations,
+                last_receipt_at=bundle.last_receipt_at,
+                max_age_seconds=bundle.max_age_seconds,
+            )
+        )
+
+    combined_policy, ordered_grants, pinned_digest = intersect_source_policies(
+        constituent_grants,
+        combined_source_id=_validate_identifier(combined_source_id, field_name="combined_source_id"),
+        combined_batch_id=_validate_identifier(combined_batch_id, field_name="combined_batch_id"),
+        combined_authorization_id=_validate_identifier(combined_authorization_id, field_name="combined_authorization_id"),
+        universe=universe,
+        at=at_utc,
+    )
+    effective_dests = combined_policy.permitted_destinations or ("local",)
+    if not requested_destination or requested_destination not in effective_dests:
+        raise ValidationError(
+            f"Requested destination {requested_destination!r} blocked by multi-source permission intersection."
+        )
+    if requested_destination != "local" and "external_model" not in combined_policy.permitted_uses:
+        raise ValidationError("External destination blocked: combined snapshot lacks external_model permission.")
+
+    admitted_docs: list[IngestedDocument] = []
+    superseded_count = 0
+    delayed: list[dict[str, Any]] = []
+
+    for ev_id, candidates in sorted(docs_by_evidence.items()):
+        deduped = {doc.revision_id: doc for doc in candidates}
+        superseded_ids = {
+            doc.supersedes_revision_id
+            for doc in deduped.values()
+            if doc.supersedes_revision_id is not None and doc.supersedes_revision_id in deduped
+        }
+        active = [doc for rev_id, doc in deduped.items() if rev_id not in superseded_ids]
+        if len(active) != 1:
+            raise ValidationError(f"Ambiguous unlinked revisions for evidence_id {ev_id!r} before cutoff.")
+        superseded_count += len(deduped) - 1
+        chosen = active[0]
+        admitted_docs.append(chosen)
+        delay_s = (chosen.available_from - chosen.published_at).total_seconds()
+        if delay_s > 0:
+            delayed.append({
+                "evidence_id": chosen.evidence_id,
+                "revision_id": chosen.revision_id,
+                "delay_seconds": delay_s,
+            })
+
+    rel_groups: dict[tuple[str, date], list[Release]] = defaultdict(list)
+    for rel in all_releases:
+        rel_groups[(rel.vintage.source, rel.observation_date)].append(rel)
+    for (src, obs_date), rel_versions in sorted(rel_groups.items()):
+        revs = {r.vintage.revision: r for r in rel_versions}
+        if len(revs) < len(rel_versions):
+            texts = {(r.vintage.revision, r.text) for r in rel_versions}
+            if len(texts) > len(revs):
+                raise ValidationError(f"Conflicting macro release revisions for {src} on {obs_date}.")
+        if len(revs) > 1:
+            superseded_count += len(revs) - 1
+        latest_rel = revs[max(revs)]
+        if latest_rel.vintage.available_from is not None:
+            delay_s = (latest_rel.vintage.available_from - latest_rel.vintage.published_at).total_seconds()
+            if delay_s > 0:
+                delayed.append({
+                    "evidence_id": f"{src}-{obs_date}",
+                    "revision_id": f"rev-{latest_rel.vintage.revision}",
+                    "delay_seconds": delay_s,
+                })
+
+    admitted_releases = eligible_releases(tuple(all_releases), cutoff_utc)
+    max_delay = max((float(d["delay_seconds"]) for d in delayed), default=0.0)
+    return MultiSourceIngestionReport(
+        combined_policy=combined_policy,
+        constituent_grants=ordered_grants,
+        pinned_revision_digest=pinned_digest,
+        permitted_destinations=effective_dests,
+        cutoff=cutoff_utc,
+        holiday_non_sessions=tuple(sorted(non_sessions)),
+        eligible_documents=tuple(admitted_docs),
+        eligible_releases=admitted_releases,
+        delayed_deliveries=tuple(delayed),
+        max_delivery_delay_seconds=max_delay,
+        superseded_corrections=superseded_count,
+        exact_cutoff_excluded=exact_cutoff,
+        future_excluded=future_excluded,
+    )
 
 
 def _split_long_block(block: str, max_chars: int) -> list[str]:
@@ -1517,11 +1747,18 @@ def require_ingestion_grants(
     """Check owner records for the whole operation before calling any adapter."""
     uses = ("paper", "external_model") if destination is not None else ("paper",)
     _validate_source_policy(policy, at=at, requested_uses=uses)
+    if policy.permitted_destinations is not None and (
+        "local" not in policy.permitted_destinations
+        or (destination is not None and destination not in policy.permitted_destinations)
+    ):
+        raise ValidationError("Requested destination is prohibited by the source policy.")
     registered, terms = registered_policy(
         conn, authorization_id=policy.authorization_id or "", source_id=policy.source_id,
         batch_id=policy.batch_id, coverage=policy.coverage, universe=policy.universe, at=at,
     )
-    if registered != policy or terms != _validate_digest(terms_sha256, field_name="terms_sha256"):
+    # The authorization row records uses. Destination restrictions can only narrow the grants below.
+    if (registered != replace(policy, permitted_destinations=None)
+            or terms != _validate_digest(terms_sha256, field_name="terms_sha256")):
         raise ValidationError("Source policy or terms conflict with the recorded authorization.")
     for purpose in uses:
         target = "local" if purpose == "paper" else destination
@@ -1799,3 +2036,274 @@ class ResearchEvidenceWriter:
             raise IdempotencyConflictError(
                 f"Stored vector_model {spec.vector_version} conflicts with supplied EmbeddingBatchSpec."
             )
+
+
+_IST = ZoneInfo("Asia/Kolkata")
+
+
+def normalize_bse_announcements(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    received_at: datetime | str,
+    issuer_by_scrip: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Convert raw BSE corporate announcement JSON rows into ExchangeDisclosureCollector inputs."""
+    rec_utc = _to_utc(received_at, field_name="received_at")
+    mapping = {str(k).strip(): str(v).strip() for k, v in (issuer_by_scrip or {}).items()}
+    out: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows, start=1):
+        if not isinstance(row, Mapping):
+            raise ValidationError(f"BSE announcement row #{idx} must be an object.")
+        news_id = _slug_identifier(str(row.get("NEWSID") or ""), field_name="NEWSID")
+        headline = str(row.get("HEADLINE") or "").strip()
+        if not headline:
+            raise ValidationError(f"BSE announcement {news_id} requires HEADLINE.")
+        raw_dt = str(row.get("NEWS_DT") or "").strip()
+        if not raw_dt:
+            raise ValidationError(f"BSE announcement {news_id} requires NEWS_DT.")
+        try:
+            parsed_dt = datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValidationError(f"Invalid BSE NEWS_DT {raw_dt!r} for {news_id}.") from exc
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=_IST)
+        scrip = str(row.get("SCRIP_CD") or "").strip()
+        issuer = str(row.get("issuer_id") or mapping.get(scrip) or scrip).strip()
+        issuer_id = _validate_identifier(issuer, field_name="issuer_id")
+        body = str(row.get("MORE") or row.get("NEWSSUB") or row.get("BODY") or headline).strip()
+        revision = row.get("revision", 1)
+        if type(revision) is not int or revision < 1:
+            raise ValidationError(f"Invalid BSE announcement revision for {news_id}.")
+        out.append({
+            "venue": "BSE",
+            "issuer_id": issuer_id,
+            "evidence_id": f"bse-ann-{news_id}",
+            "revision": revision,
+            "title": headline,
+            "body": body,
+            "category": str(row.get("CATEGORYNAME") or "BSE Corporate Announcement").strip(),
+            "published_at": parsed_dt.astimezone(UTC),
+            "received_at": rec_utc,
+            "observation_date": parsed_dt.astimezone(_IST).date(),
+        })
+    return out
+
+
+def normalize_public_macro_releases(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    provider: Literal["RBI_DBIE", "FBIL"],
+    received_at: datetime | str,
+) -> list[dict[str, Any]]:
+    """Convert raw RBI DBIE or FBIL JSON release rows into MacroReleaseCollector inputs."""
+    if provider not in _DOMESTIC_MACRO_PROVIDERS:
+        raise ValidationError(f"Unsupported domestic macro provider {provider!r}.")
+    rec_utc = _to_utc(received_at, field_name="received_at")
+    out: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows, start=1):
+        if not isinstance(row, Mapping):
+            raise ValidationError(f"Macro release row #{idx} must be an object.")
+        series_id = _validate_identifier(str(row.get("series_id") or ""), field_name="series_id")
+        obs_date = _to_date(row.get("observation_date"), field_name="observation_date")
+        pub_utc = _to_utc(row.get("published_at"), field_name="published_at")
+        if obs_date > pub_utc.astimezone(_IST).date():
+            raise ValidationError(f"Macro observation_date {obs_date} precedes IST publication date.")
+        unit = str(row.get("unit") or "").strip()
+        if not unit:
+            raise ValidationError(f"Macro release {series_id} requires unit.")
+        revision = row.get("revision", 1)
+        if type(revision) is not int or revision < 1:
+            raise ValidationError(f"Macro release {series_id} requires positive integer revision.")
+        out.append({
+            "provider": provider,
+            "series_id": series_id,
+            "observation_date": obs_date,
+            "value": _to_decimal(row.get("value"), field_name=f"{series_id}.value"),
+            "unit": unit,
+            "revision": revision,
+            "supersedes_revision_id": row.get("supersedes_revision_id"),
+            "published_at": pub_utc,
+            "received_at": rec_utc,
+        })
+    return out
+
+
+def normalize_upstox_company_and_flows(
+    *,
+    venue: str,
+    issuer_id: str,
+    period_end: date | str,
+    published_at: datetime | str,
+    received_at: datetime | str,
+    key_ratios: Sequence[Mapping[str, Any]] = (),
+    share_holdings: Sequence[Mapping[str, Any]] = (),
+    news_items: Sequence[Mapping[str, Any]] = (),
+    fii_rows: Sequence[Mapping[str, Any]] = (),
+    dii_rows: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, list[dict[str, Any]]]:
+    """Normalize Upstox fundamentals, shareholding, news, and FII/DII payloads for ingestion."""
+    venue_norm = str(venue).strip().upper()
+    if venue_norm not in ("NSE", "BSE"):
+        raise ValidationError("Upstox company normalization requires venue NSE or BSE.")
+    issuer = _validate_identifier(issuer_id, field_name="issuer_id")
+    period = _to_date(period_end, field_name="period_end")
+    pub_utc = _to_utc(published_at, field_name="published_at")
+    rec_utc = _to_utc(received_at, field_name="received_at")
+
+    announcements: list[dict[str, Any]] = []
+    for idx, item in enumerate(news_items, start=1):
+        if not isinstance(item, Mapping):
+            continue
+        heading = str(item.get("heading") or "").strip()
+        if not heading:
+            continue
+        summary = str(item.get("summary") or heading).strip()
+        raw_pub = item.get("published_time")
+        item_pub = pub_utc
+        if isinstance(raw_pub, (int, float)) and not isinstance(raw_pub, bool):
+            scale = 1000.0 if raw_pub > 1e11 else 1.0
+            item_pub = datetime.fromtimestamp(float(raw_pub) / scale, tz=UTC)
+        elif isinstance(raw_pub, str) and raw_pub.strip():
+            item_pub = _to_utc(raw_pub.strip(), field_name="published_time")
+        ev_digest = market_digest(("upstox-news.v1", issuer, heading, item_pub.isoformat()))[:16]
+        announcements.append({
+            "venue": venue_norm,
+            "issuer_id": issuer,
+            "evidence_id": f"upstox-news-{issuer.lower()}-{ev_digest}",
+            "title": heading,
+            "body": summary,
+            "category": "Upstox Instrument News",
+            "published_at": item_pub,
+            "received_at": rec_utc,
+            "observation_date": item_pub.astimezone(_IST).date(),
+        })
+
+    xbrl_financials: list[dict[str, Any]] = []
+    if key_ratios:
+        facts: dict[str, Decimal] = {}
+        peer_notes: list[str] = []
+        for item in key_ratios:
+            if not isinstance(item, Mapping) or not item.get("name"):
+                continue
+            metric = _slug_identifier(str(item["name"]), field_name="ratio_name")
+            if item.get("company_value") is not None:
+                facts[metric] = _to_decimal(item["company_value"], field_name=metric)
+                if item.get("sector_value") is not None:
+                    sec_val = _to_decimal(item["sector_value"], field_name=f"{metric}.sector")
+                    peer_notes.append(f"{item['name']}: company {_format_decimal(facts[metric])} vs sector {_format_decimal(sec_val)}")
+        if facts:
+            xbrl_financials.append({
+                "venue": venue_norm,
+                "issuer_id": issuer,
+                "evidence_id": f"upstox-ratios-{issuer.lower()}-{period.isoformat()}",
+                "period_end": period,
+                "unit": "ratio",
+                "facts": facts,
+                "notes": "; ".join(peer_notes) if peer_notes else None,
+                "published_at": pub_utc,
+                "received_at": rec_utc,
+            })
+
+    shareholding_disclosures: list[dict[str, Any]] = []
+    if share_holdings:
+        pct_map: dict[str, Decimal] = {}
+        for item in share_holdings:
+            if not isinstance(item, Mapping):
+                continue
+            cat = str(item.get("category") or "").strip().lower()
+            hist = item.get("history")
+            latest_val = None
+            if isinstance(hist, list) and hist:
+                first = hist[0]
+                latest_val = first.get("value") if isinstance(first, Mapping) else first
+            if latest_val is None:
+                continue
+            dec_val = _to_decimal(latest_val, field_name="shareholding_pct")
+            if "promoter" in cat:
+                pct_map["promoter_pct"] = dec_val
+            elif "fii" in cat or "fpi" in cat:
+                pct_map["fii_pct"] = dec_val
+            elif "dii" in cat:
+                pct_map["dii_pct"] = dec_val
+            elif "public" in cat:
+                pct_map["public_pct"] = dec_val
+        if pct_map:
+            shareholding_disclosures.append({
+                "venue": venue_norm,
+                "issuer_id": issuer,
+                "evidence_id": f"upstox-sh-{issuer.lower()}-{period.isoformat()}",
+                "period": period,
+                "party": "Quarterly Shareholding Summary",
+                "side": "quarterly_snapshot",
+                "quantity": 0,
+                **pct_map,
+                "published_at": pub_utc,
+                "received_at": rec_utc,
+            })
+
+    participant_flows: list[dict[str, Any]] = []
+    for participant_label, rows in (("FII", fii_rows), ("DII", dii_rows)):
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            raw_day = row.get("date") or row.get("trade_date") or row.get("_date")
+            if raw_day is not None:
+                obs_day = _to_date(str(raw_day), field_name="flow_date")
+            elif isinstance(row.get("time_stamp"), (int, float)):
+                obs_day = datetime.fromtimestamp(float(row["time_stamp"]) / 1000.0, tz=_IST).date()
+            else:
+                obs_day = period
+            buy_amt = _to_decimal(row.get("buy_amount", 0), field_name="buy_amount")
+            sell_amt = _to_decimal(row.get("sell_amount", 0), field_name="sell_amount")
+            seg_raw = str(row.get("segment") or "NSE_EQ|CASH")
+            seg_slug = _slug_identifier(seg_raw.lower().replace("|", "-"), field_name="segment")
+            participant_flows.append({
+                "participant": participant_label,
+                "segment": seg_slug,
+                "observation_date": obs_day,
+                "status": "provisional",
+                "gross_buy_crore": buy_amt,
+                "gross_sell_crore": sell_amt,
+                "net_flow_crore": buy_amt - sell_amt,
+                "source": "Upstox Market API",
+                "published_at": pub_utc,
+                "received_at": rec_utc,
+            })
+
+    return {
+        "corporate_announcements": announcements,
+        "xbrl_financials": xbrl_financials,
+        "shareholding_disclosures": shareholding_disclosures,
+        "participant_flows": participant_flows,
+    }
+
+
+def collect_wired_indian_evidence(
+    *,
+    source_policy: SourcePolicy,
+    bse_announcements: Sequence[Mapping[str, Any]] = (),
+    upstox_bundle: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    macro_releases: Sequence[Mapping[str, Any]] = (),
+    received_at: datetime | None = None,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> tuple[IngestedDocument, ...]:
+    """Assemble normalized BSE, Upstox company/flow, and RBI/FBIL macro inputs into IngestedDocuments."""
+    docs: list[IngestedDocument] = []
+    exch = ExchangeDisclosureCollector(source_policy, clock=clock)
+    bundle = upstox_bundle or {}
+
+    all_ann = [*bse_announcements, *bundle.get("corporate_announcements", ())]
+    if all_ann:
+        docs.extend(exch.collect_corporate_announcements(all_ann, received_at=received_at))
+    if bundle.get("xbrl_financials"):
+        docs.extend(exch.collect_xbrl_financials(bundle["xbrl_financials"], received_at=received_at))
+    if bundle.get("shareholding_disclosures"):
+        docs.extend(exch.collect_shareholding_disclosures(bundle["shareholding_disclosures"], received_at=received_at))
+    if bundle.get("participant_flows"):
+        part = ParticipantFlowCollector(source_policy, clock=clock)
+        docs.extend(part.collect_flows(bundle["participant_flows"], received_at=received_at))
+    if macro_releases:
+        mac = MacroReleaseCollector(source_policy, clock=clock)
+        docs.extend(mac.collect_releases(macro_releases, received_at=received_at).documents)
+    return tuple(docs)
+

@@ -198,3 +198,117 @@ def read_window(conn: psycopg.Connection, scope: ReplayScope, cutoff: datetime) 
     selected = replace(selected, quarantined=tuple(item.payload for item in rejected
                                                   if isinstance(item.payload, EvidenceRevision)))
     return JournalWindow(scope, cutoff, tuple(history), tuple(observations), selected, tuple(rejected))
+
+
+def select_eligible_event(
+    conn: psycopg.Connection, scope: ReplayScope, cutoff: datetime, event_id: str, content_hash: str,
+) -> MarketEvent | None:
+    """Resolve eligibility of one stored delivery without deserializing unrelated streams in large scopes."""
+    if cutoff.utcoffset() is None:
+        raise ValidationError("A timezone-aware market cutoff is required.")
+    cutoff_utc = cutoff.astimezone(UTC)
+    target_row = conn.execute("""
+        SELECT source_id, source_event_id, available_from, envelope
+        FROM research_v1.market_events
+        WHERE event_id=%(event_id)s AND content_hash=%(content_hash)s
+          AND experiment_id=%(experiment_id)s AND book_id=%(book_id)s
+          AND replay_id=%(replay_id)s AND calendar_version=%(calendar_version)s
+    """, {**scope.model_dump(), "event_id": event_id, "content_hash": content_hash}).fetchone()
+    if target_row is None or target_row[2] >= cutoff_utc:
+        return None
+
+    target = MarketEvent.model_validate_json(market_json(target_row[3]))
+    if target.event_id(scope) != event_id or target.content_hash != content_hash:
+        raise IdempotencyConflictError("Stored event differs from its scoped identity.")
+
+    if isinstance(target.payload, Observation):
+        rows = conn.execute("""
+            SELECT event_id, content_hash, envelope FROM research_v1.market_events
+            WHERE experiment_id=%(experiment_id)s AND book_id=%(book_id)s
+              AND replay_id=%(replay_id)s AND calendar_version=%(calendar_version)s
+              AND source_id=%(src)s AND source_event_id=%(sev)s
+              AND available_from < %(cutoff)s
+            ORDER BY source_id, source_event_id, revision, content_hash
+        """, {**scope.model_dump(), "src": target_row[0], "sev": target_row[1], "cutoff": cutoff_utc}).fetchall()
+    else:
+        ev_rev: EvidenceRevision = target.payload
+        is_news = ev_rev.data.family == "news"
+        issuer = ev_rev.data.issuer
+        news_union = """
+                UNION
+                SELECT source_id, source_event_id
+                FROM research_v1.market_events
+                WHERE experiment_id=%(experiment_id)s AND book_id=%(book_id)s
+                  AND replay_id=%(replay_id)s AND calendar_version=%(calendar_version)s
+                  AND envelope#>>'{payload,data,family}' = 'news'
+                  AND envelope#>>'{payload,data,issuer}' = %(issuer)s
+                  AND available_from < %(cutoff)s
+        """ if is_news else ""
+        rows = conn.execute(f"""
+            WITH related_streams AS (
+                SELECT source_id, source_event_id
+                FROM research_v1.market_events
+                WHERE experiment_id=%(experiment_id)s AND book_id=%(book_id)s
+                  AND replay_id=%(replay_id)s AND calendar_version=%(calendar_version)s
+                  AND source_id=%(src)s AND source_event_id=%(sev)s
+                  AND available_from < %(cutoff)s
+                UNION
+                SELECT source_id, source_event_id
+                FROM research_v1.market_events
+                WHERE experiment_id=%(experiment_id)s AND book_id=%(book_id)s
+                  AND replay_id=%(replay_id)s AND calendar_version=%(calendar_version)s
+                  AND (envelope->'payload'->>'origin_id') = %(origin_id)s
+                  AND available_from < %(cutoff)s
+                {news_union}
+            )
+            SELECT m.event_id, m.content_hash, m.envelope
+            FROM research_v1.market_events m
+            JOIN related_streams r
+              ON m.source_id = r.source_id AND m.source_event_id = r.source_event_id
+            WHERE m.experiment_id=%(experiment_id)s AND m.book_id=%(book_id)s
+              AND m.replay_id=%(replay_id)s AND m.calendar_version=%(calendar_version)s
+              AND m.available_from < %(cutoff)s
+            ORDER BY m.source_id, m.source_event_id, m.revision, m.content_hash
+        """, {
+            **scope.model_dump(),
+            "src": target_row[0],
+            "sev": target_row[1],
+            "origin_id": ev_rev.origin_id,
+            "issuer": issuer,
+            "cutoff": cutoff_utc,
+        }).fetchall()
+
+    history: list[MarketEvent] = []
+    streams: dict[tuple[str, str], list[MarketEvent]] = defaultdict(list)
+    for r_eid, r_digest, r_env in rows:
+        ev = MarketEvent.model_validate_json(market_json(r_env))
+        if ev.event_id(scope) != r_eid or ev.content_hash != r_digest or ev.delivery.available_from >= cutoff_utc:
+            raise IdempotencyConflictError("Stored event differs from its scoped identity.")
+        history.append(ev)
+        streams[ev.delivery.source_id, ev.delivery.event_id].append(ev)
+
+    observations: list[Observation] = []
+    evidence: list[EvidenceRevision] = []
+    for versions in streams.values():
+        latest = versions[-1]
+        bad = next((item.delivery.revision for i, item in enumerate(versions, 1)
+                    if item.delivery.revision != i or item.subject != versions[0].subject), None)
+        if bad is not None:
+            continue
+        if isinstance(latest.payload, Observation):
+            action = latest.payload.economics
+            if isinstance(action, CorporateActionRecord) and action.effective_at >= cutoff_utc:
+                continue
+            observations.append(latest.payload)
+        else:
+            evidence.append(latest.payload)
+
+    if isinstance(target.payload, Observation):
+        return target if target.payload in observations else None
+
+    selected = FictionalEvidence(data_class="fictional", records=tuple(evidence)).at(cutoff)
+    for group in selected.reports:
+        if target.payload in group:
+            return next(e for e in history if e.payload == group[0])
+    return None
+

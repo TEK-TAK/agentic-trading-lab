@@ -3,7 +3,6 @@ import { init, use } from 'echarts/core'
 import { PieChart } from 'echarts/charts'
 import { SVGRenderer } from 'echarts/renderers'
 import { Info } from 'lucide-react'
-import { companies, listingCount } from './fixtures'
 
 use([PieChart, SVGRenderer])
 
@@ -37,15 +36,15 @@ function ScreeningChart({ eligible, total }: { eligible: number; total: number }
   )
 }
 
-export default function Coverage({ eligible, total = companies.length, children }: {
-  eligible: number; total?: number; children?: React.ReactNode
+export default function Coverage({ eligible, total, children }: {
+  eligible: number; total: number; children: React.ReactNode
 }) {
   return (
     <div className="cards">
       <section className="card screening">
         <header>
           <h2>Screening results</h2>
-          <p>At the 09:00 IST decision cutoff</p>
+          <p>At the saved decision cutoff</p>
         </header>
         {total === 0 ? <p>No securities in this screen.</p> : <div className="breakdown">
           <ScreeningChart eligible={eligible} total={total} />
@@ -63,23 +62,7 @@ export default function Coverage({ eligible, total = companies.length, children 
         </div>}
         <p className="note"><Info size={17} />Eligible means a security passed the initial checks, not that it was bought.</p>
       </section>
-      {children ?? <section className="card universe">
-        <header>
-          <h2>Sample companies</h2>
-          <p>{listingCount} listings across NSE and BSE</p>
-        </header>
-        <table>
-          <caption className="sr-only">Fictional companies and their exchanges</caption>
-          <thead className="sr-only"><tr><th>Company</th><th>Exchanges</th></tr></thead>
-          <tbody>
-            {companies.map(company =>
-              <tr key={company.name}>
-                <th scope="row">{company.name}</th>
-                <td>{company.venues.map(venue => <span className="venue" key={venue}>{venue}</span>)}</td>
-              </tr>)}
-          </tbody>
-        </table>
-      </section>}
+      {children}
     </div>
   )
 }

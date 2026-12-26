@@ -2,13 +2,13 @@ schema: spec-driven
 skillsScope: project
 
 context: |
-  For new work, follow docs/product-architecture.md and docs/requirements.md. Autonomous (target default) and Assisted (temporary) are interaction modes, not authority to enable providers, schedules or capital. Preserve the default-off development boundary.
-  This is an educational Indian-equity paper-trading lab. Current work uses virtual INR and fictional prices; implemented orders are simulated. Live broker order placement and real capital are outside current scope and require a separate proposal and explicit approval.
-  Treat non-fictional market data as permission-gated. API availability does not establish rights to collect, retain, backtest, train on, display, or send data to a model. Preserve source and permission status, timestamps, and as-of cutoffs; never let future information affect historical decisions.
-  Keep accounting, paper fills, risk limits, and runtime state deterministic and auditable. Language-model outputs and retrieved notes may explain or suggest, but must not directly write ledger entries or change risk limits.
-  PostgreSQL is the operational authority for mutable run and ledger state. SQLite is for isolated tests only. Current vault search is not historical evidence. Only cutoff-filtered, eligible revisions may inform replay.
-  Treat model improvement as reproducible offline evaluation with versioned candidates and explicit promotion. P&L must not automatically rewrite a strategy, reward, risk limit, or active model.
-  Keep secrets out of Git, vault notes, prompts, traces, and metrics. Chat subscriptions do not grant API access or usage budget.
+  For new work, follow docs/product-architecture.md and docs/requirements.md. Autonomous (target default) and Assisted (temporary) are interaction modes; execution progresses through explicit staged modes (`fictional` -> `forward_paper` -> `shadow_live` -> `live_broker`) while preserving a default-off startup boundary until armed.
+  This is an autonomous Indian-equity research and algorithmic trading system. Development and warm-up start on virtual INR (`fictional` / `forward_paper` / `shadow_live`), and graduate to live broker OMS order placement (`live_broker` — M8) only when graduation KPIs, dedicated execution credentials, SEBI static-IP registration, and `< 10 OPS` rate limits are verified.
+  Treat non-fictional market data and execution credentials as permission-gated. Preserve source and permission status, timestamps, and rolling `<= decision_ts` (`now_ist`) point-in-time cutoffs across continuous market hours (`09:15–15:30 IST`) as well as historical replay; never let future information affect historical or live decisions.
+  Keep accounting, fills, broker reconciliation, hard risk limits, and runtime state deterministic and auditable. Language-model outputs and retrieved notes inform proposals and citations, while deterministic risk and OMS adapters enforce capital ceilings, stop-losses, and ledger/order writes.
+  PostgreSQL is the operational authority for mutable run, OMS, and ledger state. SQLite is for isolated tests only. Current vault search is not historical evidence. Only cutoff-filtered, eligible revisions may inform replay or live decisions.
+  Model and strategy self-improvement operates via reproducible walk-forward and shadow-arena evaluation: Challengers that pass objective mathematical promotion gates (`min_settled_trades >= 30`, net-of-cost return > Champion, positive DSR, Brier calibration, drawdown within cap) may auto-promote into `active_champion_bindings` with automatic drift/drawdown rollback, while capital limits and hard risk ceilings remain strictly owner-locked.
+  Keep secrets out of Git, vault notes, prompts, traces, and metrics. Separate read-only research/ingestion tokens from isolated live OMS execution credentials.
 
 rules:
   proposal:

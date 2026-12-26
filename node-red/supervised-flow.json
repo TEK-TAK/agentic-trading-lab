@@ -1,53 +1,206 @@
 [
     {
-        "id": "v2", "type": "tab", "label": "Manual supervised research"
+        "id": "v2", "type": "tab", "label": "01 Mission control",
+        "info": "Session observations and operator commands go to the worker. Only the worker changes mission state. No timer or automatic resume."
     },
     {
-        "id": "read", "z": "v2", "type": "http in", "name": "Committed status only",
-        "method": "get", "url": "/market/v2/status", "x": 130, "y": 80, "wires": [["allow"]]
+        "id": "research", "type": "tab", "label": "02 Research and replay",
+        "info": "Source inventory, acquisition preview, event research and run controls. A preview does not ingest data."
     },
     {
-        "id": "replay", "z": "v2", "type": "http in", "name": "Saved replay status",
-        "method": "get", "url": "/market/v2/replay", "x": 130, "y": 30, "wires": [["allow"]]
+        "id": "portfolio", "type": "tab", "label": "03 Portfolio",
+        "info": "Dashboard reads are separate from the operator-only paper book advance."
     },
     {
-        "id": "investor-runs", "z": "v2", "type": "http in", "name": "Fictional book selector",
-        "method": "get", "url": "/market/v2/investor/runs", "x": 140, "y": 240, "wires": [["investor"]]
+        "id": "transport", "type": "tab", "label": "04 Private API and recovery",
+        "info": "One fixed destination. Preserve status codes, never replay a failed command automatically. Inspect the saved mission before retrying."
     },
     {
-        "id": "investor-summary", "z": "v2", "type": "http in", "name": "Saved investor summary",
-        "method": "get", "url": "/market/v2/investor/summary", "x": 140, "y": 300, "wires": [["investor"]]
+        "id": "mission-notes", "type": "comment", "z": "v2",
+        "name": "Inspect the current generation before sending a session observation or control",
+        "x": 340, "y": 40, "wires": []
     },
     {
-        "id": "investor", "z": "v2", "type": "function", "name": "Fixed viewer GETs only",
+        "id": "missions-get", "z": "v2", "type": "http in", "name": "Read mission state",
+        "method": "get", "url": "/market/v2/missions", "x": 180, "y": 100, "wires": [["mission-out"]]
+    },
+    {
+        "id": "mission-post", "z": "v2", "type": "http in", "name": "Mission command",
+        "method": "post", "url": "/market/v2/missions", "x": 170, "y": 160, "wires": [["mission-action"]]
+    },
+    {
+        "id": "mission-action", "z": "v2", "type": "switch", "name": "Refresh session?",
+        "property": "payload.action", "propertyType": "msg", "checkall": "false",
+        "rules": [{"t": "eq", "v": "refresh_session", "vt": "str"}, {"t": "else"}],
+        "outputs": 2, "x": 400, "y": 160, "wires": [["research-trigger"], ["mission-out"]]
+    },
+    {
+        "id": "research-trigger", "z": "v2", "type": "function", "name": "Check research trigger scope",
+        "func": "const body = msg.payload;\nconst keys = ['action', 'mission_id', 'expected_generation'];\nif (Object.keys(body).some(k => !keys.includes(k)) || typeof body.mission_id !== 'string' || !Number.isSafeInteger(body.expected_generation) || body.expected_generation < 0) {\n    msg.statusCode = 422;\n    msg.headers = {'content-type':'application/json', 'cache-control':'no-store', 'x-market-flow':msg._msgid};\n    msg.payload = {detail:'Session refresh requires only mission_id and expected_generation'};\n    return [null, msg];\n}\nreturn [msg, null];",
+        "outputs": 2, "x": 680, "y": 120, "wires": [["mission-out"], ["invalid-trigger"]]
+    },
+    {
+        "id": "invalid-trigger", "z": "v2", "type": "http response", "name": "Reject override",
+        "x": 960, "y": 160, "wires": []
+    },
+    {
+        "id": "missions-assisted", "z": "v2", "type": "http in", "name": "Assisted mission focus",
+        "method": "post", "url": "/market/v2/missions/assisted", "x": 180, "y": 220, "wires": [["mission-out"]]
+    },
+    {
+        "id": "leads-get", "z": "v2", "type": "http in", "name": "Read human leads",
+        "method": "get", "url": "/market/v2/leads", "x": 180, "y": 280, "wires": [["mission-out"]]
+    },
+    {
+        "id": "leads-post", "z": "v2", "type": "http in", "name": "Submit lead or explanation",
+        "method": "post", "url": "/market/v2/leads", "x": 170, "y": 340, "wires": [["mission-out"]]
+    },
+    {
+        "id": "mission-out", "z": "v2", "type": "link out", "name": "Mission API",
+        "mode": "link", "links": ["commands-in"], "x": 905, "y": 280, "wires": []
+    },
+    {
+        "id": "mission-return", "z": "v2", "type": "link in", "name": "Mission API result",
+        "links": ["mission-result"], "x": 85, "y": 460, "wires": [["phase"]]
+    },
+    {
+        "id": "phase", "z": "v2", "type": "function", "name": "Last mission response",
+        "func": "if (msg.statusCode !== 200) {\n    node.status({fill:'red', shape:'ring', text:'HTTP ' + msg.statusCode});\n    return msg;\n}\nlet state;\ntry {\n    state = JSON.parse(msg.payload);\n} catch (error) {\n    node.status({fill:'red', shape:'ring', text:'Invalid mission response'});\n    msg.statusCode = 502;\n    msg.payload = {detail:'Invalid mission response'};\n    return msg;\n}\nconst receipt = state?.current_work_id && Array.isArray(state.receipts) && state.receipts.find(r => r?.work_id === state.current_work_id);\nmsg.researchStatus = state?.research || receipt?.status;\nif (!state?.research && receipt?.status === 'completed' && receipt.detail?.stage === 'morning_screen' && Array.isArray(receipt.detail.shortlist)) msg.shortlistCount = receipt.detail.shortlist.length;\nconst phases = ['prepare_research', 'monitor_market', 'review_session', 'standby', 'await_fresh_session', 'protective_halt'];\nconst lifecycle = state?.lifecycle_state;\nconst label = phases.includes(state?.next_action) ? state.next_action : lifecycle;\nif (!['armed', 'paused', 'unarmed', 'stopped'].includes(lifecycle)) {\n    node.status({fill:'red', shape:'ring', text:'No single mission state'});\n} else {\n    const waiting = lifecycle !== 'armed' || label === 'await_fresh_session' || label === 'standby';\n    node.status({fill:waiting ? 'yellow' : 'blue', shape:waiting ? 'ring' : 'dot', text:label});\n}\nreturn msg;",
+        "outputs": 1, "x": 270, "y": 460, "wires": [["research-state"]]
+    },
+    {
+        "id": "research-state", "z": "v2", "type": "function", "name": "Morning shortlist and research",
+        "func": "if (msg.statusCode !== 200) {\n    node.status({fill:'red', shape:'ring', text:'HTTP ' + msg.statusCode});\n    return msg;\n}\nconst result = msg.researchStatus;\nif (Number.isInteger(msg.shortlistCount)) node.status({fill:'blue',shape:'dot',text:'Shortlisted: ' + msg.shortlistCount});\nelse if (result === 'completed') node.status({fill:'green',shape:'dot',text:'Research complete'});\nelse if (result === 'unavailable') node.status({fill:'red',shape:'ring',text:'Research blocked'});\nelse if (['screening','await_evidence_cutoff','no_candidates','reserved','pending_reconciliation','budget_exhausted','outside_forecast_window','already_requested'].includes(result)) node.status({fill:'yellow',shape:'ring',text:result});\nelse node.status({});\nreturn msg;",
+        "outputs": 1, "x": 570, "y": 460, "wires": [["mission-reply"]]
+    },
+    {
+        "id": "mission-reply", "z": "v2", "type": "http response", "name": "Mission reply",
+        "x": 840, "y": 460, "wires": []
+    },
+    {
+        "id": "read", "z": "research", "type": "http in", "name": "Read committed status",
+        "method": "get", "url": "/market/v2/status", "x": 170, "y": 60, "wires": [["research-out"]]
+    },
+    {
+        "id": "sources", "z": "research", "type": "http in", "name": "Registered source inventory",
+        "method": "get", "url": "/market/v2/sources", "x": 160, "y": 120, "wires": [["research-out"]]
+    },
+    {
+        "id": "collections-preview", "z": "research", "type": "http in", "name": "Acquisition preview",
+        "method": "post", "url": "/market/v2/collections/preview", "x": 170, "y": 180, "wires": [["research-out"]]
+    },
+    {
+        "id": "replay", "z": "research", "type": "http in", "name": "Read replay status",
+        "method": "get", "url": "/market/v2/replay", "x": 170, "y": 240, "wires": [["research-out"]]
+    },
+    {
+        "id": "replay-post", "z": "research", "type": "http in", "name": "Control replay",
+        "method": "post", "url": "/market/v2/replay", "x": 180, "y": 300, "wires": [["research-out"]]
+    },
+    {
+        "id": "event-research-get", "z": "research", "type": "http in", "name": "Read event research status",
+        "method": "get", "url": "/market/v2/event-research", "x": 160, "y": 360, "wires": [["research-out"]]
+    },
+    {
+        "id": "event-post", "z": "research", "type": "http in", "name": "Start event research",
+        "method": "post", "url": "/market/v2/event-research", "x": 170, "y": 420, "wires": [["research-out"]]
+    },
+    {
+        "id": "research-out", "z": "research", "type": "link out", "name": "Research API",
+        "mode": "link", "links": ["commands-in"], "x": 435, "y": 240, "wires": []
+    },
+    {
+        "id": "write", "z": "research", "type": "http in", "name": "Start run",
+        "method": "post", "url": "/market/v2/start", "x": 610, "y": 60, "wires": [["runs-out"]]
+    },
+    {
+        "id": "control", "z": "research", "type": "http in", "name": "Control run",
+        "method": "post", "url": "/market/v2/control", "x": 610, "y": 120, "wires": [["runs-out"]]
+    },
+    {
+        "id": "pause", "z": "research", "type": "http in", "name": "Pause run",
+        "method": "post", "url": "/market/v2/pause", "x": 610, "y": 180, "wires": [["runs-out"]]
+    },
+    {
+        "id": "resume", "z": "research", "type": "http in", "name": "Resume run",
+        "method": "post", "url": "/market/v2/resume", "x": 610, "y": 240, "wires": [["runs-out"]]
+    },
+    {
+        "id": "cancel", "z": "research", "type": "http in", "name": "Cancel run",
+        "method": "post", "url": "/market/v2/cancel", "x": 610, "y": 300, "wires": [["runs-out"]]
+    },
+    {
+        "id": "tracking-retry", "z": "research", "type": "http in", "name": "Retry tracking export",
+        "method": "post", "url": "/market/v2/tracking-retry", "x": 580, "y": 360, "wires": [["runs-out"]]
+    },
+    {
+        "id": "runs-out", "z": "research", "type": "link out", "name": "Run controls API",
+        "mode": "link", "links": ["commands-in"], "x": 865, "y": 210, "wires": []
+    },
+    {
+        "id": "investor-runs", "z": "portfolio", "type": "http in", "name": "Fictional book selector",
+        "method": "get", "url": "/market/v2/investor/runs", "x": 170, "y": 80, "wires": [["viewer-out"]]
+    },
+    {
+        "id": "investor-summary", "z": "portfolio", "type": "http in", "name": "Saved investor summary",
+        "method": "get", "url": "/market/v2/investor/summary", "x": 170, "y": 160, "wires": [["viewer-out"]]
+    },
+    {
+        "id": "viewer-out", "z": "portfolio", "type": "link out", "name": "Read-only API",
+        "mode": "link", "links": ["viewer-in"], "x": 455, "y": 120, "wires": []
+    },
+    {
+        "id": "advance", "z": "portfolio", "type": "http in", "name": "Operator paper advance",
+        "method": "post", "url": "/market/v2/advance", "x": 170, "y": 260, "wires": [["advance-out"]]
+    },
+    {
+        "id": "advance-out", "z": "portfolio", "type": "link out", "name": "Operator API",
+        "mode": "link", "links": ["commands-in"], "x": 455, "y": 260, "wires": []
+    },
+    {
+        "id": "viewer-in", "z": "transport", "type": "link in", "name": "Dashboard reads",
+        "links": ["viewer-out"], "x": 65, "y": 180, "wires": [["investor"]]
+    },
+    {
+        "id": "investor", "z": "transport", "type": "function", "name": "Fixed viewer GETs only",
         "func": "const req = msg.req;\nconst runs = req.path === '/market/v2/investor/runs';\nconst keys = runs ? ['experiment_id','book_id'] : ['experiment_id','book_id','run_id','as_of'];\nif (req.method !== 'GET' || (!runs && req.path !== '/market/v2/investor/summary') || Object.keys(req.query).length !== keys.length || keys.some(k => typeof req.query[k] !== 'string')) {\n    msg.statusCode = 422;\n    msg.payload = {detail:'Invalid dashboard selection'};\n    return [null, msg];\n}\nmsg.method = 'GET';\nmsg.url = 'http://api:8000/market/v2/investor/' + (runs ? 'runs' : 'summary') + '?' + keys.map(k => k + '=' + encodeURIComponent(req.query[k])).join('&');\nmsg.headers = {};\nif (req.headers.authorization) msg.headers.authorization = req.headers.authorization;\nmsg.followRedirects = false;\ndelete msg.payload;\nreturn [msg, null];",
-        "outputs": 2, "x": 390, "y": 270, "wires": [["relay"], ["finish"]]
+        "outputs": 2, "x": 240, "y": 180, "wires": [["relay"], ["finish"]]
     },
     {
-        "id": "write", "z": "v2", "type": "http in", "name": "Manual command",
-        "method": "post", "url": "/market/v2/:action", "x": 130, "y": 150, "wires": [["allow"]]
+        "id": "commands-in", "z": "transport", "type": "link in", "name": "Scoped API requests",
+        "links": ["mission-out", "research-out", "runs-out", "advance-out"], "x": 65, "y": 80, "wires": [["allow"]]
     },
     {
-        "id": "allow", "z": "v2", "type": "function", "name": "Fixed destination and allowlist",
-        "func": "const req = msg.req;\nconst get = req.method === 'GET';\nconst action = get ? (req.path === '/market/v2/replay' ? 'replay' : 'status') : req.params.action;\nconst allowed = ['start', 'advance', 'pause', 'resume', 'cancel', 'tracking-retry', 'replay'];\nif (!get && !allowed.includes(action)) {\n    msg.statusCode = 404;\n    msg.payload = {detail:'Unknown command'};\n    return [null, msg];\n}\nmsg.method = get ? 'GET' : 'POST';\nmsg.url = 'http://api:8000/market/v2/' + action;\nif (get) {\n    const params = [];\n    const keys = action === 'replay' ? ['experiment_id', 'book_id', 'replay_id'] : ['run_id', 'export', 'readiness'];\n    if (action === 'replay' && (Object.keys(req.query).length !== keys.length || keys.some(k => typeof req.query[k] !== 'string'))) {\n        msg.statusCode = 422;\n        msg.payload = {detail:'Invalid replay selection'};\n        return [null, msg];\n    }\n    for (const key of keys) {\n        if (req.query[key] !== undefined) params.push(key + '=' + encodeURIComponent(req.query[key]));\n    }\n    if (params.length) msg.url += '?' + params.join('&');\n    delete msg.payload;\n}\nmsg.headers = {'content-type':'application/json'};\nif (req.headers.authorization) msg.headers.authorization = req.headers.authorization;\nmsg.followRedirects = false;\nreturn [msg, null];",
-        "outputs": 2, "x": 380, "y": 110, "wires": [["relay"], ["finish"]]
+        "id": "allow", "z": "transport", "type": "function", "name": "Fixed destination and allowlist",
+        "func": "const req = msg.req;\nconst get = req.method === 'GET';\nconst allowed = get ? ['replay', 'event-research', 'sources', 'status', 'missions', 'leads'] : ['start', 'advance', 'control', 'pause', 'resume', 'cancel', 'tracking-retry', 'replay', 'event-research', 'collections/preview', 'missions', 'missions/assisted', 'leads'];\nconst action = allowed.find(name => req.path === '/market/v2/' + name);\nif (!action || (!get && req.method !== 'POST')) {\n    msg.statusCode = 404;\n    msg.payload = {detail:'Unknown command'};\n    return [null, msg];\n}\nmsg.method = get ? 'GET' : 'POST';\nmsg.url = 'http://api:8000/market/v2/' + action;\nif (get) {\n    const params = [];\n    if (action === 'sources') {\n        if (Object.keys(req.query).length !== 0) {\n            msg.statusCode = 422;\n            msg.payload = {detail:'Source inventory takes no parameters'};\n            return [null, msg];\n        }\n    } else if (action === 'missions' || action === 'leads') {\n        const keys = ['mission_id'];\n        if (Object.keys(req.query).some(k => !keys.includes(k) || typeof req.query[k] !== 'string')) {\n            msg.statusCode = 422;\n            msg.payload = {detail:'Invalid mission query'};\n            return [null, msg];\n        }\n        if (req.query.mission_id !== undefined) params.push('mission_id=' + encodeURIComponent(req.query.mission_id));\n    } else if (action === 'replay' || action === 'event-research') {\n        const keys = action === 'replay' ? ['experiment_id', 'book_id', 'replay_id'] : ['experiment_id', 'book_id', 'run_id'];\n        if (Object.keys(req.query).length !== keys.length || keys.some(k => typeof req.query[k] !== 'string')) {\n            msg.statusCode = 422;\n            msg.payload = {detail:'Invalid selection'};\n            return [null, msg];\n        }\n        for (const key of keys) params.push(key + '=' + encodeURIComponent(req.query[key]));\n    } else {\n        const keys = ['run_id', 'export', 'readiness'];\n        if (Object.keys(req.query).some(k => !keys.includes(k) || typeof req.query[k] !== 'string')) {\n            msg.statusCode = 422;\n            msg.payload = {detail:'Invalid status parameters'};\n            return [null, msg];\n        }\n        for (const key of keys) {\n            if (req.query[key] !== undefined) params.push(key + '=' + encodeURIComponent(req.query[key]));\n        }\n    }\n    if (params.length) msg.url += '?' + params.join('&');\n    delete msg.payload;\n} else if (Object.keys(req.query).length !== 0) {\n    msg.statusCode = 422;\n    msg.payload = {detail:'Unexpected query parameters'};\n    return [null, msg];\n}\nmsg.headers = {'content-type':'application/json'};\nif (req.headers.authorization) msg.headers.authorization = req.headers.authorization;\nmsg.followRedirects = false;\nreturn [msg, null];",
+        "outputs": 2, "x": 240, "y": 80, "wires": [["relay"], ["finish"]]
     },
     {
-        "id": "relay", "z": "v2", "type": "http request", "name": "Private API",
+        "id": "relay", "z": "transport", "type": "http request", "name": "Private API",
         "method": "use", "url": "", "ret": "txt", "senderr": false,
-        "x": 630, "y": 80, "wires": [["finish"]]
+        "x": 510, "y": 60, "wires": [["finish"]]
     },
     {
-        "id": "failed", "z": "v2", "type": "catch", "scope": ["allow", "investor", "relay"],
-        "name": "Transport failure", "x": 610, "y": 190, "wires": [["finish"]]
+        "id": "failed", "z": "transport", "type": "catch", "scope": ["allow", "investor", "relay"],
+        "name": "Transport failure", "x": 500, "y": 250, "wires": [["finish"]]
     },
     {
-        "id": "finish", "z": "v2", "type": "function", "name": "Keep API response status",
+        "id": "finish", "z": "transport", "type": "function", "name": "Keep API response status",
         "func": "if (msg.error || !Number.isInteger(msg.statusCode)) {\n    msg.statusCode = 502;\n    msg.payload = {detail:'Private API unavailable'};\n}\nconst retry = msg.statusCode === 503 && msg.headers?.['retry-after'] === '1';\nmsg.headers = {'content-type':'application/json', 'x-market-flow':msg._msgid, 'cache-control':'no-store'};\nif (retry) msg.headers['retry-after'] = '1';\nreturn msg;",
-        "x": 850, "y": 110, "wires": [["response"]]
+        "x": 760, "y": 140, "wires": [["route-result"]]
     },
     {
-        "id": "response", "z": "v2", "type": "http response", "name": "Reply",
-        "x": 1070, "y": 110, "wires": []
+        "id": "route-result", "z": "transport", "type": "switch", "name": "Mission state?",
+        "property": "req.path", "propertyType": "msg", "checkall": "false",
+        "rules": [{"t": "eq", "v": "/market/v2/missions", "vt": "str"}, {"t": "else"}],
+        "outputs": 2, "x": 1000, "y": 140, "wires": [["mission-result"], ["response"]]
+    },
+    {
+        "id": "mission-result", "z": "transport", "type": "link out", "name": "Show mission state",
+        "mode": "link", "links": ["mission-return"], "x": 1185, "y": 80, "wires": []
+    },
+    {
+        "id": "response", "z": "transport", "type": "http response", "name": "Reply",
+        "x": 1190, "y": 200, "wires": []
     }
 ]

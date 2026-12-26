@@ -7,13 +7,18 @@ Only a new, pre-funded intent can add a security; unused quantity expires.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
+from typing import TYPE_CHECKING
 
 from .fictional_market import CALENDAR
 from .market import NOTIONAL_INR, SINGLE_NAME_LIMIT, Decision, Ranking
 from .simulator import Opening, ReconciliationError, ValidationError, _q2, _validate_opening
+
+if TYPE_CHECKING:
+    from .exposure_graph import DatedExposureGraph
 
 
 INITIAL_CASH = Decimal(100_000)
@@ -21,6 +26,12 @@ NOTIONAL = Decimal(NOTIONAL_INR)
 CASH_BUFFER = Decimal(1_000)
 ISSUER_CAP = Decimal(15_000)
 SECTOR_CAP = Decimal(25_000)
+FACTOR_CAP = Decimal(18_000)
+DEFAULT_FACTOR_CAPS: dict[str, Decimal] = {
+    "oil": FACTOR_CAP,
+    "usdinr": FACTOR_CAP,
+    "rates": FACTOR_CAP,
+}
 DAILY_LOSS = Decimal(2_000)
 DRAWDOWN = Decimal(3_000)
 MAX_IMPACT = Decimal("0.002")
@@ -226,11 +237,33 @@ def _risk(cash: Decimal, positions: list[Position], start: Decimal | None, peak:
     return Risk(equity, peak, max(start - equity, Decimal(0)) if start is not None else None, peak - equity)
 
 
-def _cap(exposure: list[tuple[str, str, Decimal]], issuer: str, sector: str, amount: Decimal) -> str | None:
-    if amount + sum(value for name, _, value in exposure if name == issuer) > ISSUER_CAP:
+def _cap(
+    exposure: list[tuple[str, str, str, Decimal]],
+    code: str,
+    issuer: str,
+    sector: str,
+    amount: Decimal,
+    *,
+    exposure_graph: DatedExposureGraph | None = None,
+    factor_caps: Mapping[str, Decimal] | None = None,
+) -> str | None:
+    if amount + sum(value for _, iss_name, _, value in exposure if iss_name == issuer) > ISSUER_CAP:
         return "Issuer cap"
-    if amount + sum(value for _, name, value in exposure if name == sector) > SECTOR_CAP:
+    if amount + sum(value for _, _, sec_name, value in exposure if sec_name == sector) > SECTOR_CAP:
         return "Sector cap"
+    if exposure_graph is not None:
+        caps = factor_caps if factor_caps is not None else DEFAULT_FACTOR_CAPS
+        for factor_name, limit_inr in caps.items():
+            cand_sens = Decimal(str(round(exposure_graph.factor_sensitivity(factor_name, code), 6)))
+            if cand_sens == 0:
+                continue
+            same_dir_existing = Decimal(0)
+            for held_code, _, _, held_val in exposure:
+                held_sens = Decimal(str(round(exposure_graph.factor_sensitivity(factor_name, held_code), 6)))
+                if held_sens * cand_sens > 0:
+                    same_dir_existing += abs(held_sens) * held_val
+            if abs(cand_sens) * amount + same_dir_existing > limit_inr:
+                return f"Joint factor cap ({factor_name})"
     return None
 
 
@@ -245,14 +278,23 @@ def _qualifies(row: Ranking, decision: Decision) -> bool:
 
 
 def _plan(
-    day: str, balance: Balance, positions: list[Position], decision: Decision | None, blocks: list[str],
+    day: str,
+    balance: Balance,
+    positions: list[Position],
+    decision: Decision | None,
+    blocks: list[str],
+    *,
+    exposure_graph: DatedExposureGraph | None = None,
+    factor_caps: Mapping[str, Decimal] | None = None,
 ) -> tuple[list[Review], list[Reservation], list[str]]:
     ranked = []
     if decision and not blocks:
         ranked = sorted((r for r in decision.ranked if _qualifies(r, decision)),
                         key=lambda r: (r.rank, r.candidate.security.code))
     qualified = {r.candidate.security.code: r.action for r in ranked}
-    reviews, reservations, messages, exposure = [], [], [], []
+    reviews, reservations, messages = [], [], []
+    exposure: list[tuple[str, str, str, Decimal]] = []
+    # Mandatory exit review executes first and remains completely independent of entry/factor caps.
     for p in positions:
         action = qualified.get(p.code)
         if action == "CONSIDER":
@@ -270,8 +312,8 @@ def _plan(
             blocks.append(f"{p.code}: unresolved sell schedule")
         reviews.append(Review(p.code, p.venue, verdict, quantity, reason, schedule))
         messages.append(f"{p.code}: {verdict}")
-        if p.mark is not None:
-            exposure.append((p.issuer, p.sector, (p.shares - quantity) * p.mark))
+        if p.mark is not None and (p.shares - quantity) > 0:
+            exposure.append((p.code, p.issuer, p.sector, (p.shares - quantity) * p.mark))
 
     available = balance.available
     held = {p.code for p in positions}
@@ -285,7 +327,10 @@ def _plan(
             messages.append(f"{security.code}: unresolved buy schedule")
             continue
         reserve = NOTIONAL + max(Decimal(security.cost_inr), _assess(schedule, NOTIONAL).total)
-        reason = _cap(exposure, security.issuer, security.industry, NOTIONAL)
+        reason = _cap(
+            exposure, security.code, security.issuer, security.industry, NOTIONAL,
+            exposure_graph=exposure_graph, factor_caps=factor_caps,
+        )
         if reserve > available:
             reason = "Insufficient settled cash including fees and buffer"
         if reason:
@@ -293,7 +338,7 @@ def _plan(
             continue
         reservations.append(Reservation(security.code, venue, security.issuer, security.industry,
                                         row.rank, NOTIONAL, reserve, schedule))
-        exposure.append((security.issuer, security.industry, NOTIONAL))
+        exposure.append((security.code, security.issuer, security.industry, NOTIONAL))
         available -= reserve
         held.add(security.code)
         messages.append(f"{security.code}: reserved")
@@ -318,6 +363,9 @@ def _fill(
 def _open(
     plan: dict, cutoff: datetime, at: datetime, balance: Balance, positions: list[Position],
     quotes: dict[tuple[str, str], Opening],
+    *,
+    exposure_graph: DatedExposureGraph | None = None,
+    factor_caps: Mapping[str, Decimal] | None = None,
 ) -> tuple[Balance, list[Position], list[Fill], list[str], Risk]:
     def observed(key: tuple[str, str]) -> Opening | None:
         quote = quotes.get(key)
@@ -364,7 +412,9 @@ def _open(
     risk = _risk(balance.cash, survivors, start, peak)
     if risk.blocks:
         return balance, survivors, fills, messages, risk
-    exposure = [(p.issuer, p.sector, p.shares * p.mark) for p in survivors if p.mark is not None]
+    exposure: list[tuple[str, str, str, Decimal]] = [
+        (p.code, p.issuer, p.sector, p.shares * p.mark) for p in survivors if p.mark is not None
+    ]
     for intent in plan["reservations"]:
         code, venue = intent["code"], intent["venue"]
         quote = observed((code, venue))
@@ -384,7 +434,10 @@ def _open(
                      quantity, price, quote.price)
         cost = fill.turnover + fill.charges
         issuer, sector = intent["issuer"], intent["sector"]
-        reason = _cap(exposure, issuer, sector, fill.turnover)
+        reason = _cap(
+            exposure, code, issuer, sector, fill.turnover,
+            exposure_graph=exposure_graph, factor_caps=factor_caps,
+        )
         if cost > min(Decimal(intent["reserved_inr"]), balance.available):
             reason = "Insufficient reserved or settled cash"
         if reason:
@@ -398,7 +451,7 @@ def _open(
         risk = projected
         balance = balance.apply(fill)
         survivors.append(bought)
-        exposure.append((issuer, sector, fill.turnover))
+        exposure.append((code, issuer, sector, fill.turnover))
         fills.append(fill)
         if quantity < wanted:
             messages.append(f"{code}: {wanted - quantity} unfilled")
@@ -408,6 +461,8 @@ def _open(
 def multi_step(
     *, step: int, at: datetime, previous: dict | None, decision: Decision | None,
     blocked_reason: str | None, quotes: dict[tuple[str, str], Opening],
+    exposure_graph: DatedExposureGraph | None = None,
+    factor_caps: Mapping[str, Decimal] | None = None,
 ) -> dict:
     """Freeze at even steps, then reveal only eligible quotes against that saved plan."""
     if (type(step) is not int or not 0 <= step <= 7 or (step == 0) != (previous is None) or at.utcoffset() is None
@@ -442,13 +497,19 @@ def multi_step(
             blocks.append("Exit only; end of the fictional calendar")
         elif blocked_reason or not decision:
             blocks.append(blocked_reason or "No entry decision")
-        reviews, reservations, messages = _plan(day, balance, positions, decision, blocks)
+        reviews, reservations, messages = _plan(
+            day, balance, positions, decision, blocks,
+            exposure_graph=exposure_graph, factor_caps=factor_caps,
+        )
     else:
         if not previous or at.date() != cutoff.date() or at <= cutoff or step == 7 and previous["reservations"]:
             raise ValidationError("The opening must follow its cutoff on the same day.")
         next_session = previous["next_session"]
         start, before = balance, positions
-        balance, positions, fills, messages, risk = _open(previous, cutoff, at, balance, positions, quotes)
+        balance, positions, fills, messages, risk = _open(
+            previous, cutoff, at, balance, positions, quotes,
+            exposure_graph=exposure_graph, factor_caps=factor_caps,
+        )
         _reconcile(start, before, balance, positions, fills)
         blocks = [*previous["blocks"], *risk.blocks]
         messages.extend(f"{f.code}: {f.action}" for f in fills)

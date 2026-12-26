@@ -31,7 +31,7 @@ software; neither is required during a market session.
 
 **Implemented:** the [D1 offline worker](../DEPLOYMENT.md#verify-d1) has
 Compose packaging, a PostgreSQL/pgvector ledger and dated fictional retrieval.
-Its [host exercise](../README.md#check-the-existing-python-worker) uses SQLite
+Its [host exercise](../LAB-GUIDE.md#check-the-existing-python-worker) uses SQLite
 only for testing. Current vault search is not a dated historical index.
 **Still to prove:** recovery on the target host, reproducible market replay,
 trained forecasts, unattended operation, forward simulation and model promotion.
@@ -544,6 +544,45 @@ only. Suggestions contain a family and a label, not a URL, credentials,
 approval or an enable switch. They cannot change the source list, grant
 rights, dispatch a request or count toward coverage.
 
+#### Unified eight-group source registry (`readiness.py` — `DAT-001`)
+
+`SOURCE_REGISTRY` and `SOURCE_GROUPS` in
+[`readiness.py`](../src/agentic_trading_lab/readiness.py) map all eight
+market, company, participant, and macro groups across four families to frozen
+`SourceRegistryEntry` records:
+
+| Group (`group`) | Family (`family`) | Candidate `source_id` entries (`adapter_state="candidate"`) | Enabled local fixtures (`adapter_state="enabled_fixture"`) |
+| --- | --- | --- | --- |
+| `prices` | `market` | `angel-one`, `upstox-analytics` | `upstox-shaped-v1`, `generic-v1` |
+| `listing_lifecycle` | `market` | `upstox-analytics`, `nse-listing-directory`, `bse-scrip-master` | `upstox-shaped-v1`, `generic-v1` |
+| `financials` | `company` | `nse-xbrl-financials`, `bse-xbrl-financials` | _(none in acquisition preview)_ |
+| `announcements_news` | `company` | `bse-corporate-announcements`, `nse-corporate-announcements`, `licensed-news-wire` | `fixture-exchange`, `fixture-wire`, `fixture-daily`, `fixture-report` |
+| `ownership` | `company` | `nse-shareholding-pattern`, `bse-shareholding-pattern` | `fixture-exchange` |
+| `flows` | `participants` | `nsdl-fpi-flows`, `exchange-provisional-flows` | `fixture-flows` |
+| `domestic_macro` | `macro` | `rbi-dbie`, `fbil-reference-rates`, `mospi-macro-releases` | `fixture-statistics` |
+| `global_macro` | `macro` | `fed-board-h10-h15`, `us-eia-petroleum` | `fixture-statistics` |
+
+Each `SourceRegistryEntry` is an immutable (`frozen=True`, `extra="forbid"`)
+contract declaring:
+- `source_id`, `label`, `family`, `groups`, `adapter_state` (`candidate` vs.
+  `enabled_fixture`), `adapter_version`, and `data_class` (`historical` vs.
+  `fictional`).
+- `access_method` (`authenticated_rest_post`, `authenticated_rest_get`,
+  `public_https_json_csv`, `public_https_xbrl`, `licensed_feed_unconfigured`,
+  or `local_fixture_json`), `cadence`, and optional `expected_cadence_seconds`.
+- `rights` (`permitted_uses`, `prohibited_uses` always including `live_orders`,
+  `permitted_destinations`, `requires_authorization`, `summary`) and mirrored
+  top-level `permitted_uses`. Candidate sources carry `permitted_uses=()` in
+  the static registry until an owner grant is recorded in
+  `research_v1.source_authorizations`, and never pre-authorize `external_model`
+  destinations.
+- `retention`, upstream `dependencies`, and non-empty `unknowns` explicitly
+  documenting unverified coverage, licensing, or operational gaps.
+
+Querying `source_inventory()` or `GET /market/v2/sources` returns all eight
+typed group descriptors alongside matched local `readiness_observations`
+continuity with **zero** outbound network probes and **zero** database writes.
+
 #### Fictional event journal
 
 The [journal](../src/agentic_trading_lab/event_journal.py) accepts manually
@@ -582,6 +621,18 @@ is visible. The `snapshot_id` hashes the scope, cutoff and ordered visible
 history. Later availability cannot change the morning snapshot. A fresh
 query is not a saved decision: use a separate replay ID for backfilled
 scenarios and retain the original inputs for any saved assessment.
+
+#### Connected research: fictional issuer disclosure
+
+`disclosure-research.v1` uses a fictional Baywing passenger growth filing
+on 17 December 2026. The 09:00 IST assessment cites the 08:45 guidance
+(+8%). The 09:00 update (+5%) first qualifies at 09:01. The 11:30
+correction (-3%) contradicts the previous guidance at 11:31. Each window
+links the selected journal revision and content hash to a separate advisory.
+The morning specialist packet stays frozen. Later windows apply a fixed
+sign rule to this registered format, not a new AI reading. The interpretation
+concerns company guidance, not sector performance or a share-price forecast.
+Disputed revisions block publication; retries reuse the saved assessment.
 
 #### Connected research: fictional oil comparison
 
@@ -642,7 +693,184 @@ writing the journal first: the delivery and eligible work commit together.
   Continue with another manual page only for unfinished work. A callback
   interrupted **before** commit may run again; its report can commit only once.
 
+#### Broker-neutral historical candles (DAT-001 / DAT-002)
+
+Use [HistoricalCandleCollector](../src/agentic_trading_lab/historical_market.py)
+for an individual historical candle range. Select the broker explicitly for
+each source. The transport is injected; the collector neither logs in nor
+selects an alternate account on failure. Example Python call with an already
+validated instrument mapping and a test transport:
+
+```python
+from agentic_trading_lab.historical_market import HistoricalCandleCollector
+
+collector = HistoricalCandleCollector(
+    policy, broker="angel-one", send=send, check_grant=check_grant, evidence=evidence,
+)
+bars = collector.fetch_candles(
+    symbol_token, code=code, venue="NSE", isin=isin, interval="5m",
+    start_date="2026-02-01", end_date="2026-02-28",
+)
+```
+
+`send(method, path, body)` returns the decoded broker envelope, not a response
+object. It must be bound to that provider's approved origin, authentication,
+timeouts and rate limits. `check_grant()` must raise on missing or revoked
+rights for the exact source and request. Both adapters use the same OHLCV
+checks, IST session bounds, UTC timestamps and Parquet bar fields. An empty
+response is not evidence of complete coverage.
+
+| Broker | Instrument and request | Independent evidence key |
+| --- | --- | --- |
+| `upstox` | `NSE_EQ\|<ISIN>` or `BSE_EQ\|<ISIN>`; V3 GET with inclusive dates | Original V3 instrument key, unchanged |
+| `angel-one` | Numeric `symboltoken` plus NSE or BSE; SmartAPI historical POST with local `fromdate` and `todate` | `<venue>:<ISIN>:<symboltoken>` |
+
+For each raw candle use `market_evidence_key("candle:" + interval, key, row,
+broker=broker)` with the corresponding key above. Never infer publication
+or receipt from bar time, treat an interval open as an official daily open,
+or reuse a different provider's grant. Angel One requires a separate
+`angel-one` source policy. Verify token-to-ISIN mappings for the venue and
+date independently; SmartAPI candle arrays do not establish identity.
+The adapter uses a conservative local 30-day window and supports `1m`,
+`3m`, `5m`, `10m`, `15m`, `30m`, `60m`/`1h` and `1d` request shapes.
+
+**Verification boundary:** The [official Angel One SDK](https://github.com/angel-one/smartapi-python/blob/main/SmartApi/smartConnect.py)
+defines `POST /rest/secure/angelbroking/historical/v1/getCandleData` on
+`https://apiconnect.angelone.in`. Its [example](https://github.com/angel-one/smartapi-python#usage)
+shows an app API key and an authenticated session; the API key alone is
+not a session. Keep all credentials outside the repository, input JSON and
+logs. No Angel login, live transport, streaming or orders are enabled here.
+Only fictional responses have been exercised. Confirm entitlements, storage
+and simulation rights, actual intervals, limits, timestamps and volume units
+before a separate authorized integration. The existing `ingest-market bars`
+command still builds a complete Upstox batch (including instrument metadata,
+corporate actions and opening captures); it rejects `angel-one` policies or
+non-Upstox `broker` values rather than silently substituting Upstox.
+
+#### Explicit candle source selection, dated token/ISIN mapping, and switch overlap (`DAT-001` / `DAT-003` — Task 2.5)
+
+For historical candle collection across Angel One SmartAPI (`angel-one` first)
+and Upstox V3 (`upstox-analytics` alternative), use `CandleSourceSelection`,
+`DatedInstrumentBinding`, `InstrumentMappingBook`, `collect_selected_candles()`,
+and `reconcile_provider_switch()` in
+[`historical_market.py`](../src/agentic_trading_lab/historical_market.py):
+
+| Capability / Boundary | `angel-one` (`broker="angel-one"`) | `upstox-analytics` (`broker="upstox"`) |
+| --- | --- | --- |
+| Registered `source_id` | Must equal `angel-one` (`SOURCE_REGISTRY`) | Must equal `upstox-analytics` (`SOURCE_REGISTRY`) |
+| Dated identity binding | `DatedInstrumentBinding` maps `(venue, numeric symboltoken, [valid_from, valid_until))` to `ISIN`, `volume_unit="shares"`, `price_basis="raw_unadjusted"`, and verified `corporate_actions_status` | `DatedInstrumentBinding` maps `(venue, '<VENUE>_EQ\|<ISIN>', [valid_from, valid_until))` to `ISIN`, `volume_unit="shares"`, `price_basis="raw_unadjusted"`, and verified `corporate_actions_status` |
+| Supported operations | Historical cash-equity OHLCV candles (`1m`, `3m`, `5m`, `10m`, `15m`, `30m`, `60m`/`1h`, `1d`) with mid-window token rotation and verified split factors | Historical cash-equity OHLCV candles via `collect_selected_candles()` **plus** full Parquet batch assembly (`instruments`, `corporate_actions`, `openings`, `bars`) via `UpstoxAnalyticsCollector` / `ingest-market bars` |
+| Unsupported operations (fail closed) | Full `ingest-market bars` batch assembly (no SmartAPI instrument/ISIN master, split endpoint, or official-open quote endpoint wired), WebSocket streaming, live login, automatic failover, and any order/GTT endpoint | WebSocket streaming, automatic failover to/from Angel One, unverified non-split corporate actions, and any order/portfolio mutation scope |
+
+- **Ambiguity & missing-data rejection:** `InstrumentMappingBook` rejects
+  overlapping ISIN bindings, overlapping `symboltoken` or trading-symbol
+  collisions across ISINs, uncovered trading sessions, and missing corporate
+  action lists (`corporate_actions_status="verified_splits"` with empty actions)
+  before calling transport.
+- **Separate cursors & explicit switch reconciliation:** Each run produces an
+  immutable `CandleCollectionCursor` scoped to `(broker, source_id, batch_id,
+  authorization_id, venue, isin, interval)` and records undelivered sessions in
+  `missing_sessions` rather than synthesizing zero prices. On an explicit
+  operator switch, `reconcile_provider_switch(primary, alternate)` requires a
+  new `source_id`, `batch_id`, and `authorization_id` on the identical `(venue,
+  isin, interval)` (never joining by symbol alone), verifies exact INR OHLCV and
+  `corporate_action_factor` across overlapping sessions (`status="reconciled"`),
+  and quarantines any price/volume/action conflict (`status="quarantined_conflict"`,
+  `admitted=False`) or zero-overlap pair (`status="unverified_no_overlap"`,
+  `admitted=False`).
+
+#### Multi-source permission intersection & snapshot quality reporting (`DAT-003` — Task 2.3)
+
+When combining disclosures, macro releases, participant flows, and market bars
+across independent sources, `intersect_source_policies()` and
+`assemble_multi_source_snapshot()` in
+[`market_snapshot.py`](../src/agentic_trading_lab/market_snapshot.py) together
+with `assemble_ingested_evidence()` in
+[`indian_ingestion.py`](../src/agentic_trading_lab/indian_ingestion.py) enforce:
+
+1. **Strict rights & destination intersection:**
+   - Every constituent source retains its individual `ConstituentSourceGrant`
+     (`source_id`, `batch_id`, `authorization_id`, `revision_digest`,
+     `permitted_uses`, `prohibited_uses`, `permitted_destinations`,
+     `last_receipt_at`, `max_age_seconds`).
+   - Combined `permitted_uses` is the strict intersection of `(permitted_uses -
+     prohibited_uses)` across all constituent sources; combined
+     `prohibited_uses` is their union; combined `permitted_destinations` is the
+     strict intersection of each grant **and** its source policy; and
+     `expires_at` is the earliest constituent expiry. A legacy policy without
+     a destination list does not expand a grant. An explicit empty list or
+     one without `local` blocks assembly. External destinations are exact
+     destination digests, not model names or wildcard permissions.
+   - The screen hash includes the combined permission and revision digest.
+     The frozen manifest retains the allowed destinations and individual
+     source/batch/authorization/revision references. Before sending to either
+     reader tier, the worker checks the requested destination and the current
+     local and destination-specific database grants for every constituent,
+     in addition to the combined screen and passage grants. A later revocation
+     blocks new calls without rewriting the saved snapshot.
+   - Including **even one local-only source** (`permitted_destinations=("local",)`
+     or missing/prohibiting `external_model`) restricts the combined snapshot to
+     local deterministic analysis only and blocks external dispatch to
+     OmniRoute/VIO (`ValidationError` / `ReaderPermissionError`) while pinning
+     every constituent `revision_digest`.
+2. **Staleness, conflict, future & exact-cutoff (`09:00:00 IST`) gates:**
+   - Constituent sources whose `last_receipt_at` age meets or exceeds
+     `max_age_seconds`, conflicting duplicate revisions, future receipts
+     (`> at`), or declared holidays overlapping trading sessions fail closed.
+   - Records with `available_from == cutoff` (for example `09:00:00 IST` sharp)
+     or `available_from > cutoff` are strictly excluded from the window, keeping
+     the latest pre-cutoff revision active.
+3. **Structured quality reporting (`SnapshotQualityReport` / `MultiSourceIngestionReport`):**
+   - Distinguishes `holiday_non_sessions` (exchange holidays and non-session
+     weekdays, never misclassified as missing-price failures),
+     `delayed_deliveries` and `max_delivery_delay_seconds` (`available_from >
+     published_at`), `superseded_corrections`, `exact_cutoff_excluded`,
+     `future_excluded`, `prices_available`, and `trade_screening_blocked`
+     (admitting pre-cutoff disclosures on unpriced `research_only` snapshots
+     while blocking trade screening).
+
+To support another provider, implement `CandleAdapter` with a distinct
+version, source validation, range mapping and envelope parsing. Register it
+in `_CANDLE_ADAPTERS` and test matching economics, distinct provenance,
+denial and retry behavior in [test_indian_ingestion.py](../tests/test_indian_ingestion.py).
+
 #### Upstox request contracts and offline verification
+
+**One-session diagnostic (not a trade or an authentication certificate).**
+In a worker built from this checkout, preview the exact request without a
+database connection, token read or network call:
+
+```sh
+agentic-lab ingest-market upstox-check --venue NSE --isin "$ISIN" \
+  --session "$SESSION" --batch-id "$BATCH" --authorization-id "$AUTH_ID"
+```
+
+Add `--report-html <new-local-path.html>` to save a standalone read-only
+diagnostic alongside the JSON output. Preview reports say `not_tested`. A
+successful delivery report contains metadata only, not prices or proof of
+authentication. Errors go to stderr; use a fresh path for each attempt.
+Keep the report outside Git. This does not update the investor dashboard.
+
+Use `NSE` or `BSE`, a separately verified equity ISIN and a past IST session
+(`YYYY-MM-DD`). The preview prints `delivery: not_tested` and a request digest.
+Only in a separately authorized environment, the owner must independently
+approve the `upstox-analytics` authorization and exact request digest for the
+batch (`paper`, `local`) in an isolated research database. Set
+`RESEARCH_INGEST_URL` to its Unix socket connection and `UPSTOX_TOKEN_FILE`
+to the individual read-only Analytics Token mount. An explicit `--token-path`
+takes precedence for both this command and `bars`. Never supply the token value
+in command arguments or stdin.
+
+Adding `--confirm-fetch` requests exactly one daily candle from the pinned
+Upstox origin. The worker checks grants before token access and again before
+reporting. Success reports `delivery: validated`, timestamps, venue, ISIN,
+batch and a payload evidence key, **not prices or credentials**. An endpoint
+may answer without validating a bearer token; this does not prove token
+identity, trading eligibility or an official opening. HTTP denial, rate limit,
+redirect, malformed or missing data, duplicate bars, incorrect session and
+invalid OHLCV stop the command with exit 2. No fallback, AI call, storage or
+dashboard publication occurs. Full Parquet ingestion still requires independent
+timing, identity and opening evidence as described below.
 
 Checked against public developer documentation on 20 December 2026.
 **All four routes remain unverified against the provider.** The tests use
@@ -754,10 +982,10 @@ receipt times so repeated imports identify the same revisions.
 | Store evidence, notices or releases, or compute in-process test vectors | `paper` / `local` | Each normalized `IngestedDocument.revision_digest()` including its scope, timestamps and actual passages; also required after CSV parsing |
 | Send passages via HTTP (`--embed-from-env`) | `external_model` / `HttpEmbeddingAdapter.destination` **in addition to** local rights | The same digest for **each** document, bound to `market_digest((base_url, model_id, vector_version, dimensions))` |
 
-HTTP always needs its own `EMBEDDING_API_BASE` (without credentials, query
-or fragment), `EMBEDDING_MODEL`, `EMBEDDING_VECTOR_VERSION` and dedicated
-`EMBEDDING_API_KEY_FILE` or `EMBEDDING_API_KEY`. The base is trimmed of
-trailing slashes; dimensions default to 1024. Changing endpoint, model,
+HTTP embeddings require the [runtime OmniRoute configuration](../DEPLOYMENT.md#supervised-test-project-opt-in-not-an-upgrade),
+including a matching `OMNIROUTE_EMBEDDING_MODEL`, dedicated read-only
+`EMBEDDING_API_KEY_FILE` and `EMBEDDING_VECTOR_VERSION`. Inline credentials
+are rejected; dimensions default to 1024. Changing endpoint, model,
 version or dimensions changes the destination. Use a new vector version for
 a changed space. No reader credentials, local-mode label or model flag can
 substitute for approval. Local paper rights do not grant training, external
@@ -1224,7 +1452,7 @@ and `R2P_MIGRATION_TEST=1` for the private API, rollback and control races.
 
 #### Reviewing a fictional trial
 
-Use [the offline commands](../README.md#offline-paper-evaluation) and
+Use [the offline commands](../LAB-GUIDE.md#offline-paper-evaluation) and
 [the preregistered fixture](../fixtures/research-to-paper/evaluation-plan.json).
 The owner supplies an isolated trial connection with read access to its
 research and book records and permission to append registrations,
@@ -1476,6 +1704,26 @@ in-memory simulation (`operational_book_writes = 0`):
    fictional path is short and engineering-only, `decision` remains
    `inconclusive_retain_fixed_selector` with `promoted = false`.
 
+#### Virtual paper runtime: allocation feedback
+
+Unlike the disposable benchmark, the [paper runtime](../src/agentic_trading_lab/virtual_market_runtime.py)
+uses its own notional sizes. With PostgreSQL configured, the simulator stores
+the entry arm and five decision features in `oms_orders.payload.linucb_v1`
+in the same insert as the buy fill. Partial exits accumulate simulated net
+proceeds. Full closure (including stop/target exits) queues one reward.
+After the paper T+1 cash roll, `update_settled` credits the entry arm with
+net INR divided by 100. The arena records the same outcome in basis points
+relative to entry cost including fees. Nightly runs do not rescore past reports.
+
+On restart the worker rebuilds open trades, pending rewards and learned
+parameters from the scoped fill history, starting with a fresh model. The
+replay cutoff uses the latest scheduled pre-open in IST, excluding weekends
+and configured holidays. A rejected update remains pending for retry.
+`linucb_pending_rewards` and `linucb_updates` include recovered outcomes.
+Legacy buys without context and positions with overlapping entries remain
+in the portfolio but are logged and excluded from learning. Without a
+checkpoint database, feedback remains process-local.
+
 #### Gymnasium paper-simulator environment (`gym-paper-env.v1`)
 
 [gym_paper_env.py](../src/agentic_trading_lab/gym_paper_env.py) wraps the
@@ -1693,3 +1941,69 @@ testing and require new evidence for the next candidate. Switch only between
 runs. On a policy breach, pause new entries, preserve existing positions and
 reconcile; revert to the previous validated version only if inputs are sound.
 Learning may change a model, **never** its own limits or the paper-only boundary.
+
+### Two-way Obsidian Secondary Brain (`obsidian_bridge.py` — `MEM-001`, `RES-001`)
+
+`obsidian_bridge.py` connects an explicit local vault directory across two
+strictly separated folders without turning Markdown into a mutable database or
+polluting pre-cutoff primary evidence:
+
+1. **Read-only human notes (`vault/human-notes/*.md` -> `research_v1.human_leads`):**
+   `ingest_human_vault_notes()` reads only explicitly selected `.md` filenames
+   inside `vault/human-notes/`, rejects path traversal (`..`, `/`, `\`) and
+   symlinks, leaves source files byte-identical, and records attributed entries
+   in `research_v1.human_leads` (`origin='obsidian_vault'`,
+   `trust_level='unverified_lead'`). Re-running on unchanged files reuses the
+   saved SHA-256 digest without duplicating rows, and human notes never enter
+   `research_v1.evidence_documents`.
+2. **Derived agent exports (`vault/agent-knowledge/{events,companies,lessons}/*.md`):**
+   `export_assessment_briefs()` verifies the canonical `AdvisoryAssessment`
+   digest before rendering YAML provenance frontmatter (`derived_export: true`,
+   `primary_evidence: false`, `assessment_id`, `cutoff_ist`, `policy_status`)
+   and Obsidian `[[WikiLinks]]`. `export_approved_lesson()` exports only
+   `r2p_review`-approved, non-revoked lessons (`review_revocations` checked) and
+   rejects draft, demonstration, or rolled-back lessons. Exported files under
+   `vault/agent-knowledge/` are never read by `ingest_human_vault_notes()`.
+
+### Cross-sector joint factor-exposure caps (`multi_position.py` — `RISK-001`)
+
+Alongside per-issuer (`INR 15,000`), per-sector (`INR 25,000`), settled-cash
+buffer, liquidity impact, daily-loss, and drawdown gates, `multi_step()` in
+[`multi_position.py`](../src/agentic_trading_lab/multi_position.py) enforces
+independent cross-sector factor-exposure caps (`DEFAULT_FACTOR_CAPS`:
+`oil`, `usdinr`, `rates` at `INR 18,000` weighted directional exposure, or
+caller-supplied `factor_caps`) via `DatedExposureGraph.factor_sensitivity()`:
+
+- **Cross-sector aggregation:** Same-direction sensitivity (`|sensitivity| *
+  notional_inr`) is summed across all surviving holdings and reservations
+  regardless of sector label (for example `"Passenger airlines"` and `"Air
+  cargo"` sharing negative crude-oil or USD/INR lease exposure). Breaching a
+  factor cap vetoes new `BUY` reservations and opening executions with
+  `Joint factor cap (<factor>)`.
+- **Independent mandatory exit continuity:** Held-position exit and reduction
+  reviews (`EXIT` / `REDUCE`) always execute prior to and independently of
+  entry reservations and factor-cap vetoes so risk-reducing exits are never
+  blocked.
+
+### Settled counterfactual learning & RL/bandit simulator parity (`error_drift.py`, `gym_paper_env.py`, `contextual_bandit.py` — `LRN-001`, `LRN-002`)
+
+- **Idempotent settled counterfactual scoring (`evaluate_settled_counterfactuals`):**
+  Scores `executed`, `rejected`, and `deferred` candidates net of simulated
+  round-trip costs strictly once per settled `(session, code)` (`settled_at <
+  as_of`) without creating portfolio or ledger fills (`ledger_fills_created =
+  0`, `activates_change = False`). Recurring net-after-cost misses and linked
+  `human_leads` persist deduplicated `DraftHypothesis` proposals with 95%
+  session-bootstrap uncertainty intervals and unseen post-window evaluation
+  starts enforced by `validate_unseen_draft_trial()`.
+- **RL & contextual bandit parity (`validate_disjoint_rl_splits`, `validate_bandit_episode_parity`):**
+  `build_fictional_rl_episode()` assigns pairwise disjoint session dates and
+  distinct candidate price paths per variant (`validate_disjoint_rl_splits()`
+  rejects overlapping dates or duplicate paths). `PaperTradingGymEnv` executes
+  mandatory `due_exit_codes` strictly before partial reductions (`action == 4`)
+  or buys, and masks/vetoes buy actions whenever any held position has `mark is
+  None`. `build_fictional_bandit_episode()` and `simulate_disposable_policy()`
+  enforce single-instant parity between `step[i].next_open_marks` and
+  `step[i+1].open_quotes` at the identical `t+1` `09:16 IST` instant.
+
+
+

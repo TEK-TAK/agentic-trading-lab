@@ -16,7 +16,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from agentic_trading_lab.api import create_app
-from agentic_trading_lab.connected_market import ExperimentLog, create_market_app
+from agentic_trading_lab.connected_market import ExperimentLog, create_fixture_market_app as create_market_app
 from agentic_trading_lab.event_journal import MarketEvent, ReplayScope, append_event, read_window
 from agentic_trading_lab.event_queue import EventQueue, WorkSpec
 from agentic_trading_lab.event_replay import ReplayControl, ReplayKey, ReplayStep, change_replay, replay_status, step_replay
@@ -123,6 +123,13 @@ class ResearchMigrationTests(unittest.TestCase):
                 "0015_drift_reports_and_drafts.sql",
                 "0016_verified_human_reviews.sql",
                 "0017_connected_event_research.sql",
+                "0018_research_only_scopes.sql",
+                "0019_collection_producers.sql",
+                "0020_missions_and_leads.sql",
+                "0021_positive_reviewer_governance.sql",
+                "0022_market_events_lookup_idx.sql",
+                "0023_virtual_trading_and_discovery.sql",
+                "0024_shadow_and_skill_intelligence.sql",
             ],
         )
         self.assertEqual(migrate_research_database(self.dsn), [])
@@ -139,14 +146,91 @@ class ResearchMigrationTests(unittest.TestCase):
         self.assertEqual(memory.reopen(reviewed_id, "next"), prior_review)
         self.assertEqual(replay_status(self.dsn, legacy_replay_key), legacy_replay)
 
+    def test_research_scope_cannot_create_financial_state(self):
+        migrate_research_database(self.dsn)
+        with psycopg.connect(self.dsn) as conn:
+            conn.execute(Path("src/agentic_trading_lab/migrations/0001_ledger.sql").read_text())
+
+            def financial_state():
+                tables = ("books", "book_classes", "decisions", "reviews", "portfolio_steps",
+                          "positions", "pending_exports", "export_receipts")
+                return [
+                    conn.execute(sql.SQL("SELECT to_jsonb(t) FROM {} t ORDER BY 1").format(table)).fetchall()
+                    for table in [sql.Identifier("research_v1", name) for name in tables]
+                    + [sql.Identifier("public", "ledger_events")]
+                ]
+
+            def register(scope, purpose, policy="v1"):
+                request = dict(version="r2p.v1", experiment_id="demo", book_id=scope,
+                               run_id=scope, policy_version=policy)
+                conn.execute("""
+                    INSERT INTO research_v1.runs
+                        (experiment_id, book_id, run_id, policy_version, request_hash, request, run_purpose)
+                    VALUES ('demo',%s,%s,%s,repeat('a',64),%s,%s)
+                """, (scope, scope, policy, Jsonb(request), purpose))
+                frozen = dict(version="r2p.v1", request=request, screen_id="b" * 64,
+                              snapshot_hash="c" * 64, manifest={"data_class": "fictional"})
+                conn.execute("""
+                    INSERT INTO research_v1.frozen_runs
+                    VALUES ('demo',%s,%s,repeat('b',64),repeat('c',64),repeat('d',64),%s)
+                """, (scope, scope, Jsonb(frozen)))
+
+            decision = """
+                INSERT INTO research_v1.decisions
+                SELECT experiment_id, book_id, run_id, screen_id,
+                       jsonb_build_object('decision_id',screen_id,'paper_only',true,'live_orders_enabled',false)
+                FROM research_v1.frozen_runs WHERE run_id=%s
+            """
+            with self.assertRaises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+                register("missing", "research_only")
+            for scope in ("empty", "populated"):
+                before = financial_state()
+                if scope == "empty":
+                    self.assertFalse(any(before))
+                conn.execute("INSERT INTO research_v1.research_scopes VALUES ('demo',%s,'v1')", (scope,))
+                for purpose, policy in (("paper_book", "v1"), ("research_only", "wrong")):
+                    with self.assertRaises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+                        register(scope, purpose, policy)
+                register(scope, "research_only")
+                with self.assertRaisesRegex(psycopg.errors.CheckViolation, "Research-only"), conn.transaction():
+                    conn.execute(decision, (scope,))
+                with self.assertRaisesRegex(psycopg.errors.CheckViolation, "Research-only"), conn.transaction():
+                    conn.execute("""
+                        INSERT INTO research_v1.portfolio_steps
+                        VALUES ('demo',%s,%s,0,now(),NULL,100,0,'{}')
+                    """, (scope, scope))
+                self.assertEqual(financial_state(), before)
+                if scope == "empty":
+                    conn.execute("INSERT INTO research_v1.books VALUES ('demo','paper','v1','single_exit_first')")
+                    with self.assertRaises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+                        register("paper", "paper_book", "wrong")
+                    register("paper", "paper_book")
+                    self.assertEqual(conn.execute(decision, ("paper",)).rowcount, 1)
+            with self.assertRaises(psycopg.errors.ObjectNotInPrerequisiteState), conn.transaction():
+                conn.execute("DELETE FROM research_v1.research_scopes")
+
+    def test_scope_collision_is_serialized_in_both_directions(self):
+        migrate_research_database(self.dsn)
+        book = "INSERT INTO research_v1.books VALUES ('demo',%s,'v1','single_exit_first')"
+        scope = "INSERT INTO research_v1.research_scopes VALUES ('demo',%s,'v1')"
+        for name, first, second in (("book", book, scope), ("research", scope, book)):
+            with psycopg.connect(self.dsn) as writer, psycopg.connect(self.dsn) as other:
+                writer.execute(first, (name,))
+                other.execute("SET lock_timeout = '200ms'")
+                with self.assertRaises(psycopg.errors.LockNotAvailable), other.transaction():
+                    other.execute(second, (name,))
+                writer.commit()
+                with self.assertRaises(psycopg.errors.UniqueViolation), other.transaction():
+                    other.execute(second, (name,))
+
     def test_drift_missing_history_and_failed_suffix(self):
         applied = migrate_research_database(self.dsn)
-        self.assertEqual(applied[-1], "0017_connected_event_research.sql")
+        self.assertEqual(applied[-1], "0024_shadow_and_skill_intelligence.sql")
         with TemporaryDirectory() as temp:
             root = Path(temp)
             for name in applied:
                 shutil.copy(Path("src/agentic_trading_lab/research_migrations") / name, root)
-            last = root / "0017_connected_event_research.sql"
+            last = root / applied[-1]
             contents = last.read_text()
             last.write_text(contents + "\n-- drift\n")
             with self.assertRaisesRegex(MigrationError, "history differs"):
@@ -195,7 +279,10 @@ class ResearchMigrationTests(unittest.TestCase):
             "0010_event_work.sql", "0011_replay_steps.sql", "0012_exposure_relationships.sql",
             "0013_advisory_findings.sql", "0014_trial_export_receipts.sql",
             "0015_drift_reports_and_drafts.sql", "0016_verified_human_reviews.sql",
-            "0017_connected_event_research.sql",
+            "0017_connected_event_research.sql", "0018_research_only_scopes.sql",
+            "0019_collection_producers.sql", "0020_missions_and_leads.sql",
+            "0021_positive_reviewer_governance.sql", "0022_market_events_lookup_idx.sql",
+            "0023_virtual_trading_and_discovery.sql", "0024_shadow_and_skill_intelligence.sql",
         ])
         with psycopg.connect(self.dsn) as conn:
             for role, can_append in (("r2p_ingest", True), ("r2p_reader", False)):
@@ -369,7 +456,10 @@ class ResearchMigrationTests(unittest.TestCase):
             "0009_market_events.sql", "0010_event_work.sql", "0011_replay_steps.sql",
             "0012_exposure_relationships.sql", "0013_advisory_findings.sql", "0014_trial_export_receipts.sql",
             "0015_drift_reports_and_drafts.sql", "0016_verified_human_reviews.sql",
-            "0017_connected_event_research.sql",
+            "0017_connected_event_research.sql", "0018_research_only_scopes.sql",
+            "0019_collection_producers.sql", "0020_missions_and_leads.sql",
+            "0021_positive_reviewer_governance.sql", "0022_market_events_lookup_idx.sql",
+            "0023_virtual_trading_and_discovery.sql", "0024_shadow_and_skill_intelligence.sql",
         ])
         self.assertEqual(migrate_research_database(self.dsn), [])
         with psycopg.connect(self.dsn) as conn:
@@ -380,7 +470,7 @@ class ResearchMigrationTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             for migration in sorted(Path("src/agentic_trading_lab/research_migrations").glob("00[01][0-9]_*.sql")):
-                if migration.name != "0017_connected_event_research.sql":
+                if migration.name < "0017":
                     shutil.copy(migration, root)
             self.assertEqual(len(migrate_research_database(self.dsn, migration_dir=root)), 16)
 
@@ -394,7 +484,12 @@ class ResearchMigrationTests(unittest.TestCase):
                 "SELECT scope_id, step, receipt::text, decision::text FROM research_v1.replay_steps ORDER BY scope_id, step"
             ).fetchall()
 
-        self.assertEqual(migrate_research_database(self.dsn), ["0017_connected_event_research.sql"])
+        self.assertEqual(migrate_research_database(self.dsn), [
+            "0017_connected_event_research.sql", "0018_research_only_scopes.sql",
+            "0019_collection_producers.sql", "0020_missions_and_leads.sql",
+            "0021_positive_reviewer_governance.sql", "0022_market_events_lookup_idx.sql",
+            "0023_virtual_trading_and_discovery.sql", "0024_shadow_and_skill_intelligence.sql",
+        ])
         self.assertEqual(migrate_research_database(self.dsn), [])
         self.assertEqual(replay_status(self.dsn, replay_key), before_replay)
 
@@ -592,6 +687,12 @@ class ResearchMigrationTests(unittest.TestCase):
                     f"{role_dsn} options='{opts}'", autocommit=True
                 ) as peer_conn:
                     peer_conn.execute(check_sql)
+                    insert_scope = "INSERT INTO research_v1.research_scopes VALUES ('demo','notes','v1')"
+                    if role == "r2p_checkpoint":
+                        peer_conn.execute(insert_scope)
+                    elif role == "r2p_reader":
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                            peer_conn.execute(insert_scope)
 
             connected_req = EventResearchRequest(
                 version="r2p.v1",

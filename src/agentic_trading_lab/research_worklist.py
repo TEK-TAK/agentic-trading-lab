@@ -338,6 +338,7 @@ def build_research_worklist(
 
     candidates_by_code: dict[str, Candidate] = {}
     ranked_by_code = {r.candidate.security.code: r for r in screen.ranked}
+    research_codes = {c.security.code for c in snapshot.research_candidates}
     excluded_by_code = {x.candidate.security.code: x for x in screen.excluded}
     for cand in [r.candidate for r in (*screen.ranked, *screen.excluded)]:
         candidates_by_code[cand.security.code] = cand
@@ -416,7 +417,7 @@ def build_research_worklist(
         if code in held_by_code:
             # Held positions are reviewed in held_risk_review outside the 20-name shortlist cap.
             continue
-        if code in excluded_by_code or cand.chosen_venue is None:
+        if code not in research_codes or cand.chosen_venue is None:
             reasons = excluded_by_code[code].reasons if code in excluded_by_code else ("no eligible venue",)
             exclusions.append(WorklistExclusion(
                 code=code,
@@ -428,7 +429,7 @@ def build_research_worklist(
             ))
             continue
 
-        ranked_entry = ranked_by_code[code]
+        entry = ranked_by_code.get(code) or excluded_by_code[code]
         breakdown, sel_reasons, miss_inputs = _score_candidate(
             code=code,
             config=cfg,
@@ -443,8 +444,8 @@ def build_research_worklist(
             cand,
             breakdown,
             sel_reasons,
-            ranked_entry.reasons,
-            miss_inputs,
+            entry.reasons,
+            miss_inputs + (("prices unavailable",) if code not in ranked_by_code else ()),
         ))
 
     # Stable ranking: descending quantized Decimal score, then ascending stable security ID (`code`).
@@ -675,7 +676,7 @@ def attach_selective_plan(
             source=ResearchSource.from_manifest(manifest, origin_source),
         )
 
-    ranked_codes = {r.candidate.security.code for r in context.screen().ranked}
+    ranked_codes = {c.security.code for c in snapshot.research_candidates}
     draft_selected: list[CompanyResearchPlan] = []
 
     for entry in wl.shortlist:

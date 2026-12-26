@@ -12,14 +12,14 @@ from pydantic import Field
 from .fictional_market import PORTFOLIOS
 from .llm_reader import LiveLLMReader, ReaderPermissionError
 from .market import Policy, market_json
-from .market_snapshot import FictionalMarket, MarketSnapshotPort, preflight, read_snapshot
+from .market_snapshot import MarketSnapshotPort, RunPurpose, preflight, read_snapshot
 from .pre_decision import PlanReview
 from .readiness import scenario_checks
 from .research_context import freeze_research
 from .research_contracts import ControlState, ResearchRunRequest, RunCheckpoint, _Record
 from .research_pool import Database, transaction
 from .simulator import IdempotencyConflictError, ValidationError
-from .specialists import MockReader, ReaderPort
+from .specialists import ReaderPort
 from .supervised_research import ResearchStep, supervise
 
 
@@ -121,11 +121,13 @@ def change_control_in(conn: psycopg.Connection, command: ControlRequest) -> Cont
 class ResearchLog:
     """Compare the last committed sequence on each append, never during reader calls."""
 
-    def __init__(self, dsn: Database, request: ResearchRunRequest):
+    def __init__(self, dsn: Database, request: ResearchRunRequest, *, purpose: RunPurpose = "paper_book"):
         if isinstance(dsn, str) and not dsn.strip():
             raise ValueError("An explicit research checkpoint connection is required.")
         self.dsn = dsn
         self.request = request
+        self.purpose = purpose
+        self.saved_purpose: RunPurpose | None = None
         self.key = request.experiment_id, request.book_id, request.run_id
         self.sequence = -1
         self.saved: ResearchStep | None = None
@@ -146,25 +148,29 @@ class ResearchLog:
     def reserve_in(
         self, conn: psycopg.Connection, *, port: MarketSnapshotPort | None = None,
         allow_historical: bool = False, require_external_model: bool = False,
+        connected: bool = False,
     ) -> bool:
         at = datetime.now(UTC)
         lock_run(conn, self.request.run_id)
         existing = conn.execute(
-            "SELECT request_hash FROM research_v1.runs WHERE run_id=%s", (self.request.run_id,)
+            "SELECT request_hash, run_purpose FROM research_v1.runs WHERE run_id=%s", (self.request.run_id,)
         ).fetchone()
         if existing:
-            if existing[0] != self.request.digest():
+            if existing != (self.request.digest(), self.purpose):
                 raise IdempotencyConflictError("The run ID is bound to a different request.")
             return False
-        source = port.source if port is not None else FictionalMarket(self.request.session).source
+        if port is None:
+            raise ValidationError("An explicit market source is required before reserving research.")
+        source = port.source
         book_policy(self.request.policy_version)
         if self.request.batch_id != source.batch_id or not preflight(
-            source, purpose="paper", at=at,
+            source, purpose="paper", at=at, run_purpose=self.purpose,
             allow_historical=allow_historical,
             require_external_model=require_external_model,
         ).allowed:
             raise ValidationError("An eligible market batch is required.")
-        self._register(conn, at, data_class=source.data_class, authorization_id=source.authorization_id)
+        self._register(conn, at, data_class=source.data_class, authorization_id=source.authorization_id,
+                       connected=connected)
         span = timedelta(minutes=5) if os.getenv("MARKET_READER") == "live_llm" else timedelta(minutes=1)
         requested = RunCheckpoint(
             version=self.request.version, run=self.request, generation=0, stage="requested",
@@ -184,9 +190,9 @@ class ResearchLog:
     def fetch_in(self, conn: psycopg.Connection) -> tuple | None:
         # Portfolio checkpoints also reference this run, but never replace its research context.
         return conn.execute("""
-            SELECT r.request_hash, f.input_hash, c.sequence_no, c.checkpoint, b.book_mode
+            SELECT r.request_hash, f.input_hash, c.sequence_no, c.checkpoint, b.book_mode, r.run_purpose
             FROM research_v1.runs r
-            JOIN research_v1.books b USING (experiment_id, book_id)
+            LEFT JOIN research_v1.books b USING (experiment_id, book_id)
             LEFT JOIN research_v1.frozen_runs f USING (experiment_id, book_id, run_id)
             LEFT JOIN (SELECT * FROM research_v1.run_checkpoints
                        WHERE checkpoint ? 'context' OR stage='requested') c
@@ -197,7 +203,9 @@ class ResearchLog:
     def restore(self, row: tuple | None) -> ResearchStep | None:
         if not row:
             return None
-        if row[0] != self.request.digest() or row[3] is None or row[4] != book_mode(self.request):
+        self.saved_purpose = row[5]
+        if (row[0] != self.request.digest() or row[3] is None
+                or (row[5] == "paper_book" and row[4] != book_mode(self.request))):
             raise IdempotencyConflictError("Changed request or missing original research checkpoint.")
         if row[3]["stage"] == "requested":
             self.requested = RunCheckpoint.model_validate_json(market_json(row[3]))
@@ -211,15 +219,15 @@ class ResearchLog:
         self.sequence, self.saved = row[2], step
         return step
 
-    def _register(
-        self, conn: psycopg.Connection, at: datetime,
-        *, data_class: str = "fictional", authorization_id: str | None = None,
-    ) -> None:
+    def _register_book(self, conn: psycopg.Connection, data_class: str, authorization_id: str | None) -> None:
         request = self.request
-        conn.execute("""
-            INSERT INTO research_v1.books (experiment_id, book_id, policy_version, book_mode)
-            VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING
-        """, (*self.key[:2], request.policy_version, book_mode(request)))
+        try:
+            conn.execute("""
+                INSERT INTO research_v1.books (experiment_id, book_id, policy_version, book_mode)
+                VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING
+            """, (*self.key[:2], request.policy_version, book_mode(request)))
+        except psycopg.errors.UniqueViolation as exc:
+            raise IdempotencyConflictError("Scope already belongs to research.") from exc
         book = conn.execute("""
             SELECT policy_version, book_mode FROM research_v1.books WHERE experiment_id=%s AND book_id=%s
         """, self.key[:2]).fetchone()
@@ -242,10 +250,48 @@ class ResearchLog:
             """, self.key[:2]).fetchone()
             if cls_row is not None and cls_row[0] != "fictional":
                 raise IdempotencyConflictError("Cannot register a fictional run in a historical book.")
+
+    def _register(
+        self, conn: psycopg.Connection, at: datetime, *, data_class: str, authorization_id: str | None,
+        connected: bool = False,
+    ) -> None:
+        request = self.request
+        binding = self.purpose
+        if connected:
+            # Existing holdings are read-only. Migration 0018 reserves their
+            # namespace exclusively for the original book, never a second scope.
+            book = conn.execute("""
+                SELECT b.policy_version, b.book_mode, coalesce(c.data_class, 'fictional')
+                FROM research_v1.books b LEFT JOIN research_v1.book_classes c USING (experiment_id, book_id)
+                WHERE experiment_id=%s AND book_id=%s
+            """, self.key[:2]).fetchone()
+            if book is not None:
+                if book != (request.policy_version, book_mode(request), "fictional"):
+                    raise IdempotencyConflictError("Incompatible connected book.")
+                binding = "paper_book"
+        if binding == "research_only":
+            if data_class not in ("fictional", "historical") or (data_class == "historical") != (authorization_id is not None):
+                raise ValidationError("Research-only runs require matching data_class and authorization_id.")
+            try:
+                conn.execute("""
+                    INSERT INTO research_v1.research_scopes (experiment_id, scope_id, policy_version)
+                    VALUES (%s,%s,%s) ON CONFLICT DO NOTHING
+                """, (*self.key[:2], request.policy_version))
+            except psycopg.errors.UniqueViolation as exc:
+                raise IdempotencyConflictError("Scope already belongs to a paper book.") from exc
+            if conn.execute("""
+                SELECT policy_version FROM research_v1.research_scopes
+                WHERE experiment_id=%s AND scope_id=%s
+            """, self.key[:2]).fetchone() != (request.policy_version,):
+                raise IdempotencyConflictError("The existing research scope has a different policy.")
+        elif not connected:
+            self._register_book(conn, data_class, authorization_id)
         conn.execute("""
-            INSERT INTO research_v1.runs (experiment_id, book_id, run_id, policy_version, request_hash, request)
-            VALUES (%s, %s, %s, %s, %s, %s)
-        """, (*self.key, request.policy_version, request.digest(), Jsonb(request.model_dump(mode="json"))))
+            INSERT INTO research_v1.runs
+                (experiment_id, book_id, run_id, policy_version, request_hash, request, run_purpose)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """, (*self.key, request.policy_version, request.digest(),
+              Jsonb(request.model_dump(mode="json")), binding))
         conn.execute("""
             INSERT INTO research_v1.run_controls (experiment_id, book_id, run_id, generation, state, updated_at)
             VALUES (%s, %s, %s, 0, 'running', %s)
@@ -262,8 +308,9 @@ class ResearchLog:
         previous = self.saved
         if step.context.run.request != self.request or (previous and (
             previous.context != step.context or previous.deadline != step.deadline
+            or (previous.reader_plan is not None and previous.reader_plan != step.reader_plan)
             or previous.rechecks > step.rechecks or not set(previous.packet_ids) <= set(step.packet_ids)
-            or previous.stage == "blocked" or previous.estimates
+            or previous.stage == "blocked" or previous.complete
         )):
             raise IdempotencyConflictError("Research inputs, deadline or prior attempts changed.")
         sequence = self.sequence + 1
@@ -313,24 +360,33 @@ async def research_run(
     vector: tuple[float, ...] | None = (1.0, 0.0, 0.0),
     vector_version: str = "d1-synthetic-v1", at: datetime | None = None,
     vector_model_id: str = "d1-synthetic-v1",
+    purpose: RunPurpose = "paper_book",
 ) -> PlanReview:
-    log = ResearchLog(checkpoint_dsn, request)
+    log = ResearchLog(checkpoint_dsn, request, purpose=purpose)
     step = log.load(reader_dsn)
-    if (require_external_model and not isinstance(reader, LiveLLMReader)
-            and not (step and (step.estimates or step.stage == "blocked"))):
+    if log.saved_purpose is not None and log.saved_purpose != purpose:
+        raise IdempotencyConflictError("Run purpose cannot change.")
+    if step and (step.complete or step.stage == "blocked"):
+        with transaction(reader_dsn, read_only=True) as conn:
+            require_running(conn, request, expected_generation)
+        return step.verdict(research_only=purpose == "research_only")
+    if require_external_model and not isinstance(reader, LiveLLMReader):
         raise ReaderPermissionError("External reader required; no local substitution.")
+    if reader is None:
+        raise ValidationError("An explicit research reader is required; no automatic substitution.")
     if step is None:
+        if port is None:
+            raise ValidationError("An explicit market source is required; no automatic substitution.")
         now_at = at if at is not None else datetime.now(UTC)
         if log.requested:
             with transaction(reader_dsn, read_only=True) as conn:
                 generation = require_running(conn, request, expected_generation)
-        active_port = port if port is not None else FictionalMarket(request.session)
         readiness = ()
         if request.scenario:
             with transaction(reader_dsn, read_only=True) as conn:
                 readiness = scenario_checks(conn, request.scenario, request.cutoff, before_cutoff=True)
         snapshot = read_snapshot(
-            request, active_port, at=now_at,
+            request, port, at=now_at, purpose=purpose,
             policy=book_policy(request.policy_version),
             allow_historical=allow_historical,
             require_external_model=require_external_model,
@@ -348,7 +404,7 @@ async def research_run(
         log.save(step)
     with transaction(reader_dsn, read_only=True) as conn:
         generation = require_running(conn, request, expected_generation)
-    if not step.estimates and step.stage != "blocked" and step.generation != generation:
+    if not step.complete and step.stage != "blocked" and step.generation != generation:
         step = step.model_copy(update={"generation": generation})
 
     def check_active() -> None:
@@ -357,9 +413,9 @@ async def research_run(
 
     if isinstance(reader, LiveLLMReader):
         active_reader = reader.for_run(reader_dsn=reader_dsn)
-    elif reader is not None and hasattr(reader, "for_run"):
+    elif hasattr(reader, "for_run"):
         active_reader = reader.for_run()
     else:
-        active_reader = reader if reader is not None else MockReader()
+        active_reader = reader
     result = await supervise(step, active_reader, log.save, check_active=check_active)
-    return result.verdict()
+    return result.verdict(research_only=purpose == "research_only")

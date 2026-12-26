@@ -508,7 +508,8 @@ class SelectivePauseRestartBookTests(unittest.IsolatedAsyncioTestCase):
             market="BOTH", session="2026-12-17", horizon="next_session",
             batch_id="candidate-market-17", policy_version="fictional-long-only-v1",
         )
-        verdict_17 = await research_run(req_17, reader_dsn=self.dsn, checkpoint_dsn=self.dsn, reader=MockReader())
+        verdict_17 = await research_run(req_17, reader_dsn=self.dsn, checkpoint_dsn=self.dsn,
+                                        port=FictionalMarket(req_17.session), reader=MockReader())
         self.assertEqual(verdict_17.decision.selected, "B")
         advance_book(self.dsn, AdvanceRequest(request=req_17, step=0, generation=0), reader_dsn=self.dsn)
         step1_cp = advance_book(self.dsn, AdvanceRequest(request=req_17, step=1, generation=0), reader_dsn=self.dsn)

@@ -172,6 +172,7 @@ class AdvisoryFindingsTests(unittest.TestCase):
 
         verdict_18 = asyncio.run(research_run(
             req_18, reader_dsn=self.dsn, checkpoint_dsn=self.dsn, reader=UnresolvedChallengeReader(),
+            port=FictionalMarket(req_18.session),
         ))
         self.assertIsNone(verdict_18.decision)
         plan_18 = advance_book(self.dsn, AdvanceRequest(request=req_18, step=2, generation=0), reader_dsn=self.dsn)

@@ -1,0 +1,44 @@
+# Standalone one-shot client for an independently administered TLS gateway.
+services:
+  inference-check:
+    profiles: [inference-check]
+    image: "agentic-trading-lab-worker:${R2P_TAG:?verified worker tag required}"
+    pull_policy: never
+    restart: "no"
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    networks: [runtime]
+    command: ["omniroute-check"]
+    environment:
+      HOME: /tmp
+      MLFLOW_ENABLE_TELEMETRY: "false"
+      LANGSMITH_TRACING: "false"
+      MARKET_READER: live_llm
+      READER_API_BASE: https://omniroute-runtime:20128/v1
+      READER_ROUTE_CLASS: omniroute
+      READER_MODEL: "${READER_MODEL:?fast model required}"
+      READER_DEEP_MODEL: "${READER_DEEP_MODEL:?deep model required}"
+      OMNIROUTE_READER_MODEL: "${OMNIROUTE_READER_MODEL:?independent fast approval required}"
+      OMNIROUTE_DEEP_MODEL: "${OMNIROUTE_DEEP_MODEL:?independent deep approval required}"
+      OMNIROUTE_SHARED_MODEL: "${OMNIROUTE_SHARED_MODEL:-}"
+      READER_API_KEY_FILE: /run/secrets/omniroute_reader
+      OMNIROUTE_PROBE_APPROVED: "no"
+    volumes:
+      - type: bind
+        source: "${OMNIROUTE_READER_FILE:?dedicated gateway reader file required}"
+        target: /run/secrets/omniroute_reader
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${OMNIROUTE_CA_FILE:?trusted gateway CA bundle required}"
+        target: /usr/local/lib/python3.12/site-packages/certifi/cacert.pem
+        read_only: true
+        bind: {create_host_path: false}
+
+networks:
+  runtime:
+    external: true
+    name: "${OMNIROUTE_RUNTIME_NETWORK:?dedicated private runtime network required}"

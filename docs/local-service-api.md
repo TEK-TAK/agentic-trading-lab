@@ -178,6 +178,41 @@ beside an older assessment.
 | `/api/investor/runs` | `/market/v2/investor/runs` | `experiment_id`, `book_id` |
 | `/api/investor/summary` | `/market/v2/investor/summary` | `experiment_id`, `book_id`, `run_id`, `as_of` |
 
+On the private Node-RED supervised relay (`node-red/supervised-flow.json`), only
+the documented V2 routes are forwarded to `http://api:8000`:
+- Viewer/operator GETs: `/market/v2/investor/runs`, `/market/v2/investor/summary`,
+  `/market/v2/sources` (no query parameters), `/market/v2/status`,
+  `/market/v2/missions` and `/market/v2/leads`.
+- Operator-only GETs: `/market/v2/replay` (`experiment_id`, `book_id`, `replay_id`)
+  and `/market/v2/event-research` (`experiment_id`, `book_id`, `run_id`).
+- Operator-only POSTs: `/market/v2/start`, `/market/v2/advance`,
+  `/market/v2/control`, `/market/v2/pause`, `/market/v2/resume`,
+  `/market/v2/cancel`, `/market/v2/tracking-retry`, `/market/v2/replay`,
+  `/market/v2/event-research`, `/market/v2/collections/preview`,
+  `/market/v2/missions`, `/market/v2/missions/assisted` and `/market/v2/leads`.
+Any other route (such as `/review`, `/drift-review`, or `/policy`) returns `404`
+at the relay boundary, and viewer tokens receive `403` on all operator routes.
+Unresolved review outcomes with status `PENDING` map to `pending_next_open`
+rather than `excluded`, while unpriced runs keep `mark`, `equity`, and
+`price_series` null without sample price fallbacks.
+
+The saved Node-RED flow has four tabs with explicit HTTP routes:
+
+- **01 Mission control** receives session ticks, operator controls, Assisted
+  focus and human leads. `Last mission response` shows the last mission
+  phase, lifecycle or HTTP error, not a live heartbeat or execution history.
+  Inspect a specific mission ID to get its current generation and next action.
+- **02 Research and replay** separates source reads and preview from
+  event research, replay and run controls.
+- **03 Portfolio** keeps dashboard reads separate from operator paper advance.
+- **04 Private API and recovery** validates paths and queries, forwards the
+  caller's authorization to the fixed API and returns the result without
+  retrying commands. Invalid JSON on a successful mission response returns
+  `502`. After an interruption, inspect durable state before resubmitting.
+
+The tabs share one transport via link nodes. They do not start timers or
+trigger subsequent work on their own. The deployed editor remains disabled.
+
 The [viewer relay](../src/agentic_trading_lab/investor_relay.py) is a
 separate ASGI factory (`agentic_trading_lab.investor_relay:create_viewer_relay`).
 Use it only on a private loopback dashboard origin, with the same read-only
@@ -192,10 +227,13 @@ books; scope selection is not per-user tenancy.
 For a separately provisioned viewer, mount **only the compiled Vite output**
 read-only at `/opt/market/dashboard` and use the ASGI factory
 `agentic_trading_lab.investor_relay:create_dashboard`. It serves the client
-and both GETs on one origin. Open `/?experiment_id=baseline&book_id=standard#home`
-to opt into saved book reads. Both identifiers are required. Without either
-query key the app shows the bundled fictional examples, with no API calls.
-The standalone Vite fixture preview has no relay. **Refresh** reloads the
+and both GETs on one origin. Both identifiers are required. Without either
+query key the app shows a selection form, with no API calls. Normal reads
+require historical provenance on both responses. The current fixture API
+cannot serve historical data. Only for an explicitly isolated archive, open
+`/?experiment_id=baseline&book_id=standard&archive=fictional#home` to read
+saved fictional records. This flag cannot enable a server or create records.
+The standalone Vite preview has no relay. **Refresh** reloads the
 chosen checkpoint only; a changed selection cancels outstanding reads and
 rejects mismatched or late results. No timer or write is involved.
 
@@ -354,6 +392,25 @@ without blocking the HTTP request, and publishes a shadow advisory without
 creating or advancing a paper book (`POST /market/v2/advance` and ordinary
 `POST /market/v2/start` reject connected run IDs with `409`).
 
+After migration 0018, a new `book_id` on this route names an immutable
+research scope, not a funded book. Use a distinct name for later paper
+trading. If a compatible fictional book already exists, connected research
+can inspect its holdings without registering another book or advancing it.
+The request cannot set execution permissions.
+
+For a permitted fictional batch with known listings but no price history,
+the worker can report dated disclosures and macro evidence. Look for
+`prices unavailable` in the technical findings and `missing` market
+coverage. A completed investigation in this case has no forecast or
+trading decision. Ordinary paper screening still requires prices.
+
+To investigate a [fictional company filing](market-data-and-paper-trading.md#connected-research-fictional-issuer-disclosure)
+instead of oil, use `event_scenario_id: "disclosure-research.v1"` in the
+example below with a fresh `run_id`. Submit windows 0, 1 and 2 in order,
+waiting for `published` before each subsequent window. The investor summary
+shows the issuer, source revision, evidence references and any contradiction.
+`change_pct` is null: there is no oil reference or observed price change.
+
 ```json
 {
   "version": "r2p.v1",
@@ -459,12 +516,89 @@ Missing files return 503; invalid or quarantined data returns 422.
 The preview accepts no URLs, file paths or credentials in the body. It
 does not create collection jobs, write receipts or activate providers.
 
+### Recoverable producer collection (`collect_adapter_window` — `DAT-002`)
+
+For durable producer-to-journal ingestion on an isolated `research_v1` database
+with migration `0019_collection_producers.sql` applied, call
+`collect_adapter_window(dsn, scope, request, ...)` in
+[`acquisition.py`](../src/agentic_trading_lab/acquisition.py) under the
+restricted `r2p_ingest` role:
+
+1. **Pre-cursor storage & queue commit (Phase 1):** Validates eligible pre-cutoff
+   records (`available_from < cutoff`), writes immutable rows in
+   `research_v1.collection_revisions` and `research_v1.market_events`, records a
+   matched receipt in `research_v1.readiness_observations` (`source_ref =
+   event_id`), and enqueues bounded `research_v1.event_work` items via
+   `EventQueue.submit_in()`.
+2. **Monotonic cursor commit last (Phase 2):** Inserts the next append-only
+   `cursor_seq` (`1, 2, ...`) into `research_v1.collection_cursors` (`UNIQUE
+   (scope_id, adapter, adapter_version, cutoff)` and `FOREIGN KEY
+   (last_revision_key) REFERENCES collection_revisions`). If interrupted before
+   Phase 2 commits, retrying the same window reconciles existing rows with zero
+   duplicate revisions, readiness receipts, or work items and advances the
+   cursor once; repeating after Phase 2 returns `status="already_committed"`
+   (`cursor_advanced=False`).
+3. **Conflict quarantine:** If a payload arrives with a different `content_hash`
+   for an already stored `(scope_id, source_id, source_event_id, revision)`, the
+   variant is stored with `quarantined=true` in `collection_revisions`, the
+   original revision is preserved untouched, no new `event_work` item is
+   enqueued, `source_inventory()` marks `latest_storage_matched=false`, and
+   `collection_cursors` does not advance (`status="quarantined_conflict"`).
+
+## Isolated public-source check (2.4)
+
+This one-shot command does not start a schedule, use a broker or AI key, or
+publish to a book, dashboard or vault. Never run it against a working store.
+Only in a separately approved environment, prepare a **new** socket-only
+PostgreSQL cluster named `lab-public-dry-run` with `listen_addresses=''`,
+an empty `lab_public_dry_run` database and a private `/run/public-dry-run`
+socket. As its owner, apply [public-dry-run.sql](../scripts/public-dry-run.sql)
+once with `psql -X -h /run/public-dry-run -d lab_public_dry_run -f scripts/public-dry-run.sql`.
+Configure peer authentication for `lab_public_reader`. Do not use the
+disposable test marker or test authentication in that environment.
+
+The owner must independently verify terms and install one `dry_run.permissions`
+row for the chosen `source_id`, exact credential-free HTTPS `endpoint`, positive
+`max_age_seconds`, finite `expires_at`, and separate `collect`, `retain`,
+`display` and `markdown` approvals. All four are required because the store
+includes the original JSON fields and a Markdown receipt. No upstream access is
+granted by the source inventory. No external AI use is authorized here.
+
+```sh
+python -m agentic_trading_lab.public_dry_run --source bse-corporate-announcements --confirm-isolated-fetch
+```
+
+Supported **test contracts**, not verified live schemas:
+
+- `bse-corporate-announcements`: BSE `Table` array with `NEWSID`, `HEADLINE`,
+  ISO `NEWS_DT` (naive times are IST), optional positive integer `revision`
+  (defaults to 1; a changed row without a new revision is a conflict).
+- `rbi-dbie` or `fbil-reference-rates`: a JSON array of `series_id`,
+  `observation_date`, positive integer `revision`, timezone-aware `published_at`,
+  finite `value` and `unit`. HTML, spreadsheet and PDF pages are unsupported.
+
+One GET, no redirects or proxy environment, 5-second HTTP inactivity timeout,
+15-second total fetch deadline, 512 KiB uncompressed JSON and 1–250 rows.
+Wrong store, missing/changed rights, timeout, login page, unsupported schema,
+empty response, stale/future publication or conflicting revision fails with
+exit 2 and no new receipts. Retry explicitly. An identical revision preserves
+its first receipt. The output reports source, inserted count and latest committed
+publication time, **not** a guarantee of coverage. `dry_run.receipts` stores
+canonical row SHA-256, publication and receipt times and `summary_md`;
+`dry_run.cursors` derives the high-water mark from committed rows. No provider
+response is printed. Actual source verification remains a separate task (7.4).
+
 ## Source inventory and collection continuity (M2.1)
 
 Send `GET /market/v2/sources` to the isolated supervised FastAPI service
 with viewer or operator authentication. No query parameters, write method,
 provider calls, credentials in responses, scheduling or browser relay changes.
-`groups` lists eight candidate groups across four families, not enabled feeds.
+`groups` lists all eight typed `SourceGroupEntry` groups across four families,
+separating `candidates` (`adapter_state="candidate"`, `data_class="historical"`,
+`permitted_uses=[]` until owner authorization) from `enabled_fixtures`
+(`adapter_state="enabled_fixture"`, `data_class="fictional"`, local JSON only)
+with full `entries` metadata (`source_id`, `access_method`, `cadence`, `rights`,
+`retention`, `dependencies`, `unknowns`).
 `provider_access` remains `unverified`. `sources: []` means no local fictional
 paper observations, not a successful check. This is not a live connection test.
 
@@ -489,6 +623,74 @@ independent totals, then interrupt and restore collection. Check for missing or
 duplicate revisions and confirm the saved cursor advances only after durable storage.
 Keep missing prices separate from research-only availability; do not infer paper
 execution permission from these diagnostics.
+
+## Two-tier OmniRoute review
+
+The [hosted reader settings](../DEPLOYMENT.md#supervised-test-project-opt-in-not-an-upgrade)
+require explicitly approved `READER_MODEL` and `READER_DEEP_MODEL` routes.
+Distinct model IDs are required unless `OMNIROUTE_SHARED_MODEL` explicitly
+matches both `READER_MODEL` and `READER_DEEP_MODEL` (for example `vio/Default`).
+The fast destination is `market_digest(("research-reader-v1", "omniroute",
+canonical_base, model_id))`; the deep destination uses `deep_model_id` when
+models differ or `market_digest(("research-reader-v1", "deep", "omniroute",
+canonical_base, deep_model_id))` when shared, so grants for one tier never
+authorize the other. Both are checked before fan-out and again at use. This
+does not enable providers or change the mock-only event replay.
+
+1. The fast model handles the five specialist roles and any admitted
+   supplemental questions. Python checks the claims and permits one
+   focused repair for a recoverable objection. Invalid numbers or an
+   unresolved quote block progress even if a model would approve them.
+2. After saving the specialist packets, the worker sends the deep route
+   the same frozen snapshot ID, cited evidence and latest structured
+   assertions, not unrestricted generated prose. Its `pass` or `block`
+   response must match the snapshot and claim citations. An interruption
+   before a confirmed result leaves the reservation spent, not retryable
+   by a new model session.
+3. The Assisted explanation reader uses the deep route for a scoped,
+   permitted question and validates the returned claims against its
+   excerpts. This is a worker interface, not a chat endpoint or a trade.
+
+`GET /market/v2/status?run_id=...` exposes `research.reader_plan` and,
+after critique, `research.deep_review` with outcome, citations and audit.
+`denied`, `timeout`, `rate_limited`, `unavailable`, `invalid` and `block`
+all stop publication of a successful plan. Audit metadata distinguishes
+the requested route from the reported model. A missing model is
+`unverified`; even a matching alias is not attestation. A successful
+content check does not verify identity. When `usage_reported` is false,
+zero counters mean no usage report, not free inference. Token totals
+include recorded deep critique usage once. Saved results need no gateway.
+
+## Hosted reader budget (V2)
+
+Before any hosted specialist call the worker checks all frozen input grants
+and tries to fit the full workload within the remaining deadline, 40 calls
+and 64,000 tokens by default. It tries individual requests first, then
+one batch per role. It can defer supplemental roles in reverse routing
+order, never the five core roles or the separate held-risk review. If no
+mandatory plan fits, the run is blocked without contacting the gateway.
+
+`GET /market/v2/status?run_id=...` includes `research.reader_plan` when
+reserved: `batched`, `reserved_requests`, `reserved_tokens`,
+`reserved_seconds` and `deferred_roles`. These are limits, not usage.
+The time allowance counts serial calls within up to five parallel roles,
+plus a critique and one focused retry. The local estimate charges one
+token per serialized UTF-8 byte, 64 framing tokens and the configured
+completion ceiling per call. It reserves the deduplicated deep evidence
+packet with an allowance per claim reference and the largest individual
+question with objection space for the recheck. The actual serialized
+critique must still fit before sending. This is not provider tokenization
+or a cost quote.
+
+For example, 20 subjects across five roles can require five batch calls
+instead of 100 individual calls. Results must match the requested subjects
+exactly; each citation is checked against that subject's question. Batch
+usage is counted once on the first requested subject, not per finding.
+Truncation, invalid usage, unexpected subjects or a gateway outage block
+the run rather than trying another model. A saved reservation with no
+confirmed result blocks automatic resubmission after interruption. Inspect
+the original run before authorizing new work. Offline mock replay never
+requires a hosted budget.
 
 ## Supervised research readiness (V2 only)
 
@@ -522,8 +724,13 @@ The same four fields appear on `reader_socket`, `embedding_socket` and
 | --- | --- | --- |
 | Upstox | A nonblank token path is specified | `unverified` if set, otherwise `unconfigured` |
 | Public macro and filings | `null`: configuration unknown | `unverified` even when collector code is installed |
-| AI reader | Live reader mode is selected | `unverified` if selected, otherwise `unconfigured` (mock mode is still usable) |
-| Embeddings | A model name is specified | `unverified` if set, otherwise `unconfigured` |
+| AI reader | Live mode, pinned runtime OmniRoute base, matching approved VIO model and expected dedicated mount setting | `unverified` if configured, otherwise `unconfigured` (mock replay remains separate) |
+| Embeddings | Separate approved OmniRoute settings, external mode and vector version | `unverified` if configured, otherwise `unconfigured` |
+
+These labels do not verify a mounted file, provider entitlement, model
+identity, source permission or connectivity. Missing credentials or grants
+prevent dispatch; gateway errors never select another service. See the
+[runtime settings](../DEPLOYMENT.md#supervised-test-project-opt-in-not-an-upgrade).
 
 For these external settings `observed_at` stays `null` without a matching
 service check. Local fictional observations never verify a real endpoint.
@@ -582,3 +789,215 @@ replacement for the base market, company, macro or risk checks.
 The scenario reads the [readiness history](../DEPLOYMENT.md#supervised-research-storage-development-only)
 added in migration 0006. A fresh table is empty; expect unverified checks
 until an observation is recorded. A database error is not an empty result.
+
+## Standing mission controller, Autonomous/Assisted modes & human leads (M3)
+
+Migration `0020_missions_and_leads.sql` and `mission_control.py` expose bounded,
+restart-safe mission orchestration without background host timers or Copilot
+runtime dependencies:
+
+- `GET /market/v2/missions[?mission_id=...]`: viewer/operator read-only mission
+  inspection. On a fresh or restarted store with no armed mission, reports
+  `lifecycle_state: "unarmed"` and performs zero automatic collection or
+  research.
+- `POST /market/v2/missions`: operator-only mission control (`register`, `arm`,
+  `pause`, `resume`, `stop`, `step`, `tick`, `refresh_session`; viewer tokens receive `403` and missing
+  bearer tokens receive `401`). Re-registering a `mission_id` with a changed
+  objective or scope returns `409`; restarting and resuming an unfinished
+  mission executes only incomplete actions with zero duplicate receipts.
+- `POST /market/v2/missions/assisted`: operator-only temporary `Assisted` focus
+  (`start`, `complete`, `cancel`) linked to an armed `Autonomous` parent
+  mission and expiry timestamp. Mandatory held-position risk alerts continue
+  processing during `Assisted` mode, and completion/expiry restores `Autonomous`
+  at most once unless superseded by an intervening `pause` or `stop` (even
+  across worker restarts).
+- `GET /market/v2/leads[?mission_id=...]` and `POST /market/v2/leads`:
+  operator natural-language research leads (`mode: "lead"`) are stored strictly
+  in `research_v1.human_leads` as `trust_level: "unverified_lead"` and report
+  `confirmed`, `contradicted`, or `unknown` with explicit pre-cutoff evidence
+  and supplier-graph gaps without creating facts, approvals, or orders.
+  Explanation-only queries (`mode: "explain_only"`) inspect saved checkpoints
+  in a read-only transaction and mutate zero state.
+
+### Session-driven mission control
+
+For a mission bound to a server-side session feed, send an operator command
+through the existing Node-RED `POST /market/v2/missions` relay:
+
+```json
+{"action":"refresh_session","mission_id":"morning","expected_generation":1}
+```
+
+The caller cannot supply prices, status, dates, URLs or credentials. The
+worker checks the active generation, restart authorization, mission scope,
+calendar version and data class before fetching anything. It releases the
+database lock during acquisition and checks controls again before committing.
+An inactive mission does no work. A generation mismatch or scope conflict
+returns `409`. Read the current mission before deciding whether to retry.
+
+`SessionFeed` in `session_acquisition.py` accepts a server-injected,
+grant-checking `request_json` callable. The default app has **no feed**;
+refreshing an armed mission without one returns `503`. The standalone Upstox
+diagnostic and its grant are not session sources. No connection is created at
+startup. Use only a separately permitted source matching the mission scope.
+
+The adapter checks the current IST date's [exchange timings](https://upstox.com/developer/api-documentation/get-market-timings)
+and both [exchange statuses](https://upstox.com/developer/api-documentation/get-market-status).
+It requires one matching window per venue, and `NORMAL_OPEN` on both for
+market monitoring. The 60-second freshness check starts before the first
+read; `last_updated` describes a phase change, not a fresh quote. Empty
+timings alone never imply a holiday: both exchanges must be explicitly
+closed in the [holiday calendar](https://upstox.com/developer/api-documentation/get-market-holidays).
+Transport or validation failure submits an unknown observation and returns
+`503` without forwarding raw provider errors. Read the updated generation
+before retrying. A session observation is not evidence of executable liquidity.
+
+For an **unbound** mission the existing manual `tick` command still accepts
+an observation from the session monitor. It returns `409` for a feed-bound
+mission. Example (illustrative timestamps only):
+
+```json
+{
+  "action": "tick",
+  "mission_id": "morning",
+  "expected_generation": 1,
+  "calendar_version": "nse-bse-v1",
+  "market_status": "open",
+  "observed_at": "2026-12-17T10:00:00+05:30",
+  "opens_at": "2026-12-17T09:15:00+05:30",
+  "closes_at": "2026-12-17T15:30:00+05:30"
+}
+```
+
+The worker uses its own clock. Supply the actual session window (including
+special sessions) for `open` and `closed`. `holiday`, `unknown` and `halted`
+do not require a window. Fresh observations select `prepare_research` before
+opening, `monitor_market` while open, `review_session` after close or `standby`
+on holidays. Unknown, contradictory, future or older-than-60-second observations
+select `await_fresh_session`. A halt takes priority and pauses the mission
+until explicit resume. Other ticks leave Assisted focus and inactive missions
+alone. After a worker restart, pause and resume a previously armed mission
+before sending new ticks.
+
+Read `generation`, `transitioned`, `next_action` and `reason` from the response.
+An unchanged phase and reason do not append another control. Stale generation
+or wrong calendar returns `409`; read the current state before reassessing.
+This records a control decision, not evidence of completed research or
+execution. No timer, exchange authentication, provider polling, trading or
+automatic continuation of the separate manual `step` operation is installed.
+
+### Current-session research worker (separate ASGI factory)
+
+`connected_market.start_private_api` selects `current_research.create_current_research_app`
+only for `MARKET_DATA_MODE=current-research`. The default stays unconfigured
+(`GET /health` reports that state, `GET /ready` returns 503); `fixture-test`
+remains separate. No deployment profile enables current research by default.
+This is a single-worker, research-only service for the Node-RED Mission
+control tab. Starting it does not arm a mission, start a timer, call an
+external service, migrate a database or provide a broker order route.
+
+#### Local startup contract
+
+- Require `MARKET_MEMORY=supervised`, `MARKET_REPLAY=off` and
+  `MARKET_READER=live_llm` with the existing approved two-tier runtime
+  OmniRoute configuration. The development gateway and mock reader are
+  not substitutes.
+- `CURRENT_RESEARCH_JSON` is a server-owned object containing `mission`
+  (a `MissionSpec` with `data_class: "historical"`), `feed_authorization_id`
+  and `feed_batch_id`. It contains no tokens. It does not grant access.
+- `RESEARCH_V2_CHECKPOINT_URL` and `RESEARCH_V2_READER_URL` must use
+  separate socket logins (`r2p_checkpoint`, `r2p_reader`) on the same
+  migrated research database. Startup checks mission read/write privileges.
+  Mount separate ephemeral operator and viewer directories under `/run/market`.
+  Their local API tokens rotate on process startup.
+- `GET /health` is liveness only. `GET /ready` and the authenticated
+  `GET /market/v2/status` report **local prerequisites**: storage, session
+  grants, bank metadata and Parquet layout, reader configuration and nonempty
+  readable credential mounts. The paths are `/run/secrets/omniroute_reader`
+  and `/run/secrets/upstox_analytics_token`. Probes do not read those tokens,
+  request a quote or send a model prompt. Missing prerequisites return 503
+  and prevent arm/resume, not pause/stop. `locally_ready` does not establish
+  valid credentials, a working feed, price permissions, model identity,
+  complete exchange coverage or strategy quality. Full file checksums and
+  evidence eligibility are verified on use.
+- The local bank root is `/run/market/bank/YYYY-MM-DD/` (IST), a read-only
+  dated `HistoricalMarket` batch with its existing manifest and six Parquet
+  files plus `evidence.json`. The latter contains `facts` (dated `Fact`
+  records including filings) and `benchmarks` (dated `Move` records including
+  the sector series). It is not created by the worker. Publish one immutable
+  revision per session; stale or incomplete inputs are not replaced by samples.
+- The independently approved `active_research_grants` entries must match
+  `historical`, `paper`, `local`, source, authorization, batch and exact
+  revision. For the bank, the revision is `market_digest(("current-bank.v1",
+  mission.objective_digest(), date_ist, manifest, sha256(evidence_bytes).hexdigest()))`.
+  For each read-only feed path it is `market_digest(("current-get.v1",
+  mission.objective_digest(), date_ist, path))` using the ISO date and
+  exact encoded API path. The two exchange statuses, today's timings and
+  holidays are checked locally. Instrument-specific reads are checked
+  separately on demand, including a recheck before transport. Existing
+  destination-specific external model grants are still mandatory.
+
+Server-side prerequisites:
+
+- `mission` and `feed` must match by ID, calendar and historical evidence
+  class. This class describes the dated research inputs, not a forward
+  trading book. The feed needs independently authorized session and intraday
+  GET access. Do not reuse a diagnostic grant.
+- `bank_for(session_date)` returns a server-approved `MarketSnapshotPort` for
+  the IST trading date, not a hand-picked shortlist. Use the existing
+  `HistoricalMarket` adapter for an authorized dated Parquet bank with ISIN
+  security codes, calendar, listing counts, surveillance notices, costs,
+  settled price history, sector benchmarks, filings and macro evidence.
+  The operator must independently verify the expected listing count. Matching
+  the declared denominator alone does not prove exchange-wide coverage.
+  Supply the **same** dated revision throughout the session. The worker reads
+  the bank; it does not provision or populate it.
+- `authorize_prices(instrument_key)` must explicitly return `True` for local
+  current-price research. The grant-checking feed must independently authorize
+  the requested endpoint. Current candles are never sent to the AI reader.
+
+Register the exact bound mission, explicitly arm it and send `refresh_session`
+with the latest control generation. The worker checks both exchanges. It
+appends a new generation before dispatching background work. `screening` and
+`reserved` mean submitted, **not** completed.
+Inspect `GET /market/v2/missions?mission_id=...` and match `current_work_id`
+against the returned receipts. The Node-RED indicator reflects the last
+response, not a polling loop. A repeated refresh within the same five-minute
+slot cannot duplicate the work. An unconfirmed reservation blocks further
+dispatch pending operator reconciliation; do not blindly retry after a crash.
+
+#### Morning screen and intraday confirmation
+
+1. Before the session, refresh and reconcile the bank separately. An operational
+   target for a regular 09:15 IST open is to begin checks at 08:00 and have
+   the bank ready by 08:55. These are planning targets, not installed timers.
+2. At or after **09:00 IST**, the first confirmed pre-open or open refresh
+   reserves one `morning_screen` per mission and IST date. Inputs must have
+   been available strictly before 09:00. A late start still screens first.
+   Unreconciled counts, a missing venue or wrong calendar block the screen.
+3. `stock_bank.prepare_stock_bank` uses the existing scanner and dated
+   research memory. Dual listings compete on eligible liquidity. Candidates
+   need a filing, 20 settled observations through the previous session and a
+   cost estimate. Apply the scanner's cash, issuer and net-return vetoes,
+   plus mission scope. Rank by historical mean change after estimated costs
+   on the scanner's INR 10,000 notional, then ISIN. This is research priority,
+   **not** an expected fill or guaranteed profit. Record coverage, veto and
+   deferred counts, up to 20 ranked names with reasons, and an evidence digest.
+   An empty shortlist ends selection without an AI call.
+4. A subsequent confirmed open refresh needs at least one elapsed hour and more
+   than five minutes remaining. For a 09:15 opening this means **10:15 at
+   the earliest**. Rebuild and compare the morning evidence digest before
+   model dispatch. A changed filing or mismatched revision blocks the run.
+   Do not silently substitute later news for the frozen morning evidence.
+   Five specialists and the deep critic use the morning evidence. The live
+   reader checks the exact outbound grants. No mock fallback is allowed.
+
+After specialist agreement and a passing critique, the worker rechecks the
+session and reads current Upstox V3 one-minute intraday candles locally.
+It excludes forming bars and requires at least 60 consecutive closed minutes,
+positive volume and both label classes. The logistic baseline uses 1-, 5- and
+15-minute returns to estimate the probability of a rise over the next five
+minutes. This is an **uncalibrated research estimate**, not a validated signal
+or an expected net profit. The critic reviews the cited evidence, not the
+forecast. A changed mission, stale data or failed review blocks publication.
+No order, paper advance, manual tick, fixture step or scheduler is exposed.

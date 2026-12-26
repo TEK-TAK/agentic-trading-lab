@@ -1,0 +1,319 @@
+# Canonical 4-service Autonomous Virtual & Staged Live OMS Runtime.
+# Leaves existing lab-r2p-vio-live volumes untouched; starts unarmed until explicitly armed.
+name: lab-autonomous-algo
+
+x-hardened: &hardened
+  init: true
+  pull_policy: never
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=128m"]
+
+x-check: &check
+  interval: 10s
+  timeout: 5s
+  start_period: 30s
+  start_interval: 2s
+  retries: 5
+
+x-auth: &auth
+  driver: local
+  driver_opts:
+    type: tmpfs
+    device: tmpfs
+    o: "size=64k,uid=33,gid=33,mode=0700,nosuid,nodev,noexec"
+
+services:
+  research-db:
+    <<: *hardened
+    image: pgvector/pgvector:1.0.0-pg17-bookworm
+    user: postgres
+    network_mode: none
+    mem_limit: 1536m
+    cpus: 2
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          initdb --auth-local=peer --auth-host=reject --encoding=UTF8 --no-locale
+        fi
+        exec postgres -c cluster_name=r2p-supervised-test -c listen_addresses='' -k /var/run/postgresql \
+          -c hba_file=/etc/supervised-hba.conf -c ident_file=/etc/supervised-ident.conf
+    volumes:
+      - algo_db_data:/var/lib/postgresql/data
+      - algo_pg_socket:/var/run/postgresql
+      - ./scripts/supervised-hba.conf:/etc/supervised-hba.conf:ro
+      - ./scripts/supervised-ident.conf:/etc/supervised-ident.conf:ro
+    healthcheck:
+      <<: *check
+      test: ["CMD", "pg_isready", "-h", "/var/run/postgresql", "-U", "postgres", "-d", "postgres"]
+
+  db-bootstrap:
+    <<: *hardened
+    restart: "no"
+    image: "agentic-trading-lab-worker:${R2P_TAG:-r2p-supervised-v9}"
+    user: "999:999"
+    network_mode: none
+    mem_limit: 512m
+    cpus: 1
+    depends_on:
+      research-db: {condition: service_healthy}
+    environment:
+      HOME: /tmp
+      PYTHONPATH: /opt/live_src
+    volumes:
+      - ./src:/opt/live_src:ro
+      - ./scripts:/opt/live_scripts:ro
+      - algo_pg_socket:/var/run/postgresql:ro
+    entrypoint: ["python", "-B", "-c"]
+    command:
+      - |
+        from pathlib import Path
+        import psycopg
+        from psycopg import sql
+        from agentic_trading_lab.migration_runner import migrate_research_database
+        dsn = "host=/var/run/postgresql dbname=postgres user=postgres"
+        mig_dir = Path("/opt/live_src/agentic_trading_lab/research_migrations")
+        migrate_research_database(dsn, migration_dir=mig_dir)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            for r in ("r2p_checkpoint", "r2p_reader", "r2p_tracking", "r2p_ingest", "r2p_trial", "r2p_review"):
+                conn.execute(sql.SQL("DO $$$$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = {}) THEN CREATE ROLE {} LOGIN NOINHERIT; END IF; END $$$$").format(sql.Literal(r), sql.Identifier(r)))
+            granted = conn.execute("SELECT has_table_privilege('r2p_checkpoint', 'research_v1.oms_orders', 'INSERT')").fetchone()[0]
+        if not granted:
+            raw = Path("/opt/live_scripts/supervised-access.sql").read_text(encoding="utf-8").replace("\\set ON_ERROR_STOP on\n", "")
+            with psycopg.connect(dsn) as conn:
+                conn.execute(raw)
+        with psycopg.connect(dsn) as conn:
+            conn.execute("INSERT INTO research_v1.vector_models (vector_version, dimensions, provider_mode, model_id) VALUES ('local-hash-8d-v1', 8, 'local_approved', 'local-hash-8d-v1'), ('vio-titan-1024-v2', 1024, 'external_model', 'vio-amazon-titan-embed-text-v2') ON CONFLICT DO NOTHING")
+            conn.execute("INSERT INTO research_v1.source_authorizations (authorization_id, source_id, data_class, permitted_uses, terms_sha256) VALUES ('owner-upstox-readonly-v1', 'upstox-analytics', 'forward_paper', ARRAY['paper','replay'], repeat('a', 64)), ('owner-upstox-semantic-v1', 'upstox-analytics', 'forward_paper', ARRAY['paper','replay','external_model'], repeat('b', 64)) ON CONFLICT DO NOTHING")
+            conn.execute("INSERT INTO research_v1.books (experiment_id, book_id, policy_version, book_mode) VALUES ('live-forward_paper', 'virtual-inr-100k', 'autonomous-v1', 'multi_position_v1') ON CONFLICT DO NOTHING")
+            conn.execute("INSERT INTO research_v1.book_classes (experiment_id, book_id, data_class, authorization_id, execution_mode) VALUES ('live-forward_paper', 'virtual-inr-100k', 'forward_paper', 'owner-upstox-readonly-v1', 'forward_paper') ON CONFLICT DO NOTHING")
+
+  omniroute:
+    <<: *hardened
+    profiles: ["standalone-gateway"]
+    image: cheaperinference/omniroute:3.8.55
+    mem_limit: 1536m
+    cpus: 1.5
+    env_file:
+      - ./.secrets/omniroute.env
+    networks: [ai_gateway]
+    volumes:
+      - omniroute_state:/app/data
+    healthcheck:
+      <<: *check
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:20128').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+
+  api:
+    <<: *hardened
+    restart: unless-stopped
+    image: "agentic-trading-lab-worker:${R2P_TAG:-r2p-supervised-v9}"
+    user: "33:33"
+    mem_limit: 1536m
+    cpus: 2
+    depends_on:
+      research-db: {condition: service_healthy}
+      db-bootstrap: {condition: service_completed_successfully}
+    networks: [workflow, ai_gateway, monitoring, ui_bridge]
+    entrypoint: ["python", "-B", "-m", "uvicorn"]
+    command: ["agentic_trading_lab.connected_market:start_private_api", "--factory", "--host=0.0.0.0", "--port=8000", "--workers=1", "--no-access-log"]
+    environment:
+      HOME: /tmp
+      PYTHONPATH: /opt/live_src
+      TZ: Asia/Kolkata
+      MARKET_MEMORY: supervised
+      MARKET_DATA_MODE: "${MARKET_DATA_MODE:-forward_paper}"
+      EXECUTION_MODE: "${EXECUTION_MODE:-forward_paper}"
+      MARKET_READER: live_llm
+      RESEARCH_V2_CHECKPOINT_URL: "dbname=postgres user=r2p_checkpoint host=/var/run/postgresql connect_timeout=3"
+      RESEARCH_V2_READER_URL: "dbname=postgres user=r2p_reader host=/var/run/postgresql connect_timeout=3"
+      RESEARCH_V2_INGEST_URL: "dbname=postgres user=r2p_ingest host=/var/run/postgresql connect_timeout=3"
+      READER_API_BASE: "http://omniroute:20128/v1"
+      READER_ROUTE_CLASS: omniroute
+      READER_API_KEY_FILE: /run/secrets/omniroute_reader
+      UPSTOX_TOKEN_FILE: /run/secrets/upstox_analytics_token
+      UPSTOX_HTTPS_PROXY: "${UPSTOX_HTTPS_PROXY:-}"
+      UPSTOX_RELAY_SOCKET: "${UPSTOX_RELAY_SOCKET:-}"
+      UPSTOX_CA_BUNDLE: /etc/ssl/certs/upstox-ca.crt
+      UPSTOX_REQUEST_TIMEOUT_SECONDS: "15"
+      VIRTUAL_MARKET_READINESS: "strict"
+      READER_MODEL: "${READER_MODEL:-vio/Default}"
+      READER_DEEP_MODEL: "${READER_DEEP_MODEL:-vio/Default}"
+      OMNIROUTE_READER_MODEL: "${OMNIROUTE_READER_MODEL:-vio/Default}"
+      OMNIROUTE_DEEP_MODEL: "${OMNIROUTE_DEEP_MODEL:-vio/Default}"
+      OMNIROUTE_SHARED_MODEL: "${OMNIROUTE_SHARED_MODEL:-vio/Default}"
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      LANGSMITH_TRACING: "false"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    secrets:
+      - upstox_analytics_token
+      - omniroute_reader
+    volumes:
+      - ./src:/opt/live_src:ro
+      - algo_pg_socket:/var/run/postgresql:ro
+      - operator_auth:/run/market/operator
+      - viewer_auth:/run/market/viewer
+      - "${UPSTOX_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}:/etc/ssl/certs/upstox-ca.crt:ro"
+      - "${UPSTOX_RELAY_DIR:-/tmp/atl-virtual-live-1002/relay}:/run/upstox-relay"
+    ports:
+      - "127.0.0.1:18800:8000"
+    healthcheck:
+      <<: *check
+      test: ["CMD", "python", "-B", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+
+  node-red:
+    <<: *hardened
+    restart: unless-stopped
+    image: nodered/node-red:5.0.11-24
+    user: "33:33"
+    mem_limit: 512m
+    cpus: 1
+    depends_on:
+      api: {condition: service_healthy}
+    networks: [workflow, ui_bridge]
+    environment:
+      HOME: /tmp
+      TZ: Asia/Kolkata
+    entrypoint: ["node", "node_modules/node-red/red.js"]
+    command: ["--no-telemetry", "--userDir", "/tmp/data", "--settings", "/opt/market/settings.js"]
+    volumes:
+      - ./node-red/autonomous-settings.js:/opt/market/settings.js:ro
+      - ./node-red/autonomous-trading-flow.json:/opt/market/supervised-flow.json:ro
+      - operator_auth:/run/market/operator:ro
+      - "${UPSTOX_RELAY_DIR:-/tmp/atl-virtual-live-1002/relay}:/run/upstox-relay"
+    ports:
+      - "127.0.0.1:18880:1880"
+    healthcheck:
+      <<: *check
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:1880/market/v2/status',{redirect:'error'}).then(r=>process.exit(r.status===401?0:1)).catch(()=>process.exit(1))"]
+
+  dashboard:
+    <<: *hardened
+    image: "agentic-trading-lab-worker:${R2P_TAG:-r2p-supervised-v9}"
+    user: "33:33"
+    mem_limit: 256m
+    cpus: 0.5
+    depends_on:
+      node-red: {condition: service_healthy}
+    networks: [ui_bridge]
+    entrypoint: ["python", "-B", "-m", "uvicorn"]
+    command: ["agentic_trading_lab.virtual_dashboard:create_virtual_dashboard_app", "--factory", "--host=0.0.0.0", "--port=8510", "--workers=1", "--no-access-log"]
+    environment:
+      HOME: /tmp
+      PYTHONPATH: /opt/live_src
+      TZ: Asia/Kolkata
+    volumes:
+      - ./src:/opt/live_src:ro
+      - operator_auth:/run/market/operator:ro
+    ports:
+      - "127.0.0.1:18510:8510"
+    healthcheck:
+      <<: *check
+      test: ["CMD", "python", "-B", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8510/health', timeout=3)"]
+
+  execution-oms:
+    <<: *hardened
+    profiles: ["execution"]
+    image: "agentic-trading-lab-worker:${R2P_TAG:-r2p-supervised-v9}"
+    user: "33:33"
+    mem_limit: 512m
+    cpus: 1
+    depends_on:
+      research-db: {condition: service_healthy}
+    networks: [oms_egress]
+    environment:
+      HOME: /tmp
+      TZ: Asia/Kolkata
+      EXECUTION_MODE: "${EXECUTION_MODE:-shadow_live}"
+      ALGO_STATIC_IP: "${ALGO_STATIC_IP:-}"
+      UPSTOX_LIVE_OMS_TOKEN_FILE: /run/secrets/upstox_live_oms_token
+    volumes:
+      - algo_pg_socket:/var/run/postgresql:ro
+
+  mlflow:
+    <<: *hardened
+    profiles: ["tracking"]
+    image: ghcr.io/mlflow/mlflow:v3.18.2-full
+    user: "65534:65534"
+    mem_limit: 1024m
+    cpus: 1
+    depends_on:
+      research-db: {condition: service_healthy}
+    networks: [workflow]
+    entrypoint: ["mlflow", "server"]
+    command:
+      - "--backend-store-uri=postgresql+psycopg://r2p_tracking@/postgres?host=/var/run/postgresql"
+      - "--no-serve-artifacts"
+      - "--host=0.0.0.0"
+      - "--port=5000"
+      - "--workers=1"
+    volumes:
+      - algo_pg_socket:/var/run/postgresql:ro
+
+  prometheus:
+    <<: *hardened
+    profiles: ["monitoring"]
+    image: prom/prometheus:v3.17.0
+    mem_limit: 512m
+    cpus: 0.5
+    networks: [monitoring]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    <<: *hardened
+    profiles: ["monitoring"]
+    image: grafana/grafana:13.4.0
+    mem_limit: 512m
+    cpus: 0.5
+    networks: [monitoring]
+    ports:
+      - "127.0.0.1:13001:3000"
+
+networks:
+  workflow:
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.168.244.0/26
+  ui_bridge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 192.168.244.64/26
+  monitoring:
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.168.244.128/26
+  oms_egress:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 192.168.244.192/26
+  ai_gateway:
+    external: true
+    name: agentic-d3_omniroute_private
+
+secrets:
+  upstox_analytics_token:
+    file: "${UPSTOX_STAGE_TOKEN_FILE:-./.secrets/upstox_analytics_token}"
+  omniroute_reader:
+    file: "${OMNIROUTE_STAGE_TOKEN_FILE:-./.secrets/reader_api_key}"
+
+volumes:
+  algo_db_data:
+    name: lab-autonomous-algo-db
+  omniroute_state:
+    name: lab-autonomous-algo-omniroute
+  algo_pg_socket:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=999,gid=999,mode=0755,nosuid,nodev,noexec"
+  operator_auth: *auth
+  viewer_auth: *auth

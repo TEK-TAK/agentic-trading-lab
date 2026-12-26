@@ -27,7 +27,7 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "fixtures" / "research-to-paper
 class AcquisitionPreviewTests(unittest.TestCase):
     def test_offline_preview_is_scoped_repeatable_and_operator_only(self):
         from fastapi.testclient import TestClient
-        from agentic_trading_lab.connected_market import create_market_app
+        from agentic_trading_lab.connected_market import create_fixture_market_app as create_market_app
 
         path = "/market/v2/collections/preview"
         body = {"adapter": "evidence-v1", "cutoff": "2026-12-17T09:00:00+05:30"}
@@ -65,6 +65,30 @@ class AcquisitionPreviewTests(unittest.TestCase):
 
 
 class MarketSnapshotTests(unittest.TestCase):
+    def test_unpriced_research_keeps_filings_but_never_ranks_or_relaxes_permissions(self):
+        batch = self.port.read(self.request.session)
+        source = self.port.source
+        port = Mock(spec=MarketSnapshotPort, source=replace(
+            source, coverage=source.coverage.model_copy(update={"market": "missing"}),
+        ))
+        port.read.return_value = batch
+        with self.assertRaisesRegex(ValidationError, "Missing required coverage: market"):
+            read_snapshot(self.request, port, at=self.at)
+        port.read.assert_not_called()
+        snapshot = read_snapshot(self.request, port, at=self.at, purpose="research_only")
+        self.assertFalse(snapshot.screen.ranked)
+        self.assertTrue(snapshot.research_candidates)
+        self.assertTrue(all(not c.history for c in snapshot.research_candidates))
+        self.assertIn("prices unavailable", snapshot.manifest.exceptions)
+        port.source = replace(port.source, permitted_uses=("view",))
+        with self.assertRaisesRegex(ValidationError, "Missing permission"):
+            read_snapshot(self.request, port, at=self.at, purpose="research_only")
+        port.read.assert_called_once()
+        port.source = source
+        port.read.return_value = replace(batch, day=replace(batch.day, history=()))
+        with self.assertRaisesRegex(ValidationError, "price history"):
+            read_snapshot(self.request, port, at=self.at)
+
     def setUp(self):
         self.example = json.loads((EXAMPLES / "five-branch-v2.json").read_text())
         self.request = ResearchRunRequest.model_validate(self.example["request"])
@@ -531,3 +555,332 @@ class MarketSnapshotTests(unittest.TestCase):
                 self.assertIn(problem, bad.issues[0].reason)
                 with self.assertRaises(ValidationError):
                     bad.moves()
+
+
+class MultiSourceSnapshotQualityTests(unittest.TestCase):
+    def setUp(self):
+        self.example = json.loads((EXAMPLES / "five-branch-v2.json").read_text())
+        self.request = ResearchRunRequest.model_validate(self.example["request"])
+        self.port = FictionalMarket(self.request.session)
+        self.at = self.request.cutoff
+
+    def test_source_policy_caps_grant_and_survives_frozen_question_round_trip(self):
+        from agentic_trading_lab.llm_reader import LiveLLMReader, ReaderPermissionError
+        from agentic_trading_lab.market_snapshot import ConstituentSourceGrant, assemble_multi_source_snapshot
+        from agentic_trading_lab.research_context import FrozenResearchContext, freeze_research
+
+        reader = LiveLLMReader(api_base="https://omniroute-runtime:20128/v1",
+                               model_id="vio/Default", deep_model_id="vio/Default")
+        routes = ("local", reader.destination, reader.deep_destination)
+        source = replace(self.port.source, permitted_uses=("paper", "external_model"))
+        grant = ConstituentSourceGrant(source, "1" * 64, routes)
+
+        def assemble(destinations):
+            other = replace(source, source_id="other", batch_id="other", permitted_destinations=destinations)
+            return assemble_multi_source_snapshot(
+                self.request, batch=self.port.read(self.request.session), at=self.at,
+                grants=(grant, ConstituentSourceGrant(other, "2" * 64, routes)),
+                combined_source_id="combined",
+            )
+
+        for invalid in ((), (reader.destination,)):
+            with self.subTest(destinations=invalid), self.assertRaisesRegex(ValidationError, "local"):
+                assemble(invalid)
+        local = assemble(("local",))
+        self.assertEqual(local.permitted_destinations, ("local",))
+        self.assertNotIn("external_model", local.permitted_uses)
+        limited = assemble(("local", reader.destination))
+        self.assertNotEqual(limited.pinned_revision_digest, local.pinned_revision_digest)
+        self.assertNotEqual(limited.snapshot.screen.snapshot_hash, local.snapshot.screen.snapshot_hash)
+        with patch("agentic_trading_lab.research_memory.read_research_memory", return_value=([], [])):
+            ctx = freeze_research(self.request, limited.snapshot, "fixture")
+        restored = FrozenResearchContext.model_validate_json(ctx.model_dump_json())
+        questions = restored.questions("company_ownership")
+        self.assertTrue(questions)
+        with patch.object(reader, "_check_grants") as check, \
+                patch("agentic_trading_lab.llm_reader.read_secret", side_effect=AssertionError("No key access")):
+            reader.validate_questions(questions)
+            check.assert_called_once()
+            with self.assertRaisesRegex(ReaderPermissionError, "destination"):
+                reader.validate_questions(questions, deep=True)
+            check.assert_called_once()
+        self.assertEqual(reader.budget.requests_used, 0)
+
+    def test_one_local_only_source_blocks_external_dispatch_and_pins_every_revision(self):
+        from agentic_trading_lab.llm_reader import LiveLLMReader, ReaderPermissionError
+        from agentic_trading_lab.market_snapshot import (
+            ConstituentSourceGrant,
+            SourcePolicy,
+            assemble_multi_source_snapshot,
+        )
+        from agentic_trading_lab.research_context import freeze_research
+        from agentic_trading_lab.research_contracts import FamilyCoverage
+
+        vio_dest = "d" * 64
+        rev_a = "1" * 64
+        rev_b = "2" * 64
+        rev_c = "3" * 64
+
+        grant_a = ConstituentSourceGrant(
+            source=SourcePolicy(
+                source_id="bse-corporate-announcements",
+                batch_id="batch-bse-01",
+                data_class="historical",
+                coverage=FamilyCoverage(market="missing", company="complete", participants="missing", macro="missing"),
+                permitted_uses=("paper", "external_model"),
+                expires_at=self.at + timedelta(days=10),
+                universe="indian equities",
+                authorization_id="auth-bse-01",
+            ),
+            revision_digest=rev_a,
+            permitted_destinations=("local", vio_dest),
+            last_receipt_at=self.at - timedelta(minutes=10),
+            max_age_seconds=3600,
+        )
+        grant_b = ConstituentSourceGrant(
+            source=SourcePolicy(
+                source_id="rbi-dbie",
+                batch_id="batch-rbi-01",
+                data_class="historical",
+                coverage=FamilyCoverage(market="missing", company="missing", participants="missing", macro="complete"),
+                permitted_uses=("paper", "external_model"),
+                expires_at=self.at + timedelta(days=5),
+                universe="domestic macro",
+                authorization_id="auth-rbi-01",
+            ),
+            revision_digest=rev_b,
+            permitted_destinations=("local", vio_dest),
+            last_receipt_at=self.at - timedelta(minutes=20),
+            max_age_seconds=3600,
+        )
+        grant_c_local_only = ConstituentSourceGrant(
+            source=SourcePolicy(
+                source_id="fbil-reference-rates",
+                batch_id="batch-fbil-01",
+                data_class="historical",
+                coverage=FamilyCoverage(market="missing", company="missing", participants="missing", macro="partial"),
+                permitted_uses=("paper",),
+                prohibited_uses=("external_model",),
+                expires_at=self.at + timedelta(days=2),
+                universe="domestic fx",
+                authorization_id="auth-fbil-01",
+            ),
+            revision_digest=rev_c,
+            permitted_destinations=("local",),
+            last_receipt_at=self.at - timedelta(minutes=5),
+            max_age_seconds=1800,
+        )
+
+        batch = self.port.read(self.request.session)
+        request = self.request.model_copy(update={"batch_id": "combined-batch-17"})
+
+        # Local deterministic research_only assembly succeeds and pins all three revision digests.
+        assembled = assemble_multi_source_snapshot(
+            request,
+            batch=batch,
+            grants=(grant_a, grant_b, grant_c_local_only),
+            combined_source_id="multi-source-17",
+            combined_authorization_id="auth-combined-17",
+            at=self.at,
+            purpose="research_only",
+            allow_historical=True,
+            destination="local",
+        )
+        self.assertEqual(assembled.permitted_uses, ("paper",))
+        self.assertEqual(assembled.permitted_destinations, ("local",))
+        self.assertTrue(assembled.allows_destination("local"))
+        self.assertFalse(assembled.allows_destination(vio_dest))
+        self.assertEqual(
+            [g.revision_digest for g in assembled.constituent_grants],
+            [rev_a, rev_b, rev_c],
+        )
+        self.assertEqual(assembled.snapshot.manifest.expires_at, self.at + timedelta(days=2))
+        self.assertEqual(assembled.snapshot.manifest.permitted_uses, ("paper",))
+
+        # Requesting external_model or non-local destination on the combined snapshot fails closed!
+        with self.assertRaisesRegex(ValidationError, "external_model"):
+            assemble_multi_source_snapshot(
+                request,
+                batch=batch,
+                grants=(grant_a, grant_b, grant_c_local_only),
+                combined_source_id="multi-source-17",
+                combined_authorization_id="auth-combined-17",
+                at=self.at,
+                purpose="research_only",
+                allow_historical=True,
+                require_external_model=True,
+            )
+        with self.assertRaisesRegex(ValidationError, "destination"):
+            assemble_multi_source_snapshot(
+                request,
+                batch=batch,
+                grants=(grant_a, grant_b, grant_c_local_only),
+                combined_source_id="multi-source-17",
+                combined_authorization_id="auth-combined-17",
+                at=self.at,
+                purpose="research_only",
+                allow_historical=True,
+                destination=vio_dest,
+            )
+
+        # Downstream LiveLLMReader also blocks questions derived from the restricted combined snapshot.
+        with patch("agentic_trading_lab.research_memory.read_research_memory", return_value=([], [])):
+            ctx = freeze_research(request, assembled.snapshot, "fixture", allow_historical=True)
+        reader = LiveLLMReader(
+            api_base="https://omniroute-runtime:20128/v1",
+            model_id="vio/analyst",
+            deep_model_id="vio/critic",
+        )
+        with self.assertRaisesRegex(ReaderPermissionError, "external_model"):
+            reader.validate_questions(ctx.questions("company_ownership"))
+
+    def test_holiday_non_session_delayed_filing_superseded_and_cutoff_exclusions_without_prices(self):
+        from agentic_trading_lab.market import Fact
+        from agentic_trading_lab.market_snapshot import (
+            ConstituentSourceGrant,
+            SourcePolicy,
+            assemble_multi_source_snapshot,
+        )
+        from agentic_trading_lab.research_contracts import FamilyCoverage
+        from agentic_trading_lab.retrieval import session_cutoff_ist
+
+        # Declare Dec 16 as an exchange holiday between Dec 15 (previous_session) and Dec 17 (decision session),
+        # with Dec 18 as next_session, and zero price history / bars.
+        base_batch = self.port.read("2026-12-17")
+        tue, wed_holiday, thu_session, fri_next = (
+            date(2026, 12, 15),
+            date(2026, 12, 16),
+            date(2026, 12, 17),
+            date(2026, 12, 18),
+        )
+        cutoff = session_cutoff_ist("2026-12-17", "09:00")
+        pub_early = cutoff - timedelta(minutes=30)
+        avail_delayed = cutoff - timedelta(minutes=13)  # 17-minute (1020s) delivery delay
+
+        rev1 = Fact(
+            issuer="Baywing",
+            kind="filing",
+            source="bse:ann-1",
+            document="baywing-q3",
+            revision=1,
+            published_at=pub_early - timedelta(minutes=10),
+            received_at=pub_early - timedelta(minutes=9),
+            available_at=pub_early - timedelta(minutes=9),
+            text="Initial Q3 capacity update.",
+        )
+        rev2_delayed = Fact(
+            issuer="Baywing",
+            kind="filing",
+            source="bse:ann-1",
+            document="baywing-q3",
+            revision=2,
+            published_at=pub_early,
+            received_at=pub_early + timedelta(minutes=1),
+            available_at=avail_delayed,
+            text="Revised Q3 capacity update (+6%).",
+        )
+        exact_0900 = Fact(
+            issuer="Baywing",
+            kind="filing",
+            source="bse:ann-2",
+            document="baywing-exact-cutoff",
+            revision=1,
+            published_at=cutoff - timedelta(minutes=1),
+            received_at=cutoff,
+            available_at=cutoff,
+            text="Arrived at 09:00:00 IST sharp; must be excluded.",
+        )
+        future_0915 = Fact(
+            issuer="Baywing",
+            kind="filing",
+            source="bse:ann-3",
+            document="baywing-future",
+            revision=1,
+            published_at=cutoff + timedelta(minutes=10),
+            received_at=cutoff + timedelta(minutes=11),
+            available_at=cutoff + timedelta(minutes=15),
+            text="Future arrival after cutoff.",
+        )
+        macro_ok = Fact(
+            issuer="GLOBAL",
+            kind="macro",
+            source="rbi:rate-1",
+            document="rbi-repo",
+            revision=1,
+            published_at=cutoff - timedelta(hours=2),
+            received_at=cutoff - timedelta(hours=2),
+            available_at=cutoff - timedelta(hours=2),
+            text="Repo rate unchanged.",
+        )
+
+        listings = tuple(
+            replace(lp, valid_from=tue) for lp in base_batch.universe.listings
+        )
+        universe = replace(
+            base_batch.universe,
+            sessions=(tue, thu_session, fri_next),
+            listings=listings,
+            holidays=(wed_holiday,),
+        )
+        day = replace(
+            base_batch.day,
+            previous_session=tue,
+            session=thu_session,
+            next_session=fri_next,
+            history=(),
+            facts=(rev1, rev2_delayed, exact_0900, future_0915, macro_ok),
+        )
+        unpriced_batch = replace(base_batch, day=day, universe=universe, bars=(), warmup_sessions=())
+        grant = ConstituentSourceGrant(
+            source=SourcePolicy(
+                source_id="bse-corporate-announcements",
+                batch_id="unpriced-holiday-batch",
+                data_class="historical",
+                coverage=FamilyCoverage(market="missing", company="complete", participants="missing", macro="complete"),
+                permitted_uses=("paper",),
+                expires_at=cutoff + timedelta(days=7),
+                universe="indian equities",
+                authorization_id="auth-bse-research",
+            ),
+            revision_digest="a" * 64,
+            permitted_destinations=("local",),
+        )
+        request = self.request.model_copy(update={"batch_id": "unpriced-holiday-batch"})
+
+        # Paper-book mode must still block when prices are missing.
+        with self.assertRaisesRegex(ValidationError, "Missing required coverage: market"):
+            assemble_multi_source_snapshot(
+                request,
+                batch=unpriced_batch,
+                grants=(grant,),
+                combined_source_id="bse-corporate-announcements",
+                combined_authorization_id="auth-bse-research",
+                at=cutoff,
+                purpose="paper_book",
+                allow_historical=True,
+            )
+
+        # Research-only mode classifies Dec 16 as a holiday non-session, records delivery delay,
+        # excludes 09:00:00 IST & future arrivals, admits pre-cutoff disclosures, and blocks trade screening.
+        assembled = assemble_multi_source_snapshot(
+            request,
+            batch=unpriced_batch,
+            grants=(grant,),
+            combined_source_id="bse-corporate-announcements",
+            combined_authorization_id="auth-bse-research",
+            at=cutoff,
+            purpose="research_only",
+            allow_historical=True,
+        )
+        q = assembled.quality
+        self.assertEqual(q.holiday_non_sessions, (wed_holiday,))
+        self.assertFalse(q.prices_available)
+        self.assertTrue(q.trade_screening_blocked)
+        self.assertEqual(assembled.snapshot.screen.ranked, ())
+        self.assertTrue(assembled.snapshot.research_candidates)
+        self.assertEqual(q.superseded_corrections, 1)
+        self.assertEqual(q.exact_cutoff_excluded, 1)
+        self.assertEqual(q.future_excluded, 1)
+        self.assertEqual(q.max_delivery_delay_seconds, 1020.0)
+        baywing_cand = next(c for c in assembled.snapshot.research_candidates if c.security.code == "B")
+        self.assertEqual([f.text for f in baywing_cand.evidence], ["Revised Q3 capacity update (+6%)."])

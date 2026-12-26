@@ -3,6 +3,7 @@
 from datetime import date, timedelta
 from decimal import Decimal
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -11,9 +12,11 @@ import psycopg
 from psycopg import sql
 
 from agentic_trading_lab.error_drift import (
+    CounterfactualCandidate,
     DriftRuleConfig,
     OutcomeObservation,
     analyze_recurring_errors,
+    evaluate_settled_counterfactuals,
     list_drift_drafts,
     read_drift_report,
     save_drift_report,
@@ -21,7 +24,8 @@ from agentic_trading_lab.error_drift import (
 from agentic_trading_lab.market import market_digest
 from agentic_trading_lab.migration_runner import migrate_research_database
 from agentic_trading_lab.retrieval import session_cutoff_ist
-from agentic_trading_lab.simulator import IdempotencyConflictError
+from agentic_trading_lab.simulator import IdempotencyConflictError, ValidationError
+from agentic_trading_lab.walk_forward import TrialPlan, validate_unseen_draft_trial
 
 
 def _obs(
@@ -273,6 +277,97 @@ class ErrorDriftPersistenceTests(unittest.TestCase):
                 conn.execute("UPDATE research_v1.drift_reports SET rule_version = 'mutated'")
             with self.assertRaises(psycopg.errors.ObjectNotInPrerequisiteState), conn.transaction():
                 conn.execute("DELETE FROM research_v1.drift_drafts")
+
+    def test_settled_counterfactuals_score_net_of_costs_once_link_leads_and_enforce_unseen_trial_start(self):
+        candidates: list[CounterfactualCandidate] = []
+        session_days = ["2026-12-10", "2026-12-11", "2026-12-14", "2026-12-15"]
+        idx = 0
+        for d in session_days:
+            for c, issuer in (("A", "Aster Air"), ("B", "Baywing")):
+                # Rejected/deferred candidates that would have gained net of INR 22 round-trip costs -> missed winners!
+                candidates.append(CounterfactualCandidate(
+                    session=date.fromisoformat(d),
+                    code=c,
+                    issuer=issuer,
+                    sector="Passenger airlines",
+                    regime="volatile",
+                    disposition="rejected" if idx % 2 == 0 else "deferred",
+                    decision_id=market_digest(("cf-dec", d, c)),
+                    review_id=market_digest(("cf-rev", d, c)),
+                    settled_at=session_cutoff_ist("2026-12-16", "09:16"),
+                    entry_open=Decimal("500.00"),
+                    exit_open=Decimal("515.00"),  # 12 shares * 15 = +180 gross - 22 cost = +158 > 15 buffer
+                    notional_inr=Decimal("6000.00"),
+                    round_trip_cost_inr=Decimal("22.00"),
+                    baseline_prob=0.52,
+                    candidate_prob=0.28,  # Missed positive net winner -> directional miss!
+                    linked_lead_id="lead-airline-01" if idx == 0 else None,
+                ))
+                idx += 1
+
+        cfg = DriftRuleConfig(
+            window_start=date(2026, 12, 1),
+            window_end=date(2026, 12, 21),
+            minimum_overall_pairs=30,
+            minimum_slice_count=8,
+            max_miss_rate=Decimal("0.55"),
+            max_brier_degradation=Decimal("0.03"),
+            reserved_holdouts=(date(2026, 12, 24),),
+        )
+        as_of = session_cutoff_ist("2026-12-18", "09:00")
+        summary_1 = evaluate_settled_counterfactuals(
+            self.dsn,
+            experiment_id="exp-cf",
+            book_id="book-cf",
+            as_of=as_of,
+            config=cfg,
+            candidates=candidates,
+        )
+        self.assertEqual(summary_1.settled_scored_count, 8)
+        self.assertEqual(summary_1.rejected_missed_winners, 4)
+        self.assertEqual(summary_1.deferred_missed_winners, 4)
+        self.assertIsNotNone(summary_1.counterfactual_net_ci_95)
+        self.assertEqual(summary_1.linked_lead_ids, ("lead-airline-01",))
+        self.assertEqual(summary_1.ledger_fills_created, 0)
+        self.assertFalse(summary_1.activates_change)
+        self.assertEqual(len(summary_1.inserted_draft_ids), 1)
+
+        # Calling a second time on the same settled sessions is idempotent and creates zero fills or duplicate drafts
+        summary_2 = evaluate_settled_counterfactuals(
+            self.dsn,
+            experiment_id="exp-cf",
+            book_id="book-cf",
+            as_of=as_of,
+            config=cfg,
+            candidates=candidates,
+        )
+        self.assertEqual(summary_2.inserted_draft_ids, ())
+        self.assertEqual(summary_2.deduplicated_draft_ids, summary_1.inserted_draft_ids)
+
+        with psycopg.connect(self.dsn) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.portfolio_steps").fetchone(), (0,))
+            self.assertEqual(conn.execute("SELECT count(*) FROM research_v1.positions").fetchone(), (0,))
+
+        # Preregistering a trial for the draft MUST reject in-window or reserved-holdout test dates!
+        draft = list_drift_drafts(self.dsn, experiment_id="exp-cf", book_id="book-cf")[0]
+        base_plan = TrialPlan.model_validate_json(
+            (Path(__file__).resolve().parents[1] / "fixtures/research-to-paper/evaluation-plan.json").read_bytes()
+        )
+        bad_plan = base_plan.model_copy(update={"test_sessions": (date(2026, 12, 20), date(2026, 12, 24))})
+        with self.assertRaises(ValidationError):
+            validate_unseen_draft_trial(
+                bad_plan,
+                earliest_unseen_start=draft.earliest_unseen_evaluation_start,
+                reserved_holdouts=cfg.reserved_holdouts,
+            )
+
+        good_plan = base_plan.model_copy(update={"test_sessions": (date(2026, 12, 25), date(2026, 12, 28))})
+        validated = validate_unseen_draft_trial(
+            good_plan,
+            earliest_unseen_start=draft.earliest_unseen_evaluation_start,
+            reserved_holdouts=cfg.reserved_holdouts,
+        )
+        self.assertGreaterEqual(validated.test_sessions[0], draft.earliest_unseen_evaluation_start)
 
 
 if __name__ == "__main__":
